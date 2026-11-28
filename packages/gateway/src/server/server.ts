@@ -3164,9 +3164,16 @@ async function openFirstmatePane(
 		(connection) => connection.negotiated && connection.client?.name === "adapter-discord",
 	);
 	if (!adapter) return { opened: false, reason: "pane_adapter_unavailable" };
-	const repoSlug = await originRepoSlug(assignment.worktree.path);
+	// Claim the pane before any await and before the create request. A concurrent or replayed
+	// submission then finds the claim and is held; a claim never confirmed is never retried.
 	const requestId = crypto.randomUUID();
-	store.core.metaSet(intentKey, JSON.stringify({ requestId, taskId: assignment.taskId, state: "requested" }));
+	const claimed = store.transaction(() => {
+		if (store.core.metaGet(intentKey) !== undefined || lanePaneRecorded(store, assignment.name)) return false;
+		store.core.metaSet(intentKey, JSON.stringify({ requestId, taskId: assignment.taskId, state: "requested" }));
+		return true;
+	});
+	if (!claimed) return { opened: false, reason: "pane_open_requested_not_retried" };
+	const repoSlug = await originRepoSlug(assignment.worktree.path);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const pane = await new Promise<{ threadId: string; parentChannelId: string }>((resolve, reject) => {

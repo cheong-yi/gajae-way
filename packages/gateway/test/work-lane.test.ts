@@ -962,6 +962,80 @@ test("pane silent terminal retains native silence evidence and posts nothing bes
 	expect(f.notices.filter((payload) => payload.deliveryId === runtime.deliveryId)).toHaveLength(before);
 });
 
+for (const code of ["output_pending", "transport_error"] as const) {
+	test(`FirstMate attempt with an uncertain receipt (${code}) stays open, rechecks slowly and reconciles a late receipt without a resend`, async () => {
+		let clock = Date.now();
+		const f = await firstmateFixture({ now: () => clock });
+		Object.assign(f.assignment.mandate, { checkRetries: false });
+		const start = await startWorker(f);
+		const nativeOutput = f.port.fetchWorkerOutput.bind(f.port);
+		let late = false;
+		let reads = 0;
+		f.port.fetchWorkerOutput = async (input) => {
+			reads++;
+			return late ? await nativeOutput(input) : { status: "absent", code };
+		};
+		f.port.complete(start.opRef, "late original");
+		const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+		await until(() => runtime().output.reads === 1);
+		clock += 1_001;
+		await until(() => runtime().output.reads === 2);
+		clock += 5_001;
+		await until(() => reads === 3);
+		await f.port.runExclusive(start.sessionKey, async () => {});
+		await Bun.sleep(50);
+		// The fast budget is spent; the attempt stays open with only a slow recheck scheduled.
+		expect(runtime()).toMatchObject({ settledAt: null, output: { disposition: "pending", reads: 3 } });
+		expect(Date.parse(runtime().output.nextReadAt!) - clock).toBeGreaterThan(50_000);
+		expect(f.owner.approvalHolds(f.assignment.name)).toEqual([]);
+		expect(f.job().attempts.at(-1)?.endedAt).toBeUndefined();
+		expect(reads).toBe(3);
+		// A restart resumes the same open attempt on the durable slow clock.
+		const slowReadAt = runtime().output.nextReadAt!;
+		await f.restart();
+		await f.manager.recover();
+		await Bun.sleep(50);
+		expect(runtime().output.nextReadAt).toBe(slowReadAt);
+		// The old fast gaps no longer apply.
+		clock += 5_001;
+		await Bun.sleep(50);
+		expect(reads).toBe(3);
+		clock = Date.parse(slowReadAt) + 1;
+		await until(() => reads === 4);
+		await Bun.sleep(50);
+		expect(runtime()).toMatchObject({ settledAt: null, output: { disposition: "pending", reads: 3 } });
+		expect(f.owner.approvalHolds(f.assignment.name)).toEqual([]);
+		// The late receipt reconciles the attempt; the prompt was sent once.
+		late = true;
+		clock += 60_001;
+		await until(() => runtime().settledAt !== null);
+		expect(runtime()).toMatchObject({
+			terminal: { reasonCode: "end_turn" },
+			output: { disposition: "available", excerpt: "late original" },
+		});
+		expect(f.job().attempts.at(-1)).toMatchObject({ endState: "completed" });
+		expect(f.owner.approvalHolds(f.assignment.name).map((hold) => [hold.state, hold.opRef])).toEqual([
+			["open", start.opRef],
+		]);
+		expect(f.port.sends.filter((send) => send.opRef === start.opRef)).toHaveLength(1);
+		expect(f.port.sends).toHaveLength(1);
+	});
+}
+
+test("FirstMate force retirement with a never-settled receipt opens no approval hold", async () => {
+	const f = await firstmateFixture();
+	Object.assign(f.assignment.mandate, { checkRetries: false });
+	const start = await startWorker(f);
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.complete(start.opRef, "unseen");
+	await until(() => f.db.work.workAttemptGet(start.opRef)!.output.reads > 0);
+	f.port.setSessionState(start.sessionId, { live: false });
+	expect(await f.lanes.forceRetire(f.assignment.name)).toMatchObject({ retired: true });
+	expect(f.db.work.workAttemptGet(start.opRef)).toMatchObject({ output: { disposition: "unavailable" } });
+	expect(f.db.work.workAttemptGet(start.opRef)!.settledAt).not.toBeNull();
+	expect(f.owner.approvalHolds(f.assignment.name)).toEqual([]);
+});
+
 test("pane checks terminal event has its own replay identity and confirmed outcome release debt", async () => {
 	const checks = scriptedChecks({ prNumber: 619, status: "pending", failingChecks: [] });
 	const f = await firstmateFixture({ checkStatusClient: checks.client });

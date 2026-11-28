@@ -201,6 +201,11 @@ const reasons = new Set([
 /** Minimum spacing between streamed-frame activity writes for one attempt. */
 const ACTIVITY_TOUCH_MS = 1_000;
 const HOST_LOST_GRACE_MS = 30_000;
+/**
+ * Spacing between re-reads of a FirstMate attempt whose receipt is still uncertain after the
+ * fast read budget. The attempt stays open and the prompt is never resent (#827's rule).
+ */
+const FIRSTMATE_RECEIPT_RECHECK_MS = 60_000;
 /** Conversation platforms a lane report can be admitted into as an internal turn. */
 const PERSONA_PARENT_PLATFORMS: readonly string[] = ["discord", "slack", "telegram", "loopback"];
 /** Re-steers on red PR checks before the lane settles failed (#481). */
@@ -595,8 +600,9 @@ export class WorkLaneManager {
 			};
 			const settled = this.#db.work.workAttemptSettle(tx, opRef, expectedVersion, record, patch, admission, checks);
 			if (!settled) return undefined;
-			// A settled FirstMate attempt is the one answer an owner approval may resolve.
-			if (attribution)
+			// A settled FirstMate attempt is the one answer an owner approval may resolve. A close
+			// that never settled the receipt (force retirement with output still pending) opens none.
+			if (attribution && current.output.disposition !== "pending")
 				this.#db.work.firstmate.openApprovalHold(tx, current.sessionKey.slice("work/task/".length), attribution);
 			this.#refreshWorkSession(tx, settled.runtime, settled.runtime.settledAt!);
 			if (settled.runtime.decision === "reported" && admission?.kind === "persona") {
@@ -4061,18 +4067,26 @@ export class WorkLaneManager {
 		}
 		if (runtime.output.disposition === "pending") {
 			if (runtime.output.nextReadAt && this.#now() < Date.parse(runtime.output.nextReadAt)) return;
-			if (runtime.output.reads >= 3 || runtime.terminal?.kind === "local") {
+			// FirstMate policy seam, upstream #827's rule for an unaccounted receipt: an uncertain
+			// read (reply record missing, read timeout) is not output loss. The attempt stays open
+			// and is re-read at a slow bounded rate, so no approval hold opens on an outcome nobody
+			// saw and a late receipt still settles it. Only a definitive answer ends the reads.
+			const holdUncertain = this.#db.work.firstmate.attempt(runtime.opRef) !== undefined;
+			if ((runtime.output.reads >= 3 && !holdUncertain) || runtime.terminal?.kind === "local") {
 				runtime =
 					this.#updateAttempt(runtime.opRef, runtime.version, {
 						output: { ...runtime.output, disposition: "unavailable", nextReadAt: null },
 					}) ?? runtime;
 			} else {
-				const reads = runtime.output.reads + 1;
+				const reads = Math.min(runtime.output.reads + 1, 3);
+				// The slow next read is claimed before the read, so a hung or crashed read keeps the rate.
+				const nextReadMs =
+					reads < 3 ? (reads === 1 ? 1000 : 5000) : holdUncertain ? FIRSTMATE_RECEIPT_RECHECK_MS : undefined;
 				const claimed = this.#updateAttempt(runtime.opRef, runtime.version, {
 					output: {
 						...runtime.output,
 						reads,
-						nextReadAt: reads === 3 ? null : new Date(this.#now() + (reads === 1 ? 1000 : 5000)).toISOString(),
+						nextReadAt: nextReadMs === undefined ? null : new Date(this.#now() + nextReadMs).toISOString(),
 					},
 				});
 				if (!claimed) return;
@@ -4132,7 +4146,7 @@ export class WorkLaneManager {
 					runtime = updated;
 					const call = this.#runCalls.get(runtime.opRef);
 					if (call) call.text = result.text;
-				} else if (result.status === "unavailable" || reads >= 3) {
+				} else if (result.status === "unavailable" || (reads >= 3 && !holdUncertain)) {
 					runtime =
 						this.#updateAttempt(runtime.opRef, runtime.version, {
 							output: { ...runtime.output, disposition: "unavailable", nextReadAt: null },

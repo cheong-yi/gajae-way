@@ -1276,3 +1276,105 @@ test("a closed room still opens the pane, and the notice is not stamped as the a
 		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+test("concurrent and replayed FirstMate submissions claim the pane before the create request and open one Discord thread", async () => {
+	const directory = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-pane-claim-")));
+	const repo = join(directory, "repo");
+	await mkdir(repo);
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", "-C", repo, ...args], {
+			env: {
+				...process.env,
+				GIT_AUTHOR_NAME: "fixture",
+				GIT_AUTHOR_EMAIL: "fixture@example.test",
+				GIT_COMMITTER_NAME: "fixture",
+				GIT_COMMITTER_EMAIL: "fixture@example.test",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (result.exitCode) throw new Error(result.stderr.toString());
+		return result.stdout.toString().trim();
+	};
+	git("init", "-q");
+	git("commit", "--allow-empty", "-qm", "fixture");
+	const path = join(directory, "assigned");
+	git("worktree", "add", "-qb", "firstmate/claim", path);
+	const assignment: WorkFirstmateAssignmentParams = {
+		taskId: "claim-task",
+		name: "claim",
+		ownerId: "owner",
+		messageId: "assignment",
+		thread: { platform: "discord", kind: "thread", conversationId: "parent-thread", parentId: "cockpit" },
+		mandate: { id: "mandate", text: "Fix the scoped parser", checkRetries: false, commit: false, push: false },
+		worktree: {
+			path,
+			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),
+			gitDir: await realpath(git("-C", path, "rev-parse", "--absolute-git-dir")),
+			branch: "firstmate/claim",
+		},
+	};
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+		channels: {},
+	};
+	const db = await Store.open(config.dbPath);
+	const child: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "claim-pane",
+		parentId: "repo-channel",
+		threadVisibility: "public",
+	};
+	const port = new ScriptedSessionPort({
+		onBind: (input) => db.bindings.getSessionRecord(input.originKey)?.sessionId || crypto.randomUUID(),
+		onSend: (input, scripted) => {
+			scripted.complete(input.opRef, "[SILENT]");
+		},
+	});
+	attachTestBrokerOwnership(db, port, join(directory, "agent"));
+	let server: GatewayServer | undefined;
+	let adapter: GajaewayClient | undefined;
+	let client: GajaewayClient | undefined;
+	try {
+		server = await startUnixServer({ config, database: db, sessionPort: port });
+		adapter = await GajaewayClient.connectSocket(config.socketPath, { clientName: "adapter-discord" });
+		const opens: string[] = [];
+		adapter.on("discord.thread.open", (value) => {
+			opens.push((value as { requestId: string }).requestId);
+		});
+		client = await GajaewayClient.connectSocket(config.socketPath);
+		// Both submissions arrive before Discord answers the first create request.
+		const first = client.workStart({ firstmate: assignment });
+		const second = client.workStart({ firstmate: assignment });
+		await until(() => opens.length > 0);
+		const held = await second;
+		expect(held).toMatchObject({ started: false, held: true, state: "pane_unavailable" });
+		expect((held as { reason: string }).reason).toContain("pane_open_requested_not_retried");
+		expect(opens).toHaveLength(1);
+		await adapter.request("discord.thread.opened", {
+			requestId: opens[0],
+			threadId: child.conversationId,
+			parentChannelId: "repo-channel",
+		});
+		expect(await first).toMatchObject({ started: false, personaOpened: true, paneOriginKey: originKey(child) });
+		// A replay after the confirmed open reuses the pane and sends no create request.
+		const replay = await client.workStart({ firstmate: assignment });
+		expect(replay).toMatchObject({ started: false, personaOpened: true, paneOriginKey: originKey(child) });
+		expect(opens).toHaveLength(1);
+		expect(readLanePane(db, "claim")?.childOrigin).toEqual(child);
+	} finally {
+		await client?.close();
+		await adapter?.close();
+		await server?.stop();
+		db.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+}, 30_000);
