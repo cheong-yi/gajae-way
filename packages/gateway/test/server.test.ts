@@ -1180,9 +1180,9 @@ for (const { output, state, unavailable } of [
 				expect(dispatch).toHaveBeenCalledTimes(2);
 				for (const args of dispatch.mock.calls) expect(args).toEqual([correction]);
 				expect(prepare).toHaveBeenCalledTimes(1);
-				// The admitted correction binds through the native port once; the duplicate never binds.
-				expect(binds).toHaveBeenCalledTimes(1);
-				expect(resumes).not.toHaveBeenCalled();
+				// The admitted correction resumes its present session once and never binds; the duplicate does neither.
+				expect(binds).not.toHaveBeenCalled();
+				expect(resumes).toHaveBeenCalledTimes(1);
 				expect(recoverCorrection).not.toHaveBeenCalled();
 			} finally {
 				dispatch.mockRestore();

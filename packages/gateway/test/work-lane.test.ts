@@ -2506,10 +2506,10 @@ for (const state of ["attempt_ended", "done"] as const) {
 		let correction: WorkStartResult;
 		try {
 			correction = await f.manager.startFirstmateCorrection(input);
-			// Native bind reuses the live bound session; nothing resumes or replaces it.
-			expect(bind).toHaveBeenCalledTimes(1);
+			// Native resume keeps the live bound session; bind never runs, so nothing can replace it.
+			expect(bind).not.toHaveBeenCalled();
 			expect(recover).not.toHaveBeenCalled();
-			expect(resume).not.toHaveBeenCalled();
+			expect(resume).toHaveBeenCalledTimes(1);
 		} finally {
 			bind.mockRestore();
 			recover.mockRestore();
@@ -2578,7 +2578,8 @@ for (const state of ["attempt_ended", "done"] as const) {
 			correction,
 		);
 		expect(f.port.sendAttempts).toHaveLength(2);
-		expect(f.port.binds).toHaveLength(2);
+		// Only the original start bound; the correction resumed that session.
+		expect(f.port.binds).toHaveLength(1);
 	});
 }
 
@@ -2713,47 +2714,13 @@ test("FirstMate correction refuses changed binding, worktree and native ownershi
 	}
 });
 
-test("FirstMate correction resumes an inactive bound session and refuses a gone one before bind replaces it", async () => {
+test("FirstMate correction resumes a present inactive session in place and never binds", async () => {
 	const f = await firstmateFixture();
 	const original = await startWorker(f);
 	if (!original.started) throw new Error("unexpected hold");
 	await settleFirstmateSetup(f, original.opRef);
 	const input = correctionInput(f, original.opRef);
-	const job = f.job();
-	const bound = f.db.bindings.getSessionRecord(original.sessionKey);
-	// Refusals run first so the shared fixture is still pristine when the admitted case runs.
-	const refuse = async () => {
-		const spies = [
-			spyOn(f.port, "bind"),
-			spyOn(f.port, "send"),
-			spyOn(f.db.work, "workAttemptPrepare"),
-			spyOn(f.manager, "recover"),
-		];
-		try {
-			await expect(f.manager.startFirstmateCorrection(input)).rejects.toMatchObject({
-				detail: { reason: "correction_session_changed" },
-			});
-			// No new session is minted: bind never runs and the binding still names the prior session.
-			for (const spy of spies) expect(spy).not.toHaveBeenCalled();
-			expect(f.db.bindings.getSessionRecord(original.sessionKey)).toEqual(bound);
-			expect(f.job()).toEqual(job);
-			expect(f.db.work.workAttemptRows()).toHaveLength(1);
-		} finally {
-			for (const spy of spies) spy.mockRestore();
-		}
-	};
-	const missing = spyOn(f.port, "liveness").mockImplementation(async () => ({ live: undefined, disowned: true }));
-	try {
-		await refuse();
-	} finally {
-		missing.mockRestore();
-	}
-	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
-	await refuse();
-	// Saved but bound to another workspace: resume refuses, so the correction does too.
-	f.port.setSessionState(original.sessionId, { live: false, deleted: false, repo: f.directory });
-	await refuse();
-	// Present, same repository, not deleted, merely inactive: resumed, then bound on the same session.
+	// Present, same repository, not deleted, merely inactive: resumed, never replaced.
 	f.port.setSessionState(original.sessionId, { live: false, deleted: false, repo: f.assignment.worktree.path });
 	const assignments = f.db.core.groupDb("work").prepare("SELECT * FROM firstmate_assignments ORDER BY task_id").all();
 	const epoch = f.db.bindings.getSessionRecord(original.sessionKey)!.epoch;
@@ -2772,13 +2739,7 @@ test("FirstMate correction resumes an inactive bound session and refuses a gone 
 		epoch,
 		repo: f.assignment.worktree.path,
 	});
-	expect(f.port.binds).toHaveLength(binds + 1);
-	expect(f.port.binds.at(-1)).toMatchObject({
-		originKey: original.sessionKey,
-		epoch,
-		repo: f.assignment.worktree.path,
-		codingRegister: true,
-	});
+	expect(f.port.binds).toHaveLength(binds);
 	expect(f.db.bindings.getSessionRecord(original.sessionKey)).toMatchObject({ sessionId: original.sessionId, epoch });
 	expect(f.db.core.groupDb("work").prepare("SELECT * FROM firstmate_assignments ORDER BY task_id").all()).toEqual(
 		assignments,
@@ -2787,11 +2748,142 @@ test("FirstMate correction resumes an inactive bound session and refuses a gone 
 	expect(f.job().attempts.at(-1)).toMatchObject({ opRef: admitted.opRef, sessionId: original.sessionId });
 });
 
-test("FirstMate correction maps a non-broker bind failure to bind_failed", async () => {
+for (const gone of ["missing", "deleted", "unresumable"] as const) {
+	test(`FirstMate correction binds a fresh session for a ${gone} session, after its checks pass, with prewalk armed`, async () => {
+		const f = await firstmateFixture({ prewalk: () => true });
+		const original = await startWorker(f);
+		if (!original.started) throw new Error("unexpected hold");
+		await settleFirstmateSetup(f, original.opRef);
+		const before = f.db.work.firstmate.attempt(original.opRef);
+		const beforeRuntime = f.db.work.workAttemptGet(original.opRef);
+		const epoch = f.db.bindings.getSessionRecord(original.sessionKey)!.epoch;
+		if (gone === "missing") {
+			spyOn(f.port, "liveness").mockImplementation(async (request) =>
+				request.sessionId === original.sessionId
+					? { live: undefined, disowned: true }
+					: { live: true, disowned: false },
+			);
+		} else if (gone === "deleted") {
+			f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+		} else {
+			f.port.setSessionState(original.sessionId, { live: false, deleted: false, repo: f.assignment.worktree.path });
+			f.port.failResume(original.sessionId);
+		}
+		const binds = f.port.binds.length;
+		const admitted = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+		expect(admitted.started).toBe(true);
+		if (!admitted.started) throw new Error("unexpected correction hold");
+		expect(admitted.sessionId).not.toBe(original.sessionId);
+		expect(admitted.jobId).toBe(original.jobId);
+		// One fresh bind for the same task, armed like a new lane's.
+		expect(f.port.binds).toHaveLength(binds + 1);
+		expect(f.port.binds.at(-1)).toMatchObject({
+			originKey: original.sessionKey,
+			repo: f.assignment.worktree.path,
+			codingRegister: true,
+			prewalk: true,
+		});
+		const bound = f.db.bindings.getSessionRecord(original.sessionKey)!;
+		expect(bound.sessionId).toBe(admitted.sessionId);
+		expect(bound.epoch).toBeGreaterThan(epoch);
+		// The old attempt and the assignment stay as they were.
+		expect(f.db.work.firstmate.attempt(original.opRef)).toEqual(before);
+		expect(f.db.work.workAttemptGet(original.opRef)).toEqual(beforeRuntime);
+		expect(f.job().attempts).toHaveLength(2);
+		expect(f.job().attempts[0]).toMatchObject({ opRef: original.opRef, sessionId: original.sessionId });
+		expect(f.job().attempts[1]).toMatchObject({ opRef: admitted.opRef, sessionId: admitted.sessionId });
+		expect(f.owner.assignment(f.assignment.name)).toEqual(f.assignment);
+	});
+}
+
+test("a rejected FirstMate correction creates and binds no session, even when its session is gone", async () => {
 	const f = await firstmateFixture();
 	const original = await startWorker(f);
 	if (!original.started) throw new Error("unexpected hold");
 	await settleFirstmateSetup(f, original.opRef);
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const input = correctionInput(f, original.opRef);
+	const job = f.job();
+	const bound = f.db.bindings.getSessionRecord(original.sessionKey);
+	const rejected: Array<[WorkFirstmateCorrectionParams, string]> = [
+		[{ ...input, ownerId: "someone-else" }, "correction_authority_mismatch"],
+		[{ ...input, taskId: "task-other" }, "correction_authority_mismatch"],
+		[{ ...input, mandateId: "mandate-other" }, "correction_authority_mismatch"],
+		[{ ...input, thread: { ...input.thread, conversationId: "other-thread" } }, "correction_authority_mismatch"],
+		[{ ...input, priorOpRef: "gw-work-not-the-latest" }, "correction_predecessor_not_settled"],
+	];
+	const spies = [
+		spyOn(f.port, "bind"),
+		spyOn(f.port, "resume"),
+		spyOn(f.port, "send"),
+		spyOn(f.db.work, "workAttemptPrepare"),
+	];
+	try {
+		for (const [request, reason] of rejected)
+			await expect(f.manager.startFirstmateCorrection(request), reason).rejects.toMatchObject({
+				detail: { reason },
+			});
+		for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+	} finally {
+		for (const spy of spies) spy.mockRestore();
+	}
+	expect(f.db.bindings.getSessionRecord(original.sessionKey)).toEqual(bound);
+	expect(f.job()).toEqual(job);
+	expect(f.db.work.workAttemptRows()).toHaveLength(1);
+});
+
+test("a FirstMate correction behind an open checks wait creates and binds no session", async () => {
+	const checks = scriptedChecks({ prNumber: 612, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	expect(f.job().state).toBe("awaiting_checks");
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const bound = f.db.bindings.getSessionRecord(original.sessionKey);
+	const spies = [spyOn(f.port, "bind"), spyOn(f.port, "resume")];
+	try {
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toMatchObject({
+			detail: { reason: "correction_predecessor_not_settled" },
+		});
+		for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+	} finally {
+		for (const spy of spies) spy.mockRestore();
+	}
+	expect(f.db.bindings.getSessionRecord(original.sessionKey)).toEqual(bound);
+});
+
+test("FirstMate correction refuses a session saved for another workspace before bind or resume", async () => {
+	const f = await firstmateFixture();
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	const bound = f.db.bindings.getSessionRecord(original.sessionKey);
+	const liveness = spyOn(f.port, "liveness").mockImplementation(async () => ({
+		live: false,
+		disowned: false,
+		workspace: f.directory,
+	}));
+	const spies = [spyOn(f.port, "bind"), spyOn(f.port, "resume")];
+	try {
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toMatchObject({
+			detail: { reason: "correction_session_changed" },
+		});
+		for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+	} finally {
+		for (const spy of spies) spy.mockRestore();
+		liveness.mockRestore();
+	}
+	expect(f.db.bindings.getSessionRecord(original.sessionKey)).toEqual(bound);
+	expect(f.db.work.workAttemptRows()).toHaveLength(1);
+});
+
+test("FirstMate correction maps a non-broker fresh bind failure to bind_failed", async () => {
+	const f = await firstmateFixture();
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
 	const job = f.job();
 	const failing = spyOn(f.port, "bind").mockImplementation(async () => {
 		throw new Error("session create refused");
@@ -2806,6 +2898,7 @@ test("FirstMate correction maps a non-broker bind failure to bind_failed", async
 	expect(f.job()).toEqual(job);
 	expect(f.db.work.workAttemptRows()).toHaveLength(1);
 });
+
 test("FirstMate correction after close binds a new session and keeps the old attempt", async () => {
 	const f = await firstmateFixture();
 	const original = await startWorker(f);
@@ -2864,8 +2957,8 @@ test("FirstMate lost correction acceptance holds exact duplicate and cannot be b
 			}),
 		).rejects.toMatchObject({ detail: { reason: "correction_predecessor_not_settled" } });
 	});
-	// The original start and the accepted-but-lost correction each bound natively once.
-	expect(f.port.binds).toHaveLength(2);
+	// The original start bound natively once; the accepted-but-lost correction only resumed it.
+	expect(f.port.binds).toHaveLength(1);
 	expect(f.port.sendAttempts).toHaveLength(2);
 	await f.restart({ pollMs: 60_000 });
 	const repeated = await withoutFirstmateEffects(f, () => f.currentManager().startFirstmateCorrection(input));
@@ -2985,7 +3078,7 @@ test("FirstMate correction prepared interruption remains held without transport 
 	if (held.started || !("held" in held)) throw new Error("unexpected replay");
 	expect(held.reason).toContain(prepared.opRef);
 	expect(f.port.sendAttempts).toHaveLength(1);
-	expect(f.port.binds).toHaveLength(2);
+	expect(f.port.binds).toHaveLength(1);
 });
 
 test("FirstMate correction cannot bypass ordinary start run or steer guards", async () => {
