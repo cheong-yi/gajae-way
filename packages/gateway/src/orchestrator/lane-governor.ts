@@ -988,20 +988,42 @@ function unsettled(sessionKey: string, lane: ActiveLane): LaneRetireOutcome {
 }
 
 /**
+ * Untracked paths that gjc itself writes into a session's cwd, the lane worktree:
+ * per-session state under `.gjc/_session-<id>/` and SDK lifecycle state under the
+ * default state root `.gjc/state/sdk/`. They are runtime state, not task work. The
+ * rest of `.gjc/`, such as skills, stays work.
+ */
+function gjcSessionRuntimePath(path: string): boolean {
+	return /^\.gjc\/_session-[^/]+\//.test(path) || path.startsWith(".gjc/state/sdk/");
+}
+
+/**
  * Held reason when the task checkout has tracked or untracked changes, or when its
  * status cannot be read. A worktree that no longer exists holds no work to preserve.
+ * An untracked file that gjc wrote as session runtime state is not a change; a
+ * tracked change on such a path still is.
  */
 export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 	if (!existsSync(repo)) return undefined;
 	let status: Awaited<ReturnType<typeof runGit>>;
 	try {
-		status = await runGit(["-C", repo, "status", "--porcelain", "--untracked-files=all"]);
+		status = await runGit(["-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"]);
 	} catch (error) {
 		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(diagnostic(error))}`;
 	}
 	if (status.exitCode !== 0)
 		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(status.stderr.trim() || `git status exited ${status.exitCode}`)}`;
-	const changes = status.stdout.split("\n").filter((line) => line.trim().length > 0);
+	// `-z` entries are `XY path`; a rename or copy carries its source path as the next entry.
+	const entries = status.stdout.split("\0");
+	const changes: string[] = [];
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		if (!entry) continue;
+		const code = entry.slice(0, 2);
+		if (code.includes("R") || code.includes("C")) index++;
+		if (code === "??" && gjcSessionRuntimePath(entry.slice(3))) continue;
+		changes.push(entry);
+	}
 	if (changes.length === 0) return undefined;
 	return `dirty checkout at ${repo}: ${changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
 }

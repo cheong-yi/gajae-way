@@ -1340,6 +1340,57 @@ test("FirstMate separate release refuses a dirty checkout, preserves Git and ret
 	expect(f.port.closes).toHaveLength(1);
 });
 
+test("FirstMate release ignores only gjc's untracked session runtime state in the dirty check", async () => {
+	const f = await releaseFixture();
+	const path = f.assignment.worktree.path;
+	const status = () => f.git("-C", path, "status", "--porcelain", "--untracked-files=all");
+	const expectHeld = async (count: number) => {
+		const held = await f.manager.retireFirstmate(f.request);
+		if (held.retired) throw new Error("dirty checkout was released");
+		expect(held.reason).toBe(
+			`dirty checkout at ${path}: ${count} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`,
+		);
+		expect(f.port.closes).toHaveLength(0);
+		expect(f.owner.releaseForAttempt(f.start.opRef)).toBeUndefined();
+	};
+	// What a live gjc lane session writes into its cwd: per-session state and SDK lifecycle state.
+	const runtime = [
+		".gjc/_session-x/runtime/runtime-state.json",
+		".gjc/_session-x/runtime/runtime-state.json.lock/info",
+		".gjc/state/sdk/x.lifecycle.json",
+		".gjc/state/sdk/snapshots/x/objects/0a",
+	];
+	for (const file of runtime) await Bun.write(join(path, file), "{}\n");
+	// Other untracked files under .gjc/ are work and hold the release, as does any other untracked file.
+	await Bun.write(join(path, ".gjc/skills/foo/SKILL.md"), "skill\n");
+	await Bun.write(join(path, ".gjc/_session-y"), "not a session directory\n");
+	await Bun.write(join(path, ".gjc/state/other.json"), "{}\n");
+	await Bun.write(join(path, "notes.txt"), "untracked\n");
+	await expectHeld(4);
+	await rm(join(path, "notes.txt"));
+	await rm(join(path, ".gjc/state/other.json"));
+	await rm(join(path, ".gjc/_session-y"));
+	await expectHeld(1);
+	await rm(join(path, ".gjc/skills"), { recursive: true });
+	// A tracked change on a session runtime path is still a change.
+	await Bun.write(join(path, ".gjc/_session-t/runtime/runtime-state.json"), "base\n");
+	f.git("-C", path, "add", ".gjc/_session-t");
+	f.git("-C", path, "commit", "-q", "-m", "tracked session file");
+	await Bun.write(join(path, ".gjc/_session-t/runtime/runtime-state.json"), "changed\n");
+	await expectHeld(1);
+	f.git("-C", path, "checkout", "--", ".gjc/_session-t");
+	// A staged rename counts once, whatever its source path.
+	f.git("-C", path, "mv", ".gjc/_session-t/runtime/runtime-state.json", "moved.json");
+	await expectHeld(1);
+	f.git("-C", path, "reset", "-q", "--hard");
+	// Only gjc runtime state is left untracked; the release goes through and leaves it in place.
+	expect(status().split("\n").sort()).toEqual(runtime.map((file) => `?? ${file}`).sort());
+	const result = await f.manager.retireFirstmate(f.request);
+	if (!result.retired) throw new Error(result.reason);
+	expect(f.port.closes).toEqual([{ sessionId: f.start.sessionId, repo: path, ifIdle: true }]);
+	for (const file of runtime) expect(await Bun.file(join(path, file)).text()).toBe("{}\n");
+});
+
 test("FirstMate abandonment refuses a dirty checkout without touching it and abandons once clean", async () => {
 	const f = await approvalFixture();
 	const path = f.assignment.worktree.path;
@@ -1370,10 +1421,16 @@ test("FirstMate abandonment refuses a dirty checkout without touching it and aba
 	await expectHeld("M tracked.txt");
 	expect(await Bun.file(join(path, "tracked.txt")).text()).toBe("changed\n");
 	f.git("-C", path, "checkout", "--", "tracked.txt");
-	// A clean checkout abandons, closes the session and frees the reservation.
+	// An untracked file under .gjc/ that gjc did not write as session state holds it too.
+	await Bun.write(join(path, ".gjc/skills/foo/SKILL.md"), "skill\n");
+	await expectHeld("?? .gjc/skills/foo/SKILL.md");
+	await rm(join(path, ".gjc/skills"), { recursive: true });
+	// A checkout clean but for gjc's own session runtime state abandons, closes the session
+	// and frees the reservation.
+	await Bun.write(join(path, ".gjc/_session-x/runtime/runtime-state.json"), "{}\n");
 	expect(f.job().state).not.toBe("aborted");
 	expect(f.job().state).not.toBe("done");
-	expect(status()).toBe("");
+	expect(status()).toBe("?? .gjc/_session-x/runtime/runtime-state.json");
 	expect(await f.manager.abandonFirstmate(f.assignment.name)).toEqual({ abandoned: true, name: f.assignment.name });
 	expect(f.owner.abandoned(f.assignment.name)).toBe(true);
 	expect(f.port.closes).toEqual([{ sessionId: f.start.sessionId, repo: path, ifIdle: true }]);

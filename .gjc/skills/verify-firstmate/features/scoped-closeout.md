@@ -25,4 +25,5 @@ Preconditions:
 ## Gotchas
 
 - An `operator_force` log line is not this closeout.
+- A scoped retire holds with `dirty checkout` while the worktree has a tracked change or an untracked file. Untracked gjc session runtime state under `.gjc/_session-<id>/` and `.gjc/state/sdk/` does not count; the rest of `.gjc/` does. `secondmate-correction` drives this release live.
 - Not driven. `reason=operator_force` in the gateway log is also what `forceRetire` prints for a dead-session sweep. It is not this closeout. Plain retire was not rerun.

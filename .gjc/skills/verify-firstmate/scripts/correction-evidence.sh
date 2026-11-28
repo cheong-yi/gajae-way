@@ -17,7 +17,8 @@
 #      (or with no op reason once work status no longer includes the op),
 #      a user message appended to that session's JSONL after --since, and no other
 #      session JSONL for the lane's cwd since --since
-#   1  work status names another session, or its attempt is still OP_REF or started before --since
+#   1  work status names another session, or no session without a gateway journal line
+#      releasing this lane from SESSION_ID, or its attempt is still OP_REF or started before --since
 #   2  no user message was appended to the session's JSONL after --since
 #   3  a replacement session JSONL for the lane's cwd started after --since
 #   4  the new attempt ended, and not completed with end_turn
@@ -95,6 +96,15 @@ ended=$(jq -r '.attempt.endedAt // empty' <<<"$status")
 end_state=$(jq -r '.attempt.endState // empty' <<<"$status")
 reason=$(jq -r '.op.outcome.reason // empty' <<<"$status")
 identity=0
+# A FirstMate release before cleanup unbinds the lane, so work status then names no session.
+# The gateway journal's release line for this lane and session stands in for it.
+released=$(XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} journalctl --user -u gajaeway-test-gateway \
+	--since "@$since" --no-pager -o cat 2>/dev/null |
+	grep -F "lane_retired name=$lane session=$session reason=firstmate_released" | head -n 1)
+if [[ -z $status_session && -n $released ]]; then
+	echo "PASS released in session $session: $released"
+	status_session=$session
+fi
 if [[ $status_session != "$session" ]]; then
 	echo "FAIL work status session $status_session is not $session"
 	identity=1
