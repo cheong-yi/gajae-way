@@ -47,7 +47,7 @@ This proves the doctor and the disposable repository. It does not prove a lane.
 
 The map is `features/README.md`. Drive one feature file at a time. A pass on one file does not cover the others.
 
-`plan-and-switch` passed both runs on 2026-11-28 on GJC 0.22.0, whose patch activates `todo_write` at session start, and the text-only run showed the continue nudge before `todo_write`. `secondmate-correction` passed again on 2026-11-28 on the builds of `b363a1cb5` and `cc097ef0f`, correcting a lane held in `done`. `plan-and-switch` passed both runs on `cc097ef0f` too. Both files passed again on the build of `e4b7b3ab4`. Every other file stays uncovered until a run follows that file and its own evidence command passes. Do not report one file as verified from another file's run.
+`plan-and-switch` passed both runs on 2026-11-28 on GJC 0.22.0, whose patch activates `todo_write` at session start, and the text-only run showed the continue nudge before `todo_write`. `secondmate-correction` passed again on 2026-11-28 on the builds of `b363a1cb5` and `cc097ef0f`, correcting a lane held in `done`. `plan-and-switch` passed both runs on `cc097ef0f` too. Both files passed again on the build of `e4b7b3ab4`, and again on the build of the uncertain-receipt and pane-claim fixes on top of `189b5c73d`. Every other file stays uncovered until a run follows that file and its own evidence command passes. Do not report one file as verified from another file's run.
 
 The current order: `gajaeway work start --firstmate FILE` records the assignment and opens the task's secondmate pane. It creates no lane and no session. That secondmate's ordinary `gajaeway work start NAME --cwd WORKTREE "<mandate text>"` creates the lane, with the pane as parent. A pane that does not open is a held result. Do not treat the submission as a started lane.
 The explicit local check for that order is `.gjc/skills/verify-firstmate/scripts/pane-order-check.sh`. Exit 0 means the named unit tests passed. Exit 1 means one failed. That command does not post to Discord, and it does not prove the live thread `parent_id`.
@@ -84,7 +84,8 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 - `live-evidence.sh --since <UTC ISO> [test-home]` reads session logs and work status.
 - `done-hold-watch.sh --lane NAME [--hold-seconds 150]` proves a FirstMate lane in `done` stays bound in one session past at least two sweeps. Exit codes are in the script header.
 - `fake-green-checks-gh.sh` is a test-only `gh` for the correction drive. Installed as `$TEST_HOME/bin/gh`, it answers check lookups green only in a repository marked `verify-gajaeway-fake-green-checks`, so a lane reaches `done`. Remove it after that drive.
-- `pane-order-check.sh` runs the local pane-order and pane-parent unit tests. Exit 0 is those tests. It does not prove a live Discord `parent_id`.
+- `pane-order-check.sh` runs the local pane-order, pane-claim and pane-parent unit tests. Exit 0 is those tests. It does not prove a live Discord `parent_id`.
+- `uncertain-receipt-check.sh` runs the local unit tests for a FirstMate attempt with an uncertain receipt: it stays open, is re-read slowly, is never resent, and opens no approval hold until a late receipt settles it. Exit 0 is those tests. It does not prove a live uncertain receipt.
 
 `VERIFY_GAJAEWAY_TEST_HOME` and `VERIFY_GAJAEWAY_GJC_LOG_DIR` override the test home and the log directory. The marker inside a created repository is `verify-gajaeway-disposable`, so destroy still recognizes repositories the older helper created.
 
