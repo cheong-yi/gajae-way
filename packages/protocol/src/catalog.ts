@@ -811,10 +811,17 @@ export interface WorkFirstmateCorrectionParams {
 /** Ordinary native start, mapped assignment, or correction; never a merged payload. */
 export type WorkStartParams =
 	| (WorkRunParams & { readonly firstmate?: never; readonly firstmateCorrection?: never })
-	| ((
-			| WorkFirstmateStartParams
-			| { readonly firstmateCorrection: WorkFirstmateCorrectionParams; readonly firstmate?: never }
-	  ) & { readonly [K in keyof WorkRunParams]?: never });
+	| (WorkFirstmateStartParams & { readonly [K in keyof WorkRunParams]?: never })
+	| ({
+			readonly firstmateCorrection: WorkFirstmateCorrectionParams;
+			readonly firstmate?: never;
+			/**
+			 * The calling gjc session (`GJC_SESSION_ID`). A caller bound to the task's FirstMate pane
+			 * must hold its owning persona's recorded wake for `messageId`; an unbound or absent
+			 * caller is the trusted local owner CLI.
+			 */
+			readonly callerSessionId?: string;
+	  } & { readonly [K in Exclude<keyof WorkRunParams, "callerSessionId">]?: never });
 
 export type WorkStartResult =
 	| {

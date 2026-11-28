@@ -551,7 +551,8 @@ for (const { output, state, unavailable } of [
 					"work",
 					...args,
 				],
-				{ stdout: "pipe", stderr: "pipe" },
+				// The owner's local shell: no gjc session, whatever session runs this suite.
+				{ stdout: "pipe", stderr: "pipe", env: { ...Bun.env, GJC_SESSION_ID: "" } },
 			);
 			const [stdout, stderr, code] = await Promise.all([
 				new Response(process.stdout).text(),

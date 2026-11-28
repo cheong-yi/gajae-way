@@ -1533,13 +1533,19 @@ describe("work operator commands", () => {
 		},
 		{ started: false, held: true, jobId: "job-exact", state: "awaiting_operator", reason: "uncertain: correction-op" },
 	]) {
-		test(`correction forwards exact payload without defaults or authority and prints JSON started=${result.started}`, async () => {
+		test(`correction forwards exact payload and its caller session without defaults and prints JSON started=${result.started}`, async () => {
 			const root = await mkdtemp(join(tmpdir(), "correction-start-"));
 			try {
 				const file = join(root, "correction.json");
 				await writeFile(file, JSON.stringify(correction));
-				const output = await run(["start", "--firstmate-correction", file], result, "must-not-infer-parent");
-				expect(output.requests).toEqual([{ verb: "work.start", params: { firstmateCorrection: correction } }]);
+				// The pane's session lets the gateway demand the owning persona's wake.
+				const output = await run(["start", "--firstmate-correction", file], result, "pane-session");
+				expect(output.requests).toEqual([
+					{ verb: "work.start", params: { firstmateCorrection: correction, callerSessionId: "pane-session" } },
+				]);
+				// The owner's local shell has no gjc session and sends none.
+				const local = await run(["start", "--firstmate-correction", file], result);
+				expect(local.requests).toEqual([{ verb: "work.start", params: { firstmateCorrection: correction } }]);
 				expect(output.socket).toBe("/test/work.sock");
 				expect(output.connections).toBe(1);
 				expect(output.connectOptions).toEqual({ requestTimeoutMs: 120_000, deadlineMs: 30_000 });

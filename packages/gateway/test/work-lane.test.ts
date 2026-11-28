@@ -65,6 +65,7 @@ import {
 	WorkLaneManager,
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
+import { wakeMessageId } from "../src/server/handoff";
 import { resolvePostTarget } from "../src/server/server";
 import { BrokerAuthorityError, type FirstmateAssignment, FirstmateStore, Store } from "../src/store";
 import { validateWorkRuntime, WorkAttemptStateError } from "../src/store/groups/work";
@@ -2938,6 +2939,108 @@ test("a rejected FirstMate correction creates and binds no session, even when it
 	try {
 		for (const [request, reason] of rejected)
 			await expect(f.manager.startFirstmateCorrection(request), reason).rejects.toMatchObject({
+				detail: { reason },
+			});
+		for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+	} finally {
+		for (const spy of spies) spy.mockRestore();
+	}
+	expect(f.db.bindings.getSessionRecord(original.sessionKey)).toEqual(bound);
+	expect(f.job()).toEqual(job);
+	expect(f.db.work.workAttemptRows()).toHaveLength(1);
+});
+
+/** Records the inbound row the gateway writes for `[WAKE:<target>]` from `sourceKey`'s message. */
+function recordWake(
+	f: Awaited<ReturnType<typeof firstmateFixture>>,
+	target: OriginRef,
+	sourceKey: string,
+	sourceMessageId: string,
+): void {
+	const targetKey = originKey(target);
+	const handoff = {
+		chain: [sourceKey, targetKey],
+		sourceOriginKey: sourceKey,
+		sourceMessageId,
+		at: new Date().toISOString(),
+	};
+	f.db.transaction((tx) => {
+		f.db.inbox.enqueue(tx, {
+			messageId: wakeMessageId(sourceKey, sourceMessageId, targetKey, "owner addition"),
+			originKey: targetKey,
+			originRefJson: JSON.stringify(target),
+			body: "wake: owner addition",
+			engagementJson: JSON.stringify({ mentioned: false, group: true, handoff }),
+			receivedAt: new Date().toISOString(),
+		});
+	});
+}
+
+function paneSessionId(f: Awaited<ReturnType<typeof firstmateFixture>>): string {
+	const sessionId = f.db.bindings.getSessionRecord(workerParentKey(f.assignment))?.sessionId;
+	if (!sessionId) throw new Error("the pane has no bound session");
+	return sessionId;
+}
+
+test("a pane correction holding its owning persona's recorded wake is admitted", async () => {
+	const f = await firstmateFixture();
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	const input = correctionInput(f, original.opRef);
+	recordWake(f, workerParent(f.assignment), originKey(f.assignment.thread), input.messageId);
+	const admitted = await f.manager.startFirstmateCorrection(input, paneSessionId(f));
+	expect(admitted.started).toBe(true);
+	if (!admitted.started) throw new Error("unexpected correction hold");
+	expect(admitted.sessionId).toBe(original.sessionId);
+	expect(f.owner.attempt(admitted.opRef)?.cause).toMatchObject({ kind: "correction", messageId: input.messageId });
+});
+
+test("the trusted local CLI correction, with no gateway caller session, needs no wake", async () => {
+	for (const caller of [undefined, crypto.randomUUID()]) {
+		const f = await firstmateFixture();
+		const original = await startWorker(f);
+		if (!original.started) throw new Error("unexpected hold");
+		await settleFirstmateSetup(f, original.opRef);
+		// An absent or unbound session id is not a gateway persona: the owner's local shell.
+		expect((await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef), caller)).started).toBe(true);
+	}
+});
+
+test("a pane correction without its owning persona's wake into that pane is rejected and binds nothing", async () => {
+	const f = await firstmateFixture();
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	// A gone session would tempt a fresh bind; a rejection must not reach it.
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const input = correctionInput(f, original.opRef);
+	const persona = originKey(f.assignment.thread);
+	const pane = paneSessionId(f);
+	const otherPane: OriginRef = { ...workerParent(f.assignment), conversationId: "pane-other" };
+	// A wake from another persona into this pane, and this persona's wake into another pane.
+	recordWake(f, workerParent(f.assignment), "discord/thread/someone-else/parent=cockpit", "from-other-persona");
+	recordWake(f, otherPane, persona, "to-other-pane");
+	const otherSession = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, persona, otherSession));
+	const rejected: Array<[WorkFirstmateCorrectionParams, string, string]> = [
+		[{ ...input, messageId: "forged-message" }, pane, "correction_wake_unrecorded"],
+		[{ ...input, messageId: "from-other-persona" }, pane, "correction_wake_unrecorded"],
+		[{ ...input, messageId: "to-other-pane" }, pane, "correction_wake_unrecorded"],
+		// The FirstMate persona itself does not submit corrections; only its pane does.
+		[input, otherSession, "correction_caller_not_pane"],
+	];
+	const job = f.job();
+	const bound = f.db.bindings.getSessionRecord(original.sessionKey);
+	const spies = [
+		spyOn(f.port, "bind"),
+		spyOn(f.port, "resume"),
+		spyOn(f.port, "send"),
+		spyOn(f.db.work, "workAttemptPrepare"),
+	];
+	try {
+		for (const [request, caller, reason] of rejected)
+			await expect(f.manager.startFirstmateCorrection(request, caller), reason).rejects.toMatchObject({
 				detail: { reason },
 			});
 		for (const spy of spies) expect(spy).not.toHaveBeenCalled();

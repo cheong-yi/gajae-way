@@ -1355,6 +1355,21 @@ export class InboxGroup {
 		return row ?? undefined;
 	}
 
+	/**
+	 * Whether the gateway recorded a `[WAKE:]` relay into `targetOriginKey` that `sourceOriginKey`
+	 * sent for its message `sourceMessageId`. Only the gateway writes `wake:` rows and their
+	 * handoff provenance; a platform message can never carry either.
+	 */
+	wakeRecorded(targetOriginKey: string, sourceOriginKey: string, sourceMessageId: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM inbound_messages WHERE origin_key = ? AND message_id LIKE 'wake:%' AND (CASE WHEN json_valid(engagement_json) THEN json_extract(engagement_json, '$.handoff.sourceOriginKey') END) = ? AND (CASE WHEN json_valid(engagement_json) THEN json_extract(engagement_json, '$.handoff.sourceMessageId') END) = ? LIMIT 1",
+				)
+				.get(targetOriginKey, sourceOriginKey, sourceMessageId) !== null
+		);
+	}
+
 	messageExists(messageId: string): boolean {
 		return this.#db.prepare("SELECT 1 FROM inbound_messages WHERE message_id = ?").get(messageId) !== null;
 	}

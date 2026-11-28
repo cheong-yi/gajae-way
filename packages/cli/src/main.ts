@@ -1201,7 +1201,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					let params: WorkStartParams;
 					if (flag === "--firstmate-correction") {
 						const firstmateCorrection: WorkFirstmateCorrectionParams = JSON.parse(await Bun.file(file).text());
-						params = { firstmateCorrection };
+						// A secondmate pane's shell carries its gjc session; the gateway then requires the wake.
+						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+						params = { firstmateCorrection, ...(callerSessionId ? { callerSessionId } : {}) };
 					} else {
 						const firstmate: WorkFirstmateAssignmentParams = JSON.parse(await Bun.file(file).text());
 						params = { firstmate };

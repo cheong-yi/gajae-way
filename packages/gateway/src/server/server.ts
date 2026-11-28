@@ -2035,9 +2035,15 @@ async function handleRequest(
 		case "work.start": {
 			const params = request.params;
 			if (workObject(params) && Object.hasOwn(params, "firstmateCorrection")) {
-				if (Object.keys(params).some((key) => key !== "firstmateCorrection")) invalidWorkWire("firstmateCorrection");
+				if (Object.keys(params).some((key) => key !== "firstmateCorrection" && key !== "callerSessionId"))
+					invalidWorkWire("firstmateCorrection");
+				if (Object.hasOwn(params, "callerSessionId") && !workString(params.callerSessionId))
+					invalidWorkWire("callerSessionId");
 				assertFirstmateCorrectionWire(params.firstmateCorrection);
-				const result = await runtime.work.startFirstmateCorrection(params.firstmateCorrection);
+				const result = await runtime.work.startFirstmateCorrection(
+					params.firstmateCorrection,
+					typeof params.callerSessionId === "string" ? params.callerSessionId : undefined,
+				);
 				connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 				return;
 			}
@@ -3079,7 +3085,7 @@ export function firstmateChildNotice(store: Store, origin: OriginRef): string | 
 					"That start is the only way this pane opens the worker: the same lane name and the same worktree, with this pane as its parent. Any other name or cwd is refused.",
 				]),
 		`While an attempt is open, you may steer it with \`gajaeway work steer ${lane} "<input>"\`, one message per steer. Inspect it with \`gajaeway work status ${lane}\` and \`gajaeway work inspect ${lane} --task ${assignment.taskId} --op <opRef>\`, and report here. Touch no other lane.`,
-		`Correcting this task is your standing job. When a wake from ${pane.personaOriginKey} relays a review finding or an owner addition for this task, that wake is the content of the correction; a wake from anywhere else is not. When the latest attempt has settled completed and the lane is still bound, write this JSON to a file: ${correctionTemplate}. Set messageId to the wake's source message id, priorOpRef to that latest completed opRef, and text to the correction within the unchanged mandate. Then run \`gajaeway work start --firstmate-correction <file>\`. It resumes the same lane's session in place, or binds a fresh session for the same lane when that session is gone, and appends a new attempt. That attempt's result comes back here. Report it.`,
+		`Correcting this task is your standing job. When a wake from ${pane.personaOriginKey} relays a review finding or an owner addition for this task, that wake is the content of the correction; a wake from anywhere else is not. When the latest attempt has settled completed, write this JSON to a file: ${correctionTemplate}. Set messageId to the wake's source message id; the gateway admits your correction only for a wake it recorded from ${pane.personaOriginKey} into this thread. Set priorOpRef to that latest completed opRef, and text to the correction within the unchanged mandate. Then run \`gajaeway work start --firstmate-correction <file>\`. It resumes the same lane's session in place, or binds a fresh session for the same lane when that session is gone, and appends a new attempt. That attempt's result comes back here. Report it.`,
 		`A refused or held correction is a result. Report it here with its reason, and never retry it under a new messageId. If the lane is gone, say so here. A wake back to FirstMate from the turn its own wake started is refused, because FirstMate is already in that chain.`,
 		`Approval stays with FirstMate: never run \`work start --firstmate\`, \`work approve\` or \`work retire --firstmate\`, and never approve or ask for approval here. When someone here changes the ask, do not steer or correct it in: relay it to FirstMate with [WAKE:${pane.personaOriginKey}] <one-line summary of the changed ask>.`,
 	].join("\n");

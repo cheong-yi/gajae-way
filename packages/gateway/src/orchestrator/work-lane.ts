@@ -2240,7 +2240,15 @@ export class WorkLaneManager {
 				reason,
 			});
 	}
-	async startFirstmateCorrection(input: WorkFirstmateCorrectionParams): Promise<WorkStartResult> {
+	/**
+	 * `callerSessionId` is the submitting gjc session. A caller bound to this task's pane must
+	 * hold the owning FirstMate persona's recorded wake for `messageId`. An absent or unbound
+	 * caller is the trusted local owner CLI and is admitted on the assignment checks alone.
+	 */
+	async startFirstmateCorrection(
+		input: WorkFirstmateCorrectionParams,
+		callerSessionId?: string,
+	): Promise<WorkStartResult> {
 		this.#live();
 		input = structuredClone(input);
 		const fields = ["name", "taskId", "ownerId", "messageId", "thread", "mandateId", "priorOpRef", "text"];
@@ -2273,6 +2281,7 @@ export class WorkLaneManager {
 				assignment.thread.threadVisibility === input.thread.threadVisibility,
 			"correction_authority_mismatch",
 		);
+		this.#assertCorrectionCaller(assignment, input.messageId, callerSessionId);
 		const evidence: FirstmatePrepare = {
 			assignment,
 			cause: {
@@ -2438,6 +2447,28 @@ export class WorkLaneManager {
 			if (authority(error)) throw error;
 			return unresumable(error instanceof Error ? error.message : String(error));
 		}
+	}
+	/**
+	 * The pane is authorized only by its owning persona's wake. The owning persona is the task's
+	 * assignment thread, recorded in the pane's gateway provenance; it is never recomputed from
+	 * the configured gateway owner. A caller bound to any other gateway origin is refused.
+	 */
+	#assertCorrectionCaller(assignment: FirstmateAssignment, messageId: string, callerSessionId?: string): void {
+		const caller = callerSessionId ? this.#db.bindings.originForSessionId(callerSessionId) : undefined;
+		if (caller === undefined) return;
+		const pane = readLanePane(this.#db, assignment.name);
+		firstmateAssert(
+			pane &&
+				originKey(pane.childOrigin) === caller &&
+				pane.taskId === assignment.taskId &&
+				pane.personaOriginKey === originKey(assignment.thread) &&
+				!paneClosed(this.#db, pane.childOrigin),
+			"correction_caller_not_pane",
+		);
+		firstmateAssert(
+			this.#db.inbox.wakeRecorded(caller, pane.personaOriginKey, messageId),
+			"correction_wake_unrecorded",
+		);
 	}
 	#rotateGoneCorrectionSession(prior: { sessionId: string; epoch: number }, sessionKey: string): void {
 		const next = this.#db.transaction((tx) => {

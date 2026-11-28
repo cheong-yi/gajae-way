@@ -336,7 +336,10 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		// A wake back into the chain that started this turn is refused, so a refusal is reported in the pane.
 		expect(preamble).toContain("A refused or held correction is a result. Report it here with its reason");
 		expect(preamble).toContain("Then run `gajaeway work start --firstmate-correction <file>`.");
-		expect(preamble).toContain("When the latest attempt has settled completed and the lane is still bound");
+		expect(preamble).toContain("When the latest attempt has settled completed, write this JSON to a file");
+		expect(preamble).toContain(
+			`the gateway admits your correction only for a wake it recorded from ${originKey(assignment.thread)} into this thread`,
+		);
 		expect(preamble).toContain("While an attempt is open, you may steer it with `gajaeway work steer pane");
 		// The correction identity admission compares against the assignment, ready to fill in.
 		expect(preamble).toContain(
