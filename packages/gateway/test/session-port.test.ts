@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CliRunner, GjcCliError } from "@gajae-gateway/subsession";
@@ -18,6 +18,7 @@ import {
 	SessionBusyStalledError,
 	SessionContractError,
 	SessionRequestTimeoutError,
+	SessionUnresumableError,
 	type WorkerOutputEvidence,
 } from "../src/orchestrator/session-port";
 import {
@@ -834,7 +835,6 @@ test("only a lane bind asks for prewalk, as exactly one create env entry", async
 	expect(createInput(1)).not.toHaveProperty("env");
 });
 
-
 test("a journaled create replays its own env instead of the current prewalk flag", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-switch-replay-"));
 	const store = await Store.open(join(home, "gateway.db"));
@@ -1271,11 +1271,39 @@ test("가8: an outcome-unknown resume is settled by inspect - still closed fails
 	await expect(restored.port.resume(restored.target)).resolves.toEqual(restored.target);
 });
 
-test("가8: no unique saved transcript means no resume request at all", async () => {
+test("가8: a complete search with no saved transcript proves the session unresumable and sends no resume", async () => {
 	const h = await resumeHarness({ transcript: false, onResume: () => OUTCOME_UNKNOWN });
-	await expect(h.port.resume(h.target)).rejects.toThrow("no unique saved transcript");
+	await mkdir(join(home, "agent", "sessions", "v2-scope"), { recursive: true });
+	await writeFile(join(home, "agent", "sessions", "v2-scope", "2026-10-01T18-53-35-512Z_other-1.jsonl"), "{}\n");
+	const error = await h.port.resume(h.target).catch((caught: unknown) => caught);
+	expect(error).toBeInstanceOf(SessionUnresumableError);
 	expect(h.resumeCalls()).toHaveLength(0);
 });
+
+for (const kind of ["duplicate", "unreadable", "symlinked"] as const) {
+	test(`가8: a ${kind} transcript search is inconclusive: resume refuses without proving the session gone`, async () => {
+		const h = await resumeHarness({ onResume: () => OUTCOME_UNKNOWN });
+		const sessions = join(home, "agent", "sessions");
+		if (kind === "duplicate") {
+			await mkdir(join(sessions, "v2-other"), { recursive: true });
+			await writeFile(join(sessions, "v2-other", "2026-10-02T18-53-35-512Z_saved-1.jsonl"), "{}\n");
+		} else if (kind === "unreadable") {
+			await mkdir(join(sessions, "v2-locked"), { recursive: true });
+			await chmod(join(sessions, "v2-locked"), 0o000);
+		} else {
+			await symlink(join(sessions, "v2-scope"), join(sessions, "v2-link"));
+		}
+		try {
+			const error = await h.port.resume(h.target).catch((caught: unknown) => caught);
+			expect(error).toBeInstanceOf(Error);
+			expect(error).not.toBeInstanceOf(SessionUnresumableError);
+			expect((error as Error).message).toContain("saved transcript search was inconclusive");
+			expect(h.resumeCalls()).toHaveLength(0);
+		} finally {
+			if (kind === "unreadable") await chmod(join(sessions, "v2-locked"), 0o700);
+		}
+	});
+}
 
 test("가8: broker SessionPort resumes a gjc >= 0.16 session whose locator has only cwd, and refuses deleted or foreign ones", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));

@@ -2058,6 +2058,42 @@ test("past the idle limit a held done lane's stopped host is reclaimed as a dead
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe("");
 });
 
+test("dead-session reclamation re-proves its nomination and the done hold under the lane lock", async () => {
+	const f = await heldDoneFixture();
+	const bound = f.db.bindings.getSessionRecord(f.start.sessionKey);
+	const stopped = { live: false, disowned: false, deleted: false, repo: f.assignment.worktree.path };
+	// The sweep's snapshot sees the session disowned; by the time the lane lock is held the broker
+	// re-indexed it as stopped with a saved session, which the done hold keeps for its owner.
+	let reads = 0;
+	const liveness = spyOn(f.port, "liveness").mockImplementation(async () =>
+		++reads === 1 ? { live: undefined, disowned: true } : stopped,
+	);
+	try {
+		expect((await f.lanes.retireAllDead()).names).toEqual([]);
+		expect(reads).toBe(2);
+	} finally {
+		liveness.mockRestore();
+	}
+	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)).toEqual(bound);
+	expect(f.port.closes).toHaveLength(0);
+	// A nomination for a session the lane no longer holds retires nothing, even when the new one is gone.
+	const forceRetire = spyOn(f.lanes, "forceRetire");
+	const rebinding = spyOn(f.port, "liveness").mockImplementation(async (input) => {
+		if (input.sessionId === f.start.sessionId)
+			f.db.transaction((tx) => f.db.bindings.bind(tx, f.start.sessionKey, "rebound-session"));
+		return { live: undefined, disowned: true };
+	});
+	try {
+		expect((await f.lanes.retireAllDead()).names).toEqual([]);
+		expect(forceRetire.mock.calls[0]![1]).toMatchObject({ sessionId: f.start.sessionId });
+	} finally {
+		rebinding.mockRestore();
+		forceRetire.mockRestore();
+	}
+	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe("rebound-session");
+	expect(f.port.closes).toHaveLength(0);
+});
+
 test("an unbound done reservation waits for its session clock before abandonment", async () => {
 	const f = await heldDoneFixture();
 	// The broker dropped the session: dead-session reclamation unbinds it without abandoning.
@@ -3014,6 +3050,132 @@ test("a bind-wait retry after rotating a gone correction session adopts that rot
 		bind.mockRestore();
 	}
 	expect(f.job().attempts).toHaveLength(2);
+});
+
+test("a bind-wait retry continues the fresh session bound for a predecessor that retirement had already unbound", async () => {
+	const f = await firstmateFixture({ brokerWait: { initialMs: 1, maxMs: 1, deadlineMs: 5_000 } });
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	// Dead-session reclamation unbound the predecessor: this call rotates nothing.
+	const epoch = f.db.transaction((tx) => f.db.bindings.rotateEpoch(tx, original.sessionKey));
+	const realBind = f.port.bind.bind(f.port);
+	const fresh: string[] = [];
+	// The fresh session is recorded, then indexing reports the broker unavailable once.
+	const bind = spyOn(f.port, "bind").mockImplementation(async (request) => {
+		const binding = await realBind(request);
+		fresh.push(binding.sessionId);
+		if (fresh.length === 1) throw new GjcCliUnavailableError("indexing timed out");
+		return binding;
+	});
+	try {
+		const admitted = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+		if (!admitted.started) throw new Error("the retried correction was refused");
+		expect(fresh).toEqual([admitted.sessionId, admitted.sessionId]);
+		expect(f.db.bindings.getSessionRecord(original.sessionKey)).toMatchObject({
+			sessionId: admitted.sessionId,
+			epoch,
+		});
+	} finally {
+		bind.mockRestore();
+	}
+	expect(f.job().attempts).toHaveLength(2);
+});
+
+test("a bind-wait retry refuses a binding that is not the one its own fresh bind left", async () => {
+	const f = await firstmateFixture({ brokerWait: { initialMs: 1, maxMs: 1, deadlineMs: 5_000 } });
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const realBind = f.port.bind.bind(f.port);
+	let calls = 0;
+	const bind = spyOn(f.port, "bind").mockImplementation(async (request) => {
+		const binding = await realBind(request);
+		if (++calls === 1) {
+			// Between tries another writer rebinds the lane at the same epoch.
+			setTimeout(
+				() => f.db.transaction((tx) => f.db.bindings.bind(tx, original.sessionKey, "someone-elses-session")),
+				0,
+			);
+			throw new GjcCliUnavailableError("indexing timed out");
+		}
+		return binding;
+	});
+	try {
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toMatchObject({
+			detail: { reason: "correction_session_changed" },
+		});
+		expect(calls).toBe(1);
+	} finally {
+		bind.mockRestore();
+	}
+	expect(f.db.bindings.getSessionRecord(original.sessionKey)?.sessionId).toBe("someone-elses-session");
+	expect(f.port.closes).toHaveLength(0);
+	expect(f.job().attempts).toHaveLength(1);
+});
+
+test("a branch switch during a correction's fresh bind refuses in prepare and releases only that fresh session", async () => {
+	const f = await firstmateFixture();
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const realBind = f.port.bind.bind(f.port);
+	let created: { sessionId: string; epoch: number } | undefined;
+	const bind = spyOn(f.port, "bind").mockImplementation(async (request) => {
+		const binding = await realBind(request);
+		created = { sessionId: binding.sessionId, epoch: binding.epoch };
+		// The worktree moves to another branch while the broker answers.
+		f.git("-C", f.assignment.worktree.path, "checkout", "-q", "-b", "firstmate/moved");
+		return binding;
+	});
+	try {
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toMatchObject({
+			detail: { reason: "branch_changed" },
+		});
+	} finally {
+		bind.mockRestore();
+	}
+	if (!created) throw new Error("the correction never bound a fresh session");
+	expect(f.port.closes).toEqual([{ sessionId: created.sessionId, repo: f.assignment.worktree.path, ifIdle: true }]);
+	const record = f.db.bindings.getSessionRecord(original.sessionKey);
+	expect(record).toMatchObject({ sessionId: "", epoch: created.epoch + 1 });
+	expect(f.db.work.workAttemptRows()).toHaveLength(1);
+	expect(f.job().attempts).toHaveLength(1);
+});
+
+test("a correction refused after its observer attached settles the unsent attempt and releases its fresh session", async () => {
+	const f = await firstmateFixture();
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const realPrepare = f.db.work.workAttemptPrepare.bind(f.db.work);
+	// Prepare commits; the worktree then moves before the final pre-send admission check.
+	const prepare = spyOn(f.db.work, "workAttemptPrepare").mockImplementation((...args) => {
+		const result = realPrepare(...args);
+		f.git("-C", f.assignment.worktree.path, "checkout", "-q", "-b", "firstmate/moved");
+		return result;
+	});
+	const sends = f.port.sends.length;
+	try {
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toMatchObject({
+			detail: { reason: "branch_changed" },
+		});
+	} finally {
+		prepare.mockRestore();
+	}
+	expect(f.port.sends).toHaveLength(sends);
+	const attempt = f.job().attempts.at(-1)!;
+	expect(attempt.opRef).not.toBe(original.opRef);
+	expect(f.db.work.workAttemptGet(attempt.opRef)?.terminal).toMatchObject({
+		kind: "local",
+		reasonCode: "send_rejected",
+	});
+	await until(() => Boolean(f.db.work.workAttemptGet(attempt.opRef)?.settledAt));
+	expect(f.port.closes).toEqual([{ sessionId: attempt.sessionId, repo: f.assignment.worktree.path, ifIdle: true }]);
+	expect(f.db.bindings.getSessionRecord(original.sessionKey)?.sessionId).toBe("");
 });
 
 test("a FirstMate correction behind a recorded release is refused before any bind or resume", async () => {

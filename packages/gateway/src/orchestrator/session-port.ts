@@ -43,6 +43,7 @@ import {
 	locateSavedTranscript,
 	readFailedTransportCause,
 	readFailedTurnEvidence,
+	searchSavedTranscript,
 } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
@@ -460,10 +461,10 @@ export type LastAssistantUnreadableCode =
 	| "last_assistant_non_text_item";
 
 /** A protocol-safe diagnosis for an invalid `session.last_assistant` page. */
-/** `resume` proved the session cannot be restored: it has no unique saved transcript. */
+/** `resume` proved the session cannot be restored: a complete search found no saved transcript. */
 export class SessionUnresumableError extends Error {
 	constructor(sessionId: string) {
-		super(`cannot resume session ${sessionId}: no unique saved transcript`);
+		super(`cannot resume session ${sessionId}: no saved transcript`);
 		this.name = "SessionUnresumableError";
 	}
 }
@@ -1445,8 +1446,12 @@ export class BrokerSessionPort implements SessionPort {
 			// (gjc broker/lifecycle.ts launchInput): it needs the workspace `cwd`
 			// and the saved transcript `sessionPath`, which gjc itself verifies
 			// belongs to that cwd and session id.
-			const sessionPath = await locateSavedTranscript(this.#authority.canonicalAgentDir, input.sessionId);
-			if (sessionPath === undefined) throw new SessionUnresumableError(input.sessionId);
+			// Only a complete search that matched nothing proves the session cannot be restored.
+			const search = await searchSavedTranscript(this.#authority.canonicalAgentDir, input.sessionId);
+			if (search.kind === "absent") throw new SessionUnresumableError(input.sessionId);
+			if (search.kind === "inconclusive")
+				throw new Error(`cannot resume session ${input.sessionId}: saved transcript search was inconclusive`);
+			const sessionPath = search.path;
 			this.#assertOwned(input);
 			// A completed or pending close belongs to the old host incarnation.
 			// Delete it before resume: the broker may create a new live host and

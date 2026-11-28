@@ -110,44 +110,71 @@ function reason(message: Row): FailedTurnEvidence["reason"] | undefined {
 }
 
 /**
- * The one saved transcript `<agentDir>/sessions/<scope>/<created>_<sessionId>.jsonl`
- * gjc keeps for a session (SessionManager.managedDestination). Undefined unless
- * exactly one plain, non-symlinked file matches: zero or several is no authority.
- * Only locates; whether it belongs to the session's workspace is gjc's to judge.
+ * The outcome of searching for a session's saved transcript. `absent` is a complete search that
+ * read every bucket and matched nothing. `inconclusive` is any search that could not finish or
+ * could not trust what it found: an unreadable directory, a scan limit, an unsafe path, or
+ * several candidates. Only `absent` proves the transcript does not exist.
  */
+export type SavedTranscriptSearch = { kind: "found"; path: string } | { kind: "absent" } | { kind: "inconclusive" };
+
+const INCONCLUSIVE: SavedTranscriptSearch = { kind: "inconclusive" };
+
+/**
+ * Searches for the one saved transcript `<agentDir>/sessions/<scope>/<created>_<sessionId>.jsonl`
+ * gjc keeps for a session (SessionManager.managedDestination). Found only when exactly one
+ * plain, non-symlinked file matches. Only locates; whether it belongs to the session's workspace
+ * is gjc's to judge.
+ */
+export async function searchSavedTranscript(
+	agentDir: string | undefined,
+	sessionId: string,
+): Promise<SavedTranscriptSearch> {
+	try {
+		if (!agentDir || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId)) return INCONCLUSIVE;
+		const root = await realpath(agentDir);
+		const sessions = join(root, "sessions");
+		let sessionsStat: Awaited<ReturnType<typeof lstat>>;
+		try {
+			sessionsStat = await lstat(sessions);
+		} catch (error) {
+			// An agent directory without a sessions directory has saved no transcript.
+			return (error as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "absent" } : INCONCLUSIVE;
+		}
+		if (sessionsStat.isSymbolicLink() || (await realpath(sessions)) !== sessions) return INCONCLUSIVE;
+		const candidates: string[] = [];
+		const buckets = await readdir(sessions, { withFileTypes: true });
+		if (buckets.length > MAX_LINES) return INCONCLUSIVE;
+		let scanned = 0;
+		for (const bucket of buckets) {
+			if (bucket.isSymbolicLink()) return INCONCLUSIVE;
+			if (!bucket.isDirectory()) continue;
+			const directory = join(sessions, bucket.name);
+			if ((await realpath(directory)) !== directory) return INCONCLUSIVE;
+			const files = await readdir(directory, { withFileTypes: true });
+			scanned += files.length;
+			if (scanned > MAX_LINES) return INCONCLUSIVE;
+			for (const file of files) {
+				if (!file.name.endsWith(`_${sessionId}.jsonl`)) continue;
+				if (!file.isFile() || file.isSymbolicLink()) return INCONCLUSIVE;
+				candidates.push(join(directory, file.name));
+			}
+		}
+		if (candidates.length === 0) return { kind: "absent" };
+		if (candidates.length !== 1) return INCONCLUSIVE;
+		const path = candidates[0]!;
+		return (await realpath(path)) === path ? { kind: "found", path } : INCONCLUSIVE;
+	} catch {
+		return INCONCLUSIVE;
+	}
+}
+
+/** The saved transcript path when the search found exactly one; undefined otherwise. */
 export async function locateSavedTranscript(
 	agentDir: string | undefined,
 	sessionId: string,
 ): Promise<string | undefined> {
-	try {
-		if (!agentDir || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId)) return undefined;
-		const root = await realpath(agentDir);
-		const sessions = join(root, "sessions");
-		if ((await lstat(sessions)).isSymbolicLink() || (await realpath(sessions)) !== sessions) return undefined;
-		const candidates: string[] = [];
-		const buckets = await readdir(sessions, { withFileTypes: true });
-		if (buckets.length > MAX_LINES) return undefined;
-		let scanned = 0;
-		for (const bucket of buckets) {
-			if (bucket.isSymbolicLink()) return undefined;
-			if (!bucket.isDirectory()) continue;
-			const directory = join(sessions, bucket.name);
-			if ((await realpath(directory)) !== directory) return undefined;
-			const files = await readdir(directory, { withFileTypes: true });
-			scanned += files.length;
-			if (scanned > MAX_LINES) return undefined;
-			for (const file of files) {
-				if (!file.name.endsWith(`_${sessionId}.jsonl`)) continue;
-				if (!file.isFile() || file.isSymbolicLink()) return undefined;
-				candidates.push(join(directory, file.name));
-			}
-		}
-		if (candidates.length !== 1) return undefined;
-		const path = candidates[0]!;
-		return (await realpath(path)) === path ? path : undefined;
-	} catch {
-		return undefined;
-	}
+	const search = await searchSavedTranscript(agentDir, sessionId);
+	return search.kind === "found" ? search.path : undefined;
 }
 
 /** Internal: reads the failed assistant message from the session transcript with all guards. Returns the message or undefined. */

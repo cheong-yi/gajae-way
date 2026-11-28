@@ -87,6 +87,13 @@ export interface SweepNomination {
 	readonly now: number;
 }
 
+/** The bound session a dead-session sweep judged gone; force retirement re-proves it under the lane lock. */
+export interface DeadSessionNomination {
+	readonly sessionId: string;
+	/** The sweep's clock; the locked recheck evaluates fresh state at this time or later. */
+	readonly now: number;
+}
+
 export type LaneForceRetireReason = "session_dead" | "session_disowned" | "operator_retired" | "operator_abandoned";
 type ForceRetireSettlement = (name: string, opRef: string, reason: LaneForceRetireReason, endedAt: string) => boolean;
 
@@ -418,7 +425,7 @@ export class LaneGovernor {
 	 * proof that the session is gone. If successful, closes as host_lost and rebinds
 	 * the epoch with reason operator_force.
 	 */
-	forceRetire(name: string): Promise<LaneRetireOutcome> {
+	forceRetire(name: string, nominated?: DeadSessionNomination): Promise<LaneRetireOutcome> {
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({
 				retired: false,
@@ -432,7 +439,7 @@ export class LaneGovernor {
 				await this.#recoveryGate?.();
 				if (this.#stopped)
 					return { retired: false as const, sessionKey: workSessionKey(name), reason: "gateway is stopping" };
-				return await this.#forceRetire(name);
+				return await this.#forceRetire(name, nominated);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
 				this.#log(`lane_force_retire_failed name=${name} reason=${detail}`);
@@ -447,7 +454,7 @@ export class LaneGovernor {
 		return task;
 	}
 
-	#forceRetire(name: string): Promise<LaneRetireOutcome> {
+	#forceRetire(name: string, nominated?: DeadSessionNomination): Promise<LaneRetireOutcome> {
 		const sessionKey = workSessionKey(name);
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({ retired: false, sessionKey, reason: "broker_authority_quarantined" });
@@ -459,7 +466,9 @@ export class LaneGovernor {
 			if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 				return { retired: false, sessionKey, reason: "broker_authority_quarantined" };
 			if (this.#stopped) return { retired: false, sessionKey, reason: "gateway is stopping" };
-			const lane = this.activeLanes().find((candidate) => candidate.name === name);
+			const lane = this.activeLanes(nominated ? Math.max(nominated.now, this.#now()) : undefined).find(
+				(candidate) => candidate.name === name,
+			);
 			if (!lane) return { retired: false, sessionKey, reason: "no bound lane for that name" };
 			const job = this.#job(name);
 			const record = job === "corrupt" ? undefined : job;
@@ -477,6 +486,14 @@ export class LaneGovernor {
 			// For force retire, we must have broker liveness proof that the session is dead or disowned,
 			// OR the session must be live but idle with an open attempt (operator abandonment).
 			const liveness = await this.#safeLiveness(lane.sessionId, repo);
+			// A dead-session sweep nominated one bound session on a snapshot taken outside this lock.
+			// Re-prove it here: the same session, still not held for its owner.
+			if (nominated) {
+				if (lane.sessionId !== nominated.sessionId)
+					return { retired: false, sessionKey, reason: `lane was rebound to ${lane.sessionId} since it was selected` };
+				if (this.#doneHeld(lane, liveness))
+					return { retired: false, sessionKey, reason: "done lane is held for its owner" };
+			}
 			const isIdleEnough = lane.idleMs >= this.idleRetireMs;
 			const isOpenAttempt = lane.attemptOpen;
 
@@ -659,18 +676,10 @@ export class LaneGovernor {
 			}
 			const liveness = await this.#safeLiveness(lane.sessionId, repo);
 			if (liveness.live !== false && !liveness.disowned) continue; // Session is still live
-			// A done FirstMate lane waits for its owner until the idle limit. A stopped host with a
-			// saved session stays bound so a correction resumes it; a disowned or deleted one is gone.
-			if (
-				lane.state === "done" &&
-				lane.idleMs < this.idleRetireMs &&
-				!liveness.disowned &&
-				liveness.deleted !== true &&
-				this.#mapped(lane.name)
-			)
-				continue;
+			if (this.#doneHeld(lane, liveness)) continue;
 			try {
-				const outcome = await this.forceRetire(lane.name);
+				// forceRetire re-proves this nomination and the hold under the lane lock.
+				const outcome = await this.forceRetire(lane.name, { sessionId: lane.sessionId, now });
 				if (outcome.retired) retired.push(lane.name);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
@@ -678,6 +687,20 @@ export class LaneGovernor {
 			}
 		}
 		return { count: retired.length, names: retired };
+	}
+
+	/**
+	 * A done FirstMate lane waits for its owner until the idle limit. A stopped host with a saved
+	 * session stays bound so a correction resumes it; a disowned or deleted one is gone.
+	 */
+	#doneHeld(lane: ActiveLane, liveness: { disowned: boolean; deleted?: boolean }): boolean {
+		return (
+			lane.state === "done" &&
+			lane.idleMs < this.idleRetireMs &&
+			!liveness.disowned &&
+			liveness.deleted !== true &&
+			this.#mapped(lane.name)
+		);
 	}
 
 	/** The sweep predicate, evaluated on a fresh lane view; undefined when the lane must stay. */

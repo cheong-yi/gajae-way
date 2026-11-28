@@ -2379,7 +2379,7 @@ export class WorkLaneManager {
 	 */
 	#assertCorrectionPredecessor(
 		evidence: FirstmatePrepare,
-		rotatedEpoch?: number,
+		fresh?: { sessionId: string; epoch: number },
 	): { sessionId: string; epoch: number } | undefined {
 		const { assignment, cause } = evidence;
 		firstmateAssert(cause.kind === "correction", "correction_cause_invalid");
@@ -2415,13 +2415,14 @@ export class WorkLaneManager {
 		const sessionKey = workSessionKey(assignment.name);
 		const binding = this.#db.bindings.getSessionRecord(sessionKey);
 		const released = binding?.sessionId === "" && (binding?.epoch ?? 0) > prior.epoch;
-		const adopted = rotatedEpoch !== undefined && binding !== undefined && binding.epoch >= rotatedEpoch;
+		// A bind-wait retry continues only from the exact binding this call's fresh bind left.
+		const own = fresh !== undefined && binding?.sessionId === fresh.sessionId && binding.epoch === fresh.epoch;
 		firstmateAssert(
 			runtime.sessionKey === sessionKey &&
-				(released || adopted || (binding?.sessionId === prior.sessionId && binding.epoch === prior.epoch)),
+				(released || own || (binding?.sessionId === prior.sessionId && binding.epoch === prior.epoch)),
 			"correction_session_changed",
 		);
-		return released || adopted ? undefined : { sessionId: prior.sessionId, epoch: prior.epoch };
+		return released || own ? undefined : { sessionId: prior.sessionId, epoch: prior.epoch };
 	}
 	/**
 	 * Resumes the bound prior session in place, after every admission check has passed. A live
@@ -2491,7 +2492,7 @@ export class WorkLaneManager {
 			"correction_wake_unrecorded",
 		);
 	}
-	#rotateGoneCorrectionSession(prior: { sessionId: string; epoch: number }, sessionKey: string): number {
+	#rotateGoneCorrectionSession(prior: { sessionId: string; epoch: number }, sessionKey: string): void {
 		const next = this.#db.transaction((tx) => {
 			const current = this.#db.bindings.getSessionRecord(sessionKey);
 			firstmateAssert(
@@ -2503,7 +2504,35 @@ export class WorkLaneManager {
 		console.info(
 			`firstmate_correction_session_rebound origin=${sessionKey} session=${prior.sessionId} epoch=${prior.epoch} nextEpoch=${next}`,
 		);
-		return next;
+	}
+	/**
+	 * A correction refused between its fresh bind and its send leaves a session that never got a
+	 * prompt. Close it and unbind the lane, but only while the binding is still the exact one this
+	 * correction created: a binding that moved since belongs to someone else. A close the broker
+	 * refuses or cannot answer keeps the binding, and native reclamation judges it later.
+	 */
+	async #releaseFreshCorrectionSession(
+		fresh: { sessionId: string; epoch: number },
+		sessionKey: string,
+		repo: string,
+	): Promise<void> {
+		const exact = () => {
+			const current = this.#db.bindings.getSessionRecord(sessionKey);
+			return current?.sessionId === fresh.sessionId && current.epoch === fresh.epoch;
+		};
+		if (fresh.sessionId === "" || !exact()) return;
+		try {
+			await this.#port.close({ sessionId: fresh.sessionId, repo, ifIdle: true });
+		} catch (error) {
+			console.error(
+				`firstmate_correction_fresh_session_kept origin=${sessionKey} session=${fresh.sessionId} epoch=${fresh.epoch} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+			);
+			return;
+		}
+		const next = this.#db.transaction((tx) => (exact() ? this.#db.bindings.rotateEpoch(tx, sessionKey) : undefined));
+		console.info(
+			`firstmate_correction_fresh_session_released origin=${sessionKey} session=${fresh.sessionId} epoch=${fresh.epoch} nextEpoch=${next ?? "unchanged"}`,
+		);
 	}
 	#assertFirstmateAdmission(assignment: FirstmateAssignment): void {
 		const owner = this.#db.work.firstmate;
@@ -2929,6 +2958,10 @@ export class WorkLaneManager {
 			runtime: WorkAttemptRuntime;
 			notice: { readonly text: string; readonly hash: string } | undefined;
 		};
+		// The exact binding this call's fresh correction bind left: first the empty binding it binds
+		// into, then whatever bind recorded there. A bind-wait retry continues only from it, and a
+		// refusal before send releases only it.
+		let correctionFresh: { sessionId: string; epoch: number } | undefined;
 		try {
 			// Each try re-takes the admission lock and re-checks capacity, so a
 			// lane waiting out a broker restart does not hold other lanes' admission.
@@ -2944,8 +2977,6 @@ export class WorkLaneManager {
 					name: input.name,
 				});
 			};
-			// This call's own rotation of a gone correction session, adopted by a bind-wait retry.
-			let correctionRotatedEpoch: number | undefined;
 			prepared = await waitForBroker(
 				`work.bind:${input.name}`,
 				() =>
@@ -2972,28 +3003,37 @@ export class WorkLaneManager {
 							// correction creates and binds nothing. A present session is resumed in place and
 							// bind never runs for it. A missing, deleted or retired one gets a fresh session for
 							// the same task through the ordinary new-lane bind. The old attempt stays immutable.
-							const continued = correction
-								? this.#assertCorrectionPredecessor(correction, correctionRotatedEpoch)
-								: undefined;
+							const continued = correction ? this.#assertCorrectionPredecessor(correction, correctionFresh) : undefined;
 							const resumed = continued
 								? await this.#resumeCorrectionSession(continued, sessionKey, worktreePath)
 								: undefined;
 							// The gone session's binding is rotated first, the way native retire rotates it, so
 							// bind creates the fresh session instead of re-judging a binding already proven gone.
-							if (continued && !resumed)
-								correctionRotatedEpoch = this.#rotateGoneCorrectionSession(continued, sessionKey);
-							binding =
-								resumed ??
-								(await this.#port.bind({
-									originKey: sessionKey,
-									epoch: this.#db.bindings.getSessionRecord(sessionKey)?.epoch ?? 0,
-									repo: worktreePath,
-									codingRegister: true,
-									prewalk: this.#options.prewalk?.() === true,
-									...((input.model ?? this.#options.sessionModel)
-										? { model: input.model ?? this.#options.sessionModel }
-										: {}),
-								}));
+							if (continued && !resumed) this.#rotateGoneCorrectionSession(continued, sessionKey);
+							const freshInto = correction !== undefined && !resumed;
+							if (freshInto) {
+								const into = this.#db.bindings.getSessionRecord(sessionKey);
+								correctionFresh = { sessionId: into?.sessionId ?? "", epoch: into?.epoch ?? 0 };
+							}
+							try {
+								binding =
+									resumed ??
+									(await this.#port.bind({
+										originKey: sessionKey,
+										epoch: this.#db.bindings.getSessionRecord(sessionKey)?.epoch ?? 0,
+										repo: worktreePath,
+										codingRegister: true,
+										prewalk: this.#options.prewalk?.() === true,
+										...((input.model ?? this.#options.sessionModel)
+											? { model: input.model ?? this.#options.sessionModel }
+											: {}),
+									}));
+							} finally {
+								// Still under the admission lock: what bind left, whether it returned or threw, is its own.
+								const after = freshInto ? this.#db.bindings.getSessionRecord(sessionKey) : undefined;
+								if (after && correctionFresh && after.epoch >= correctionFresh.epoch)
+									correctionFresh = { sessionId: after.sessionId, epoch: after.epoch };
+							}
 							if (resumed && continued)
 								firstmateAssert(
 									this.#db.bindings.getSessionRecord(sessionKey)?.sessionId === resumed.sessionId &&
@@ -3072,6 +3112,8 @@ export class WorkLaneManager {
 				throw bindFailed(error);
 			});
 		} catch (error) {
+			// Nothing was prepared: a refusal after a fresh correction bind leaves that session unprompted.
+			if (correctionFresh) await this.#releaseFreshCorrectionSession(correctionFresh, sessionKey, worktreePath);
 			if (createdWorktree && bindAttemptStarted) {
 				console.error(`worktree_creation_retained name=${input.name} reason=session_bind_may_reference_worktree`);
 			} else if (createdWorktree) {
@@ -3096,8 +3138,20 @@ export class WorkLaneManager {
 		const observer = this.#register(runtime);
 		this.#attach(observer);
 		await observer.attaching;
-		if (context.firstmate) this.#assertFirstmateAdmission(context.firstmate.assignment);
-		if (correction) firstmateAssert(this.#binding(runtime), "correction_session_changed");
+		try {
+			if (context.firstmate) this.#assertFirstmateAdmission(context.firstmate.assignment);
+			if (correction) firstmateAssert(this.#binding(runtime), "correction_session_changed");
+		} catch (error) {
+			// Refused before send: the prepared attempt was never submitted. The observer settles it.
+			const current = this.#db.work.workAttemptGet(opRef);
+			if (current && !current.settledAt && !current.terminal && !hasAcceptanceEvidence(current))
+				this.#updateAttempt(opRef, current.version, {
+					terminal: { kind: "local", observedAt: this.#at(), reasonCode: "send_rejected" },
+				});
+			this.#schedule(observer, 0);
+			if (correctionFresh) await this.#releaseFreshCorrectionSession(correctionFresh, sessionKey, worktreePath);
+			throw error;
+		}
 		if (!this.#writeCurrent(observer)) {
 			// This invocation has not called send. That local fact survives broker
 			// revocation, but must not overwrite a concurrent acceptance or terminal.
