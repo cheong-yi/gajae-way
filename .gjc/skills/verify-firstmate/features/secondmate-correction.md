@@ -22,6 +22,7 @@ Preconditions:
 
 - `doctor-test-home.sh` exits 0.
 - The repository has an empty local origin, from `disposable-repo.sh create --local-origin`. With no origin at all, the gateway starts an `awaiting_checks` wait and refuses the correction with `correction_predecessor_not_settled` until that wait times out. That refusal belongs to `failed-attempt-correction`, not to this file.
+- A free lane slot. Lanes held `done` by earlier drives and `plan-and-switch` lanes in `awaiting_checks` each keep a slot. At `work.maxLanes` the start shows `admission_failed` with `work lanes are at capacity`, which is a held result, not a refusal by this path. Count bound `work/task/%` rows in `$TEST_HOME/gateway.db` `sessions` before the mention. A `gajaeway-test-broker` restart stops the hosts, and the dead-session sweep then reclaims stopped lanes that are not held `done`.
 - The lane must reach native `done`, not `attempt_ended`. Done needs a green check on the lane's head. For this drive only, install the test-only `gh` with `install -m 0755 .gjc/skills/verify-firstmate/scripts/fake-green-checks-gh.sh $TEST_HOME/bin/gh`, and mark the repository with `touch $(git -C <repo> rev-parse --path-format=absolute --git-common-dir)/verify-gajaeway-fake-green-checks`. The stub answers only inside a marked repository and logs each call to `verify-gajaeway-fake-green-checks.log` in that git dir. It proves `done` from a stubbed green check, not from GitHub. Remove `$TEST_HOME/bin/gh` in cleanup. Restart nothing; the gateway finds `gh` on its PATH per call.
 
 Steps:
