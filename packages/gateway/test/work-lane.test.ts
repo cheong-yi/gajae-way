@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -1917,6 +1918,122 @@ test("an unbound reservation is abandoned on its own nomination", async () => {
 	}
 	expect(f.owner.abandoned(f.assignment.name)).toBe(true);
 	expect(f.port.closes).toHaveLength(1);
+});
+
+/** A FirstMate lane whose first attempt completed and whose PR checks went green: native `done`. */
+async function heldDoneFixture() {
+	const checks = scriptedChecks({ prNumber: 611, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const start = await startWorker(f);
+	if (!start.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, start.opRef);
+	checks.set({ prNumber: 611, status: "green", failingChecks: [] });
+	await pollUntil(f, () => f.job().state === "done");
+	return { ...f, start };
+}
+
+test("a done FirstMate lane stays bound through sweeps until FirstMate decides, and accepts a correction", async () => {
+	const f = await heldDoneFixture();
+	const bound = f.db.bindings.getSessionRecord(f.start.sessionKey);
+	expect(bound?.sessionId).toBe(f.start.sessionId);
+	// The native predicate still reads job_done; FirstMate holds the result for its owner.
+	expect(f.lanes.boundSweepReason(f.assignment.name)).toBe("job_done");
+	for (let sweep = 0; sweep < 2; sweep++) {
+		expect(await f.lanes.sweep()).toBe(0);
+		expect(await f.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+	}
+	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)).toEqual(bound);
+	expect(f.port.closes).toHaveLength(0);
+	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
+	expect(f.job().state).toBe("done");
+	// The held done lane admits a correction into the same session, through resume and never bind.
+	const bind = spyOn(f.port, "bind");
+	try {
+		const correction = await f.manager.startFirstmateCorrection(correctionInput(f, f.start.opRef));
+		if (!correction.started) throw new Error("the held done lane refused its correction");
+		expect(correction.sessionId).toBe(f.start.sessionId);
+		expect(correction.opRef).not.toBe(f.start.opRef);
+		expect(bind).not.toHaveBeenCalled();
+	} finally {
+		bind.mockRestore();
+	}
+	expect(f.job().state).toBe("running");
+	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)).toEqual(bound);
+});
+
+test("approval and the preserving release close a held done FirstMate lane", async () => {
+	const f = await heldDoneFixture();
+	expect(await f.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+	const input = await approvalInput(f, f.start.opRef);
+	const approved = await f.manager.approveFirstmate(input);
+	if (!approved.recorded) throw new Error(approved.reason);
+	// Approval alone decides nothing about the session; the lane is still held for the release.
+	expect(await f.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe(f.start.sessionId);
+	settleReportDelivery(f, f.start.opRef);
+	// The green checks outcome is its own owed report; the owner's persona consumed it.
+	const prefix = `firstmate-outcome/checks/${createHash("sha256").update(f.assignment.taskId).digest("hex")}/`;
+	const outcomes = f.db.core.metaKeysInRange(prefix, `${prefix}\uffff`);
+	expect(outcomes).toHaveLength(1);
+	const outcome = JSON.parse(f.db.core.metaGet(outcomes[0]!)!) as { route: string; id: string };
+	expect(outcome.route).toBe("persona");
+	consumeReport(f, outcome.id);
+	const released = await f.manager.retireFirstmate({
+		firstmate: {
+			name: input.name,
+			identity: input.identity,
+			ownerId: input.ownerId,
+			messageId: "release-message",
+			thread: input.thread,
+			mandateId: input.mandateId,
+			scope: input.scope,
+			approvalId: approved.approval.approvalId,
+			action: "release_session_preserve_work",
+		},
+	});
+	if (!released.retired) throw new Error(released.reason);
+	expect(f.port.closes).toEqual([{ sessionId: f.start.sessionId, repo: f.assignment.worktree.path, ifIdle: true }]);
+	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe("");
+	expect(f.owner.released(f.assignment.name)).toBe(true);
+	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
+	expect(f.job().state).toBe("done");
+});
+
+test("the idle limit abandons a held done FirstMate lane and keeps the job done", async () => {
+	const f = await heldDoneFixture();
+	const stamp = f.db.bindings.sessionClock(f.start.sessionKey)?.lastActivityAt;
+	if (!stamp) throw new Error("a settled lane has no activity stamp");
+	const activity = Date.parse(stamp);
+	const early = activity + f.lanes.idleRetireMs - 1;
+	expect(await f.manager.sweepFirstmate(early)).toEqual({ abandoned: [], held: [] });
+	expect(f.port.closes).toHaveLength(0);
+	const due = activity + f.lanes.idleRetireMs;
+	const retire = spyOn(f.lanes, "retire");
+	try {
+		expect(await f.manager.sweepFirstmate(due)).toEqual({ abandoned: [f.assignment.name], held: [] });
+		expect(retire).toHaveBeenCalledTimes(1);
+		expect(retire.mock.calls[0]![2]).toEqual({ sessionId: f.start.sessionId, reason: "job_done", now: due });
+	} finally {
+		retire.mockRestore();
+	}
+	expect(f.port.closes).toEqual([{ sessionId: f.start.sessionId, repo: f.assignment.worktree.path, ifIdle: true }]);
+	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe("");
+	expect(f.owner.abandoned(f.assignment.name)).toBe(true);
+	expect(f.owner.released(f.assignment.name)).toBe(false);
+	expect(f.job().state).toBe("done");
+});
+
+test("an unbound done reservation waits for its session clock before abandonment", async () => {
+	const f = await heldDoneFixture();
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	expect((await f.lanes.retireAllDead()).names).toEqual([f.assignment.name]);
+	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe("");
+	expect(await f.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
+	const later = Date.now() + f.lanes.idleRetireMs + 60_000;
+	expect(await f.manager.sweepFirstmate(later)).toEqual({ abandoned: [f.assignment.name], held: [] });
+	expect(f.owner.abandoned(f.assignment.name)).toBe(true);
+	expect(f.job().state).toBe("done");
 });
 
 for (const state of ["pending", "inflight", "failed_ambiguous", "expired", "missing"] as const) {

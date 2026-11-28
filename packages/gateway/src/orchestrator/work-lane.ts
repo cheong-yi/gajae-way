@@ -1224,7 +1224,8 @@ export class WorkLaneManager {
 		}
 	}
 	/**
-	 * Closes a mapped reservation on the same clocks as an ordinary lane.
+	 * Closes a mapped reservation on the same clocks as an ordinary lane, except that a done
+	 * lane waits for FirstMate to accept its result and only the idle limit abandons it.
 	 * The record is an abandonment, not a preserving release. An open attempt stays.
 	 * A dirty checkout is held. The assignment row and the worktree stay.
 	 */
@@ -1250,15 +1251,19 @@ export class WorkLaneManager {
 
 	/**
 	 * The sweep's nomination. A bound lane is due on the ordinary sweep predicate, so native
-	 * retire re-proves it under the lane lock. An unbound reservation (session id "") has
-	 * nothing to close and is due on its job state or its session clock; native retire
-	 * refuses it if a lane was bound since, and the abandonment re-proves it under the lock.
+	 * retire re-proves it under the lane lock. A done job is the result FirstMate has not
+	 * accepted yet: it stays bound, open to approval, release, or a correction, until the
+	 * idle limit. An unbound reservation (session id "") has nothing to close and is due on
+	 * an aborted job or its session clock; native retire refuses it if a lane was bound since.
+	 * The abandonment re-proves every nomination under the lock.
 	 */
 	#firstmateSweepDue(name: string, now: number): SweepNomination | undefined {
 		const lane = this.#options.lanes.activeLanes(now).find((candidate) => candidate.name === name);
 		if (lane) {
 			const reason = this.#options.lanes.boundSweepReason(name, now);
-			return reason === undefined ? undefined : { sessionId: lane.sessionId, reason, now };
+			if (reason === undefined) return undefined;
+			if (reason === "job_done" && lane.idleMs < this.#options.lanes.idleRetireMs) return undefined;
+			return { sessionId: lane.sessionId, reason, now };
 		}
 		let job: LaneJobRecord | undefined;
 		try {
@@ -1267,8 +1272,7 @@ export class WorkLaneManager {
 			return undefined;
 		}
 		if (job?.attempts.some((attempt) => attempt.endedAt === undefined)) return undefined;
-		if (job && (job.state === "done" || job.state === "aborted"))
-			return { sessionId: "", reason: job.state === "done" ? "job_done" : "job_aborted", now };
+		if (job?.state === "aborted") return { sessionId: "", reason: "job_aborted", now };
 		const clock = this.#db.bindings.sessionClock(workSessionKey(name));
 		const stamp = clock?.lastActivityAt ?? clock?.createdAt;
 		if (!stamp) return undefined;
@@ -1322,9 +1326,13 @@ export class WorkLaneManager {
 						owner.attemptsForTask(current.taskId).some((attempt) => owner.releaseForAttempt(attempt.opRef))
 					)
 						return "release_pending";
-					// An unbound reservation has no native predicate; re-prove FirstMate's own under the lock.
-					if (nomination?.sessionId === "" && this.#firstmateSweepDue(name, nomination.now)?.sessionId !== "")
-						return "reservation no longer qualifies for abandonment";
+					// Native retire re-proves its own predicate. FirstMate's done hold and an unbound
+					// reservation have no native predicate; re-prove FirstMate's own under the lock.
+					if (nomination) {
+						const due = this.#firstmateSweepDue(name, Math.max(nomination.now, this.#now()));
+						if (due?.sessionId !== nomination.sessionId || due.reason !== nomination.reason)
+							return "reservation no longer qualifies for abandonment";
+					}
 					const changed = await dirtyCheckout(assignment.worktree.path);
 					if (changed) return changed;
 					// Only now, with the decision current, is the pane fenced and closed.
