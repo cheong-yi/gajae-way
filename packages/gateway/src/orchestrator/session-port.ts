@@ -460,6 +460,14 @@ export type LastAssistantUnreadableCode =
 	| "last_assistant_non_text_item";
 
 /** A protocol-safe diagnosis for an invalid `session.last_assistant` page. */
+/** `resume` proved the session cannot be restored: it has no unique saved transcript. */
+export class SessionUnresumableError extends Error {
+	constructor(sessionId: string) {
+		super(`cannot resume session ${sessionId}: no unique saved transcript`);
+		this.name = "SessionUnresumableError";
+	}
+}
+
 export class LastAssistantUnreadableError extends Error {
 	readonly code: LastAssistantUnreadableCode;
 
@@ -1438,8 +1446,7 @@ export class BrokerSessionPort implements SessionPort {
 			// and the saved transcript `sessionPath`, which gjc itself verifies
 			// belongs to that cwd and session id.
 			const sessionPath = await locateSavedTranscript(this.#authority.canonicalAgentDir, input.sessionId);
-			if (sessionPath === undefined)
-				throw new Error(`cannot resume session ${input.sessionId}: no unique saved transcript`);
+			if (sessionPath === undefined) throw new SessionUnresumableError(input.sessionId);
 			this.#assertOwned(input);
 			// A completed or pending close belongs to the old host incarnation.
 			// Delete it before resume: the broker may create a new live host and

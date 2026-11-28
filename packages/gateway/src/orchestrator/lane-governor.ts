@@ -659,6 +659,16 @@ export class LaneGovernor {
 			}
 			const liveness = await this.#safeLiveness(lane.sessionId, repo);
 			if (liveness.live !== false && !liveness.disowned) continue; // Session is still live
+			// A done FirstMate lane waits for its owner until the idle limit. A stopped host with a
+			// saved session stays bound so a correction resumes it; a disowned or deleted one is gone.
+			if (
+				lane.state === "done" &&
+				lane.idleMs < this.idleRetireMs &&
+				!liveness.disowned &&
+				liveness.deleted !== true &&
+				this.#mapped(lane.name)
+			)
+				continue;
 			try {
 				const outcome = await this.forceRetire(lane.name);
 				if (outcome.retired) retired.push(lane.name);
@@ -722,7 +732,10 @@ export class LaneGovernor {
 		};
 	}
 
-	async #liveness(sessionId: string, repo: string): Promise<{ live: boolean | undefined; disowned: boolean }> {
+	async #liveness(
+		sessionId: string,
+		repo: string,
+	): Promise<{ live: boolean | undefined; disowned: boolean; deleted?: boolean }> {
 		// A retried release can arrive after its binding was already cleared.
 		if (sessionId === "") return { live: false, disowned: true };
 		if (!this.#port.liveness) return { live: undefined, disowned: false };
@@ -733,7 +746,10 @@ export class LaneGovernor {
 	 * Safe liveness probe: catches errors and logs them instead of throwing.
 	 * Errors are conservative: assume session is still alive (live: undefined).
 	 */
-	async #safeLiveness(sessionId: string, repo: string): Promise<{ live: boolean | undefined; disowned: boolean }> {
+	async #safeLiveness(
+		sessionId: string,
+		repo: string,
+	): Promise<{ live: boolean | undefined; disowned: boolean; deleted?: boolean }> {
 		try {
 			return await this.#liveness(sessionId, repo);
 		} catch (error) {

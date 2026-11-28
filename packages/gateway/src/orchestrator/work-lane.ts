@@ -93,7 +93,7 @@ import {
 	workAttemptReportId,
 } from "../store/groups/work";
 import type { WriteTx } from "../store/tx";
-import { type BrokerWaitOptions, isBrokerUnavailable, waitForBroker } from "./broker";
+import { type BrokerWaitOptions, GjcCliUnavailableError, isBrokerUnavailable, waitForBroker } from "./broker";
 import { isEmbeddedModuleDir } from "./embedded-module";
 import { readFailedTransportCause } from "./failed-turn-evidence";
 import { paneClosed, paneDeliveryGuard, readChildPane, readLanePane } from "./firstmate-pane";
@@ -116,6 +116,7 @@ import {
 	type SessionBinding,
 	type SessionLiveness,
 	type SessionPort,
+	SessionUnresumableError,
 	type WorkerOutputEvidence,
 	type WorkerOutputPartial,
 } from "./session-port";
@@ -2372,12 +2373,19 @@ export class WorkLaneManager {
 	 * Every correction admission fact that does not need the broker, checked before any bind.
 	 * Returns the bound prior session the correction continues, or undefined when a close or
 	 * retirement cleared the binding (empty session, later epoch) and a fresh session may bind.
-	 * A binding rebound to another session refuses.
+	 * `rotatedEpoch` is this call's own rotation of a gone session: a retry of the bind wait
+	 * adopts that binding, even one whose fresh session was recorded before indexing finished.
+	 * Any other rebinding refuses.
 	 */
-	#assertCorrectionPredecessor(evidence: FirstmatePrepare): { sessionId: string; epoch: number } | undefined {
+	#assertCorrectionPredecessor(
+		evidence: FirstmatePrepare,
+		rotatedEpoch?: number,
+	): { sessionId: string; epoch: number } | undefined {
 		const { assignment, cause } = evidence;
 		firstmateAssert(cause.kind === "correction", "correction_cause_invalid");
 		this.#assertFirstmateAdmission(assignment);
+		// A recorded release, pending or done, admits no fresh work; refuse it before any bind.
+		firstmateAssert(!this.#db.work.firstmate.releaseRecorded(assignment.taskId), "task_release_pending_or_completed");
 		const job = this.#job(assignment.name);
 		const tail = job?.attempts.at(-1);
 		const prior = this.#db.work.firstmate.attempt(cause.priorOpRef);
@@ -2407,18 +2415,21 @@ export class WorkLaneManager {
 		const sessionKey = workSessionKey(assignment.name);
 		const binding = this.#db.bindings.getSessionRecord(sessionKey);
 		const released = binding?.sessionId === "" && (binding?.epoch ?? 0) > prior.epoch;
+		const adopted = rotatedEpoch !== undefined && binding !== undefined && binding.epoch >= rotatedEpoch;
 		firstmateAssert(
 			runtime.sessionKey === sessionKey &&
-				(released || (binding?.sessionId === prior.sessionId && binding.epoch === prior.epoch)),
+				(released || adopted || (binding?.sessionId === prior.sessionId && binding.epoch === prior.epoch)),
 			"correction_session_changed",
 		);
-		return released ? undefined : { sessionId: prior.sessionId, epoch: prior.epoch };
+		return released || adopted ? undefined : { sessionId: prior.sessionId, epoch: prior.epoch };
 	}
 	/**
 	 * Resumes the bound prior session in place, after every admission check has passed. A live
-	 * session is kept and a saved one restored. Returns undefined when the session is missing,
-	 * deleted or unresumable, so the caller binds a fresh session for the same task. A session
-	 * saved for another workspace refuses. Only native resume runs here; it creates nothing.
+	 * session is kept and a saved one restored. Returns undefined only on proof the session is
+	 * gone: the broker disowns it, reports it deleted, or has no saved transcript for it. The
+	 * caller then binds a fresh session for the same task. Unknown liveness waits for the broker;
+	 * any other resume failure refuses the correction and replaces nothing. A session saved for
+	 * another workspace refuses. Only native resume runs here; it creates nothing.
 	 */
 	async #resumeCorrectionSession(
 		prior: { sessionId: string; epoch: number },
@@ -2433,19 +2444,29 @@ export class WorkLaneManager {
 			);
 			return undefined;
 		};
-		let state: SessionLiveness | undefined;
-		try {
-			state = await this.#port.liveness?.({ sessionId: prior.sessionId, repo });
-		} catch (error) {
-			if (authority(error)) throw error;
-		}
+		const read = async (): Promise<SessionLiveness | undefined> => {
+			try {
+				return await this.#port.liveness?.({ sessionId: prior.sessionId, repo });
+			} catch (error) {
+				if (authority(error)) throw error;
+				return undefined;
+			}
+		};
+		const gone = (state: SessionLiveness | undefined) => state?.disowned === true || state?.deleted === true;
+		const state = await read();
 		firstmateAssert(state?.workspace === undefined || state.workspace === repo, "correction_session_changed");
-		if (state?.disowned || state?.deleted === true) return unresumable(state.deleted ? "deleted" : "missing");
+		if (gone(state)) return unresumable(state?.deleted ? "deleted" : "missing");
+		// Native bind keeps a binding it cannot judge; so does a correction. The bind wait retries.
+		if (state?.live === undefined)
+			throw new GjcCliUnavailableError(`liveness of ${prior.sessionId} is unknown; correction waits`);
 		try {
 			return await this.#port.resume({ sessionId: prior.sessionId, repo, originKey: sessionKey, epoch: prior.epoch });
 		} catch (error) {
 			if (authority(error)) throw error;
-			return unresumable(error instanceof Error ? error.message : String(error));
+			if (error instanceof SessionUnresumableError) return unresumable(error.message);
+			const after = await read();
+			if (gone(after)) return unresumable(after?.deleted ? "deleted" : "missing");
+			throw error;
 		}
 	}
 	/**
@@ -2470,7 +2491,7 @@ export class WorkLaneManager {
 			"correction_wake_unrecorded",
 		);
 	}
-	#rotateGoneCorrectionSession(prior: { sessionId: string; epoch: number }, sessionKey: string): void {
+	#rotateGoneCorrectionSession(prior: { sessionId: string; epoch: number }, sessionKey: string): number {
 		const next = this.#db.transaction((tx) => {
 			const current = this.#db.bindings.getSessionRecord(sessionKey);
 			firstmateAssert(
@@ -2482,6 +2503,7 @@ export class WorkLaneManager {
 		console.info(
 			`firstmate_correction_session_rebound origin=${sessionKey} session=${prior.sessionId} epoch=${prior.epoch} nextEpoch=${next}`,
 		);
+		return next;
 	}
 	#assertFirstmateAdmission(assignment: FirstmateAssignment): void {
 		const owner = this.#db.work.firstmate;
@@ -2922,6 +2944,8 @@ export class WorkLaneManager {
 					name: input.name,
 				});
 			};
+			// This call's own rotation of a gone correction session, adopted by a bind-wait retry.
+			let correctionRotatedEpoch: number | undefined;
 			prepared = await waitForBroker(
 				`work.bind:${input.name}`,
 				() =>
@@ -2948,13 +2972,16 @@ export class WorkLaneManager {
 							// correction creates and binds nothing. A present session is resumed in place and
 							// bind never runs for it. A missing, deleted or retired one gets a fresh session for
 							// the same task through the ordinary new-lane bind. The old attempt stays immutable.
-							const continued = correction ? this.#assertCorrectionPredecessor(correction) : undefined;
+							const continued = correction
+								? this.#assertCorrectionPredecessor(correction, correctionRotatedEpoch)
+								: undefined;
 							const resumed = continued
 								? await this.#resumeCorrectionSession(continued, sessionKey, worktreePath)
 								: undefined;
 							// The gone session's binding is rotated first, the way native retire rotates it, so
 							// bind creates the fresh session instead of re-judging a binding already proven gone.
-							if (continued && !resumed) this.#rotateGoneCorrectionSession(continued, sessionKey);
+							if (continued && !resumed)
+								correctionRotatedEpoch = this.#rotateGoneCorrectionSession(continued, sessionKey);
 							binding =
 								resumed ??
 								(await this.#port.bind({

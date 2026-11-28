@@ -763,6 +763,17 @@ export class FirstmateStore {
 		return match;
 	}
 
+	/** A release intent exists for some attempt of this task, pending or completed. */
+	releaseRecorded(taskId: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM firstmate_release_intents i JOIN firstmate_attempts a ON a.op_ref = i.op_ref WHERE a.task_id = ? LIMIT 1",
+				)
+				.get(taskId) !== null
+		);
+	}
+
 	initial(taskId: string): FirstmateAttempt | undefined {
 		const row = this.#db
 			.prepare("SELECT op_ref FROM firstmate_attempts WHERE task_id = ? AND ordinal = 0")
@@ -838,14 +849,7 @@ export class FirstmateStore {
 		assertCause(cause, assignment);
 		firstmateAssert(typeof text === "string" && text.length > 0, "input_missing");
 		// Intent survives restart and remains after completion. Neither state admits fresh work.
-		firstmateAssert(
-			!this.#db
-				.prepare(
-					"SELECT 1 FROM firstmate_release_intents i JOIN firstmate_attempts a ON a.op_ref = i.op_ref WHERE a.task_id = ? LIMIT 1",
-				)
-				.get(assignment.taskId),
-			"task_release_pending_or_completed",
-		);
+		firstmateAssert(!this.releaseRecorded(assignment.taskId), "task_release_pending_or_completed");
 		firstmateAssert(
 			runtime.mode !== "historical" &&
 				runtime.sessionKey === `work/task/${assignment.name}` &&
