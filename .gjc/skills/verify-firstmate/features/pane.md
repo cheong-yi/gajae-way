@@ -7,6 +7,7 @@ The pane is the secondmate persona that starts and then watches one running lane
 - `pane-opens` opens from the assignment, before the lane exists.
 - `pane-claimed-once` claims the pane before the create request. A concurrent submission, or a replay while the claim is unconfirmed, is held with `pane_open_requested_not_retried` and opens no second thread. A replay after a confirmed open reuses the pane. A claimed create that Discord never confirms stays held and is not retried.
 - `pane-starts-lane` starts the lane with one ordinary work start, not with `--firstmate`.
+- `pane-close-dead-session` closes the pane with the idle-fenced `session.close` (`ifIdle: true`). A refusal for a session the broker reports not live or disowned releases the pane and logs `persona_close_session_gone`; a refusal for a live session, or one whose liveness probe cannot answer, stays held. A probe that fails with an authority error keeps the binding and can change the hold's reason.
 - `pane-does-not-edit` leaves the worktree commit unchanged by the pane session.
 
 ## How to get to it (user POV)
@@ -20,11 +21,12 @@ Preconditions:
 - This file has no passing live evidence.
 - The local check does not post to Discord and does not restart a service.
 
-- **Local check.** Run `.gjc/skills/verify-firstmate/scripts/pane-order-check.sh`. Exit 0 is the explicit check that `--firstmate` creates no lane, the opening line is a bot notice with no author, the pane's ordinary start creates the lane, two concurrent submissions send one create request, and the recorded child parent is the channel the adapter reports. Exit 1 means one of those tests failed. This command does not prove a live Discord `parent_id`.
+- **Local check.** Run `.gjc/skills/verify-firstmate/scripts/pane-order-check.sh`. Exit 0 is the explicit check that `--firstmate` creates no lane, the opening line is a bot notice with no author, the pane's ordinary start creates the lane, two concurrent submissions send one create request, the recorded child parent is the channel the adapter reports, and a refused idle-fenced pane close releases only a session proven gone. Exit 1 means one of those tests failed. This command does not prove a live Discord `parent_id`.
 - **Live order.** A later drive still has to follow this file. Proof remains the worker JSONL plus public work status. A pass on `plan-and-switch` does not cover this file.
 
 ## Gotchas
 
 - Ending the lane and then reading the pane does not prove the pane during the run.
 - A `pane_open_requested_not_retried` hold after a timed-out create is not cleared by resubmitting. Find the thread in Discord, or ask the owner; the gateway does not retry it.
+- A refused idle-fenced close of a dead pane releases the pane without a forced close, and the next sweep's retry clears the release or abandonment hold. It does not by itself retire the lane: the worker session close and an open checks cycle can still hold it. The gateway's recorded pending `session.close_if_idle` intent is not released early; it becomes eligible for the pending-intent prune after 24 hours.
 - Observed while `smoke-live-20261111T085741Z` was `in_flight`. Pane session `17637edb-5373-4dda-a269-5f509f0a888e`, thread `1569999950589206611`, cwd the test workspace. Tools were `read` and `gajaeway work status` only. The worktree commit was still `098839f`. Snapshot: `/home/cheongnet/gajaeway/verify-scratch/live-20261111T085741Z/pane-while-running.json`. Operator-bot stand-in.

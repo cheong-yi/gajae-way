@@ -42,6 +42,7 @@ import { GjcRuntimeError, sanitizeDiagnostic, sanitizeDiagnosticDetail } from ".
 import {
 	isPermanentBindFailure,
 	isPermanentRefusal,
+	isSessionBusy,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
 	modelRefusalCode,
@@ -3042,7 +3043,15 @@ class OriginActor {
 			// That refusal propagates, the session stays bound, and the caller retries later.
 			await this.#manager.port.close({ sessionId, repo: this.#manager.repo, ifIdle: true });
 		} catch (error) {
-			if (sdkStatusErrorCode(error) !== "session_unavailable") throw error;
+			if (isSessionBusy(error)) throw error;
+			// gjc refuses an idle-fenced close of a host that is no longer live, and reports
+			// that refusal with an unknown outcome. As with the lane governor's close, a
+			// session proven gone counts as closed; a live or unanswerable one stays bound.
+			if (!(await this.#sessionProvablyGone(sessionId, error))) throw error;
+			this.#manager.log(
+				`persona_close_session_gone origin=${this.originKey} session=${sessionId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
 		}
 		await this.#closeObserver("session_closed");
 		database.transaction((tx) => database.bindings.rotateEpoch(tx, this.originKey));

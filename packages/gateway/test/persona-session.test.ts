@@ -7313,3 +7313,79 @@ for (const errorCode of ["invalid_preset", "internal"] as const) {
 		expect(preflightLog).toContain(`preset-${errorCode}`);
 	});
 }
+
+/**
+ * gjc 0.22.0 refuses an idle-fenced close of a host that is no longer live and
+ * reports that refusal through the CLI as `operation_failed` with an unknown
+ * outcome, not `busy` and not `session_unavailable`. The FirstMate pane close
+ * has no fallback of its own: it reuses the lane governor's rule that a session
+ * proven gone counts as closed.
+ */
+function idleCloseRefused(): GjcCliError {
+	return new GjcCliError("gjc sdk session raw reported failure", 0, "", {
+		code: "operation_failed",
+		category: "operation",
+		message: "Session endpoint could not accept an idle-fenced close.",
+		outcomeCertainty: "unknown",
+		retryability: "unknown",
+	});
+}
+
+/** Binds one idle session so the pane close has a session id to close. */
+async function bindIdleSession(port: ScriptedSessionPort) {
+	enqueue("pane-close", "work the lane");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "pane session turn did not start");
+	const send = port.sends[0]!;
+	port.complete(send.opRef, "lane work finished");
+	await eventually(
+		() => database!.inbox.turnRow(send.opRef)?.turn_state === "done" && manager!.state(KEY) === "idle",
+		"pane session turn did not settle",
+	);
+	return send;
+}
+
+test("an idle-fenced pane close refused for a session the broker reports not live releases the pane", async () => {
+	const port = new ScriptedSessionPort();
+	const logs: string[] = [];
+	await harness(port, {}, (line) => logs.push(line));
+	const send = await bindIdleSession(port);
+	port.setSessionState(send.sessionId, { live: false, deleted: false });
+	port.closeOutcomes.set(send.sessionId, [idleCloseRefused()]);
+
+	expect(await manager!.closeIfIdle(KEY)).toBe(true);
+	expect(port.closes).toEqual([{ sessionId: send.sessionId, repo: join(home, "workspace"), ifIdle: true }]);
+	expect(logs.some((line) => line.startsWith(`persona_close_session_gone origin=${KEY}`))).toBe(true);
+	// The pane is released the same way a session_unavailable close releases it.
+	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(1);
+});
+
+test("an idle-fenced pane close refused for a live session stays held", async () => {
+	const port = new ScriptedSessionPort();
+	const logs: string[] = [];
+	await harness(port, {}, (line) => logs.push(line));
+	const send = await bindIdleSession(port);
+	port.closeOutcomes.set(send.sessionId, [idleCloseRefused()]);
+
+	await expect(manager!.closeIfIdle(KEY)).rejects.toThrow("reported failure");
+	expect(logs.some((line) => line.startsWith("persona_close_session_gone"))).toBe(false);
+	// Nothing was retired: the binding keeps its epoch and the pane stays bound.
+	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
+	expect(database!.bindings.getSessionRecord(KEY)?.sessionId).toBe(send.sessionId);
+});
+
+test("an idle-fenced pane close refused with an unanswerable liveness probe stays held", async () => {
+	class UnanswerableLivenessPort extends ScriptedSessionPort {
+		override async liveness(input: { sessionId: string; repo: string }) {
+			if (this.closeOutcomes.size > 0) throw new Error("broker unavailable");
+			return await super.liveness(input);
+		}
+	}
+	const port = new UnanswerableLivenessPort();
+	await harness(port, {});
+	const send = await bindIdleSession(port);
+	port.closeOutcomes.set(send.sessionId, [idleCloseRefused()]);
+
+	await expect(manager!.closeIfIdle(KEY)).rejects.toThrow("reported failure");
+	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
+});

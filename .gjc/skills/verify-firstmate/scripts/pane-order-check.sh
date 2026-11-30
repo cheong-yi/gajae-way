@@ -18,8 +18,12 @@ echo "pane-order-check: closeout holds the report until the pane turn finishes"
 bun test packages/gateway/test/server.test.ts -t "holds a steered native report"
 closeout=$?
 
-if ((wire != 0 || closeout != 0)); then
-	echo "pane-order-check: failed wire=$wire closeout=$closeout"
+echo "pane-order-check: a refused idle-fenced pane close releases only a session proven gone"
+bun test packages/gateway/test/persona-session.test.ts -t "idle-fenced pane close"
+paneclose=$?
+
+if ((wire != 0 || closeout != 0 || paneclose != 0)); then
+	echo "pane-order-check: failed wire=$wire closeout=$closeout paneclose=$paneclose"
 	exit 1
 fi
 echo "pane-order-check: ok"
