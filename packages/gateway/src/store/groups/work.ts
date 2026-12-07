@@ -630,6 +630,11 @@ export class FirstmateStore {
 				});
 	}
 
+	/** The persona in this thread submitted a FirstMate assignment: it is that task's FirstMate. */
+	threadAssigned(threadKey: string): boolean {
+		return this.#db.prepare("SELECT 1 FROM firstmate_assignments WHERE thread_key = ? LIMIT 1").get(threadKey) !== null;
+	}
+
 	assignment(name: string): FirstmateAssignment | undefined {
 		const row = this.#db
 			.prepare("SELECT task_id, assignment_json FROM firstmate_assignments WHERE lane_name = ?")

@@ -265,7 +265,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		expect(childBinds).toBe(1);
 		await until(() => childSends().length === 1);
 		const kickoffText =
-			"The pane for FirstMate lane `pane` is open. The lane does not exist yet; its notice gives the ordinary start command.";
+			"The task thread for FirstMate lane `pane` is open. Work has not started; its notice gives the ordinary start command.";
 		const kickoff = db.inbox.messageDisposition(originKey(child), "firstmate-pane-kickoff:pane")?.message;
 		expect(kickoff?.source).toBe("lane_report");
 		expect(kickoff?.engagement_json).toBeNull();
@@ -283,6 +283,17 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 			});
 		await personaDirective(assignment.thread, "owner-directives");
 		await until(() => db.inbox.watchRows().length === 1);
+		// Owner decision 2026-12-03: only the FirstMate persona reports to the captain this way.
+		const sendFor = (where: OriginRef) => {
+			const sessionId = db.bindings.getSessionRecord(originKey(where))?.sessionId;
+			return sessionId ? port.sendAttempts.find((input) => input.sessionId === sessionId) : undefined;
+		};
+		const firstmatePreamble = sendFor(assignment.thread)?.systemPreamble ?? "";
+		expect(firstmatePreamble).toContain("You are FirstMate for this thread; the owner is the captain.");
+		expect(firstmatePreamble).toContain("Below deck: progress, retries, timings, commands, mechanics. Never news.");
+		expect(firstmatePreamble).toContain('Say "nothing needs you" only when there is no decision and no risk.');
+		expect(firstmatePreamble).toContain('"If you say nothing:" what happens and when');
+		expect(firstmatePreamble).not.toContain("Soft budget");
 		await until(() =>
 			db.outbox
 				.rows()
@@ -303,6 +314,9 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		await until(
 			() => db.inbox.messageDisposition(originKey(ordinaryThread), "unowned-directives")?.message.turn_state === "done",
 		);
+		const ordinaryPreamble = sendFor(ordinaryThread)?.systemPreamble ?? "";
+		expect(ordinaryPreamble).toContain("## Staying responsive while you work");
+		expect(ordinaryPreamble).not.toContain("Below deck:");
 		expect(db.inbox.watchRows()).toHaveLength(1);
 		expect(
 			db.outbox
@@ -324,6 +338,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		await until(() => childSends().length === 3);
 		expect(childBinds).toBe(1);
 		const preamble = childSends()[2]!.systemPreamble ?? "";
+		expect(preamble).not.toContain("Below deck:");
 		expect(preamble).toContain("FirstMate secondmate pane");
 		expect(preamble).toContain("task pane-task, lane `pane`");
 		expect(preamble).toContain(`[WAKE:${originKey(assignment.thread)}]`);
@@ -1252,7 +1267,7 @@ test("a closed room still opens the pane, and the notice is not stamped as the a
 		expect(notices).toEqual([
 			expect.objectContaining({
 				role: "assistant",
-				text: "The pane for FirstMate lane `refused` is open. The lane does not exist yet; its notice gives the ordinary start command.",
+				text: "The task thread for FirstMate lane `refused` is open. Work has not started; its notice gives the ordinary start command.",
 			}),
 		]);
 		expect(JSON.stringify(notices)).not.toContain("stranger");

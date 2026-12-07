@@ -507,7 +507,7 @@ for (const { output, state, unavailable } of [
 				if (
 					input.text.includes(parentOpening) ||
 					input.text.includes("[Internal report from another Gajae session") ||
-					input.text.includes("The pane for FirstMate lane")
+					input.text.includes("The task thread for FirstMate lane")
 				)
 					scripted.complete(input.opRef, "[SILENT]");
 				if (input.text === "ordinary run") scripted.complete(input.opRef, "ordinary result");

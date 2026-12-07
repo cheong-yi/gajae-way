@@ -3091,6 +3091,20 @@ export function firstmateChildNotice(store: Store, origin: OriginRef): string | 
 	].join("\n");
 }
 
+/** The persona that took a FirstMate assignment tells the captain a different kind of report. */
+export function firstmateCaptainNotice(store: Store, origin: OriginRef): string | undefined {
+	if (origin.kind !== "thread" || !store.work.firstmate.threadAssigned(originKey(origin))) return undefined;
+	return [
+		"## Reporting to the captain",
+		"You are FirstMate for this thread; the owner is the captain.",
+		"Below deck: progress, retries, timings, commands, mechanics. Never news.",
+		"Message the captain for a decision only they can make, review-ready work, finished findings, a real blocker, a risk, or anything irreversible.",
+		'The first line names the decision or risk itself, not a status. Say "nothing needs you" only when there is no decision and no risk.',
+		'Each decision is one numbered item: the choice, your recommendation and why in one sentence, and "If you say nothing:" what happens and when. Opening a PR, posting in public, deleting, deploying, and touching the captain\'s own files never happen on silence.',
+		"Bold one line for any call you made alone, with how to undo it.",
+	].join("\n");
+}
+
 /** True when the pane is closed or absent; false when its persona is still busy. */
 async function closeFirstmatePane(runtime: Runtime, store: Store, name: string): Promise<boolean> {
 	const pane = readLanePane(store, name);
@@ -3210,7 +3224,7 @@ async function openFirstmatePane(
 		});
 		store.core.metaSet(intentKey, JSON.stringify({ requestId, taskId: assignment.taskId, state: "recorded" }));
 		// The opening line is the bot's own notice. It is not a chat message from the assignment author.
-		const notice = `The pane for FirstMate lane \`${assignment.name}\` is open. The lane does not exist yet; its notice gives the ordinary start command.`;
+		const notice = `The task thread for FirstMate lane \`${assignment.name}\` is open. Work has not started; its notice gives the ordinary start command.`;
 		const kickoffId = `firstmate-pane-kickoff:${assignment.name}`;
 		const noticeTurnId = crypto.randomUUID();
 		const payload = runtime.delivery.prepare(noticeTurnId, childOrigin, notice);
@@ -4143,6 +4157,7 @@ async function createInboundTurnLifecycle(
 	const systemPreamble = [
 		await runtime.persona.systemPreamble(),
 		currentConversationNotice(origin),
+		...[firstmateCaptainNotice(options.database, origin)].filter((notice) => notice !== undefined),
 		...[firstmateChildNotice(options.database, origin)].filter((notice) => notice !== undefined),
 		ATTACHMENT_SCOPE_NOTICE,
 		ACTION_GUARD_SYSTEM_NOTICE,
