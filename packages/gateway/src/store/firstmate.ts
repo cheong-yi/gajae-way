@@ -81,7 +81,7 @@ export function assignmentJson(value: FirstmateAssignment): string {
 		"mandate_missing",
 	);
 	firstmateAssert(
-		[mandate.checkRetries, mandate.commit, mandate.push].every((flag) => typeof flag === "boolean"),
+		[mandate.commit, mandate.push].every((flag) => typeof flag === "boolean"),
 		"authority_missing",
 	);
 	firstmateAssert(
@@ -105,7 +105,6 @@ export function assignmentJson(value: FirstmateAssignment): string {
 		mandate: {
 			id: mandate.id,
 			text: mandate.text,
-			checkRetries: mandate.checkRetries,
 			commit: mandate.commit,
 			push: mandate.push,
 		},

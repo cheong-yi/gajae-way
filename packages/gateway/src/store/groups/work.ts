@@ -139,6 +139,18 @@ const RELEASED_LANES =
 const HOLD_PREFIX = "firstmate-hold/";
 const holdPrefix = (kind: FirstmateHoldRecord["kind"], name: string) => `${HOLD_PREFIX}${kind}/${name}/`;
 
+/** Why the task's checks cycle ended red, for the correction that answers it. */
+export interface FirstmateChecksRed {
+	readonly taskId: string;
+	readonly opRef: string;
+	readonly prNumber: number;
+	readonly headSha: string;
+	readonly failingChecks: readonly string[];
+}
+
+const CHECKS_RED_PREFIX = "firstmate-checks-red/";
+const CHECKS_CORRECTION_PREFIX = "firstmate-checks-corrections/";
+
 /** Immutable policy/evidence stays under the existing work table owner, outside journal replay. */
 export class FirstmateStore {
 	readonly #db: GroupDb;
@@ -635,6 +647,45 @@ export class FirstmateStore {
 		return this.#db.prepare("SELECT 1 FROM firstmate_assignments WHERE thread_key = ? LIMIT 1").get(threadKey) !== null;
 	}
 
+	/** Records the red cycle the secondmate decides on; the next check-driven correction clears it. */
+	recordChecksRed(evidence: FirstmateChecksRed): void {
+		this.#core.metaSet(CHECKS_RED_PREFIX + evidence.taskId, JSON.stringify(evidence));
+	}
+
+	checksRed(taskId: string): FirstmateChecksRed | undefined {
+		const raw = this.#core.metaGet(CHECKS_RED_PREFIX + taskId);
+		if (raw === undefined) return undefined;
+		const value = JSON.parse(raw) as FirstmateChecksRed;
+		firstmateAssert(
+			value.taskId === taskId &&
+				identityText(value.opRef) &&
+				identityText(value.headSha) &&
+				Number.isSafeInteger(value.prNumber) &&
+				value.prNumber > 0 &&
+				Array.isArray(value.failingChecks) &&
+				value.failingChecks.every(identityText),
+			"checks_red_corrupt",
+		);
+		return value;
+	}
+
+	clearChecksRed(taskId: string): void {
+		this.#core.metaDelete(CHECKS_RED_PREFIX + taskId);
+	}
+
+	/** Check-driven corrections already admitted for this task; the cap outlives a settled cycle. */
+	checksCorrections(taskId: string): number {
+		const raw = this.#core.metaGet(CHECKS_CORRECTION_PREFIX + taskId);
+		if (raw === undefined) return 0;
+		const count = Number(raw);
+		firstmateAssert(Number.isSafeInteger(count) && count >= 0, "checks_correction_count_corrupt");
+		return count;
+	}
+
+	recordChecksCorrection(taskId: string, count: number): void {
+		this.#core.metaSet(CHECKS_CORRECTION_PREFIX + taskId, String(count));
+	}
+
 	assignment(name: string): FirstmateAssignment | undefined {
 		const row = this.#db
 			.prepare("SELECT task_id, assignment_json FROM firstmate_assignments WHERE lane_name = ?")
@@ -896,15 +947,9 @@ export class FirstmateStore {
 					previous.ordinal === record.attempts.length - 2,
 				"retry_attempt_mismatch",
 			);
-			if (cause.kind === "checks") {
-				firstmateAssert(assignment.mandate.checkRetries, "retry_lineage_mismatch");
-				firstmateAssert(
-					record.awaitingChecks?.retries === cause.retryOrdinal &&
-						record.awaitingChecks.prNumber === cause.prNumber &&
-						record.awaitingChecks.headSha === cause.headSha,
-					"retry_cycle_mismatch",
-				);
-			} else {
+			// FirstMate no longer prepares a checks-driven attempt; only a correction continues a task.
+			firstmateAssert(cause.kind === "correction", "cause_invalid");
+			if (cause.kind === "correction") {
 				firstmateAssert(!this.correction(assignment.taskId, cause, text), "correction_already_attempted");
 				const nativeJson = this.#work.laneJobJson(runtime.jobId);
 				const native = nativeJson === undefined ? undefined : parseLaneJobRecord(nativeJson);

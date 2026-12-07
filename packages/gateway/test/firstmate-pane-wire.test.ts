@@ -164,7 +164,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		ownerId: "owner",
 		messageId: "assignment",
 		thread: { platform: "discord", kind: "thread", conversationId: "parent-thread", parentId: "cockpit" },
-		mandate: { id: "mandate", text: "Fix the scoped parser", checkRetries: false, commit: false, push: false },
+		mandate: { id: "mandate", text: "Fix the scoped parser", commit: false, push: false },
 		worktree: {
 			path,
 			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),
@@ -575,7 +575,7 @@ test("FirstMate journey without Discord: assign, child message, close, follow-up
 		ownerId: "owner",
 		messageId: "assignment",
 		thread,
-		mandate: { id: "mandate", text: "Fix the scoped parser", checkRetries: false, commit: false, push: false },
+		mandate: { id: "mandate", text: "Fix the scoped parser", commit: false, push: false },
 		worktree: {
 			path,
 			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),
@@ -839,7 +839,7 @@ test("FirstMate lane closed without abandonment: approval recorded, closeout clo
 		ownerId: "owner",
 		messageId: "assignment",
 		thread,
-		mandate: { id: "mandate", text: "Fix the scoped parser", checkRetries: false, commit: false, push: false },
+		mandate: { id: "mandate", text: "Fix the scoped parser", commit: false, push: false },
 		worktree: {
 			path,
 			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),
@@ -1201,7 +1201,7 @@ test("a closed room still opens the pane, and the notice is not stamped as the a
 		ownerId: "stranger",
 		messageId: "assignment",
 		thread: { platform: "discord", kind: "thread", conversationId: "parent-thread", parentId: "cockpit" },
-		mandate: { id: "mandate", text: "Fix the scoped parser", checkRetries: false, commit: false, push: false },
+		mandate: { id: "mandate", text: "Fix the scoped parser", commit: false, push: false },
 		worktree: {
 			path,
 			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),
@@ -1321,7 +1321,7 @@ test("concurrent and replayed FirstMate submissions claim the pane before the cr
 		ownerId: "owner",
 		messageId: "assignment",
 		thread: { platform: "discord", kind: "thread", conversationId: "parent-thread", parentId: "cockpit" },
-		mandate: { id: "mandate", text: "Fix the scoped parser", checkRetries: false, commit: false, push: false },
+		mandate: { id: "mandate", text: "Fix the scoped parser", commit: false, push: false },
 		worktree: {
 			path,
 			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),

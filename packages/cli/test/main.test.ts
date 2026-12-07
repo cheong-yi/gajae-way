@@ -1291,7 +1291,7 @@ describe("work operator commands", () => {
 		ownerId: "owner-exact",
 		messageId: "message-exact",
 		thread: { platform: "discord", kind: "thread", conversationId: "thread-exact", parentId: "parent-exact" },
-		mandate: { id: "mandate-exact", text: "Scoped task\n한글", checkRetries: true, commit: false, push: false },
+		mandate: { id: "mandate-exact", text: "Scoped task\n한글", commit: false, push: false },
 		worktree: { path: "/repo/task", commonDir: "/repo/.git", gitDir: "/repo/.git/worktrees/task", branch: "task" },
 	};
 

@@ -262,7 +262,7 @@ test("FirstMate work.retire dispatch holds a steered native report until its par
 		ownerId: "fixture-owner",
 		messageId: "assignment-message",
 		thread: { platform: "discord", kind: "thread", conversationId: "fixture-thread", parentId: "fixture-parent" },
-		mandate: { id: "closeout-mandate", text: "Scoped local result", checkRetries: false, commit: false, push: false },
+		mandate: { id: "closeout-mandate", text: "Scoped local result", commit: false, push: false },
 		worktree: {
 			path,
 			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),
@@ -475,7 +475,6 @@ for (const { output, state, unavailable } of [
 			mandate: {
 				id: "wire-mandate",
 				text: "Produce only the scoped local result.",
-				checkRetries: false,
 				commit: false,
 				push: false,
 			},

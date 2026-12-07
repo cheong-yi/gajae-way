@@ -31,6 +31,7 @@ import {
 	LATEST_SCHEMA_VERSION,
 	Store,
 } from "../src/store";
+import { assignmentJson } from "../src/store/firstmate";
 import {
 	resolveLaneReportOrigin,
 	terminalEvidence,
@@ -186,7 +187,6 @@ async function firstmateFixture() {
 		mandate: {
 			id: "mandate-a",
 			text: "Preserve exact input: 한글\nno implicit push\n",
-			checkRetries: true,
 			commit: false,
 			push: false,
 		},
@@ -229,10 +229,10 @@ function prepareFirstmate(f: Awaited<ReturnType<typeof firstmateFixture>>) {
 	});
 }
 
-async function correctionFixture(checkRetries = false, state: "attempt_ended" | "done" = "attempt_ended") {
+async function correctionFixture(state: "attempt_ended" | "done" = "attempt_ended") {
 	const base = await firstmateFixture();
-	const assignment = { ...base.assignment, mandate: { ...base.assignment.mandate, checkRetries } };
-	const f = { ...base, assignment, evidence: { ...base.evidence, assignment } };
+	const assignment = base.assignment;
+	const f = { ...base, assignment, evidence: base.evidence };
 	prepareFirstmate(f);
 	f.database.transaction((tx) =>
 		updateAttempt(f.database, tx, f.runtime.opRef, 0, {
@@ -569,7 +569,7 @@ describe("FirstMate immutable decisions and preserving-release persistence", () 
 
 	for (const completed of [false, true]) {
 		test(`${completed ? "completed release" : "pending intent"} holds fresh preparation after store restart`, async () => {
-			const f = await correctionFixture(true);
+			const f = await correctionFixture();
 			const approval = decisionFixture(f);
 			const intent = preservingIntent(approval);
 			f.database.transaction((tx) => {
@@ -655,7 +655,7 @@ describe("FirstMate immutable decisions and preserving-release persistence", () 
 
 	for (const state of ["attempt_ended", "done"] as const) {
 		test(`records acceptance without changing native ${state} or journal`, async () => {
-			const f = await correctionFixture(false, state);
+			const f = await correctionFixture(state);
 			const approval = decisionFixture(f);
 			const before = prepareState(f);
 			f.database.transaction((tx) => f.owner.recordApproval(tx, approval));
@@ -1194,106 +1194,9 @@ describe("FirstMate immutable store attribution", () => {
 		});
 	}
 
-	test("check attribution retains predecessor and input while actual ordinal differs from spent retry budget", async () => {
-		const f = await firstmateFixture();
-		prepareFirstmate(f);
-		const initial = f.owner.initial(f.assignment.taskId);
-		const closed = closeAttempt({ record: f.record, opRef: f.runtime.opRef, endState: "completed", endedAt: END });
-		// Seed native receipt state through store primitives, not a transport/send proof.
-		expect(
-			f.database.transaction((tx) =>
-				updateAttempt(f.database, tx, f.runtime.opRef, 0, {
-					sendPhase: "accepted",
-					sendEvidence: { source: "receipt", observedAt: START },
-				}),
-			)?.version,
-		).toBe(1);
-		const payload = buildDeliveryPayload(
-			f.runtime.opRef,
-			f.assignment.thread,
-			"store fixture result",
-			f.runtime.deliveryId,
-		)!;
-		const admission: WorkAttemptAdmission = {
-			kind: "persona",
-			row: {
-				messageId: f.runtime.reportId,
-				originKey: originKey(f.assignment.thread),
-				originRefJson: JSON.stringify(f.assignment.thread),
-				body: payload.text,
-				receivedAt: END,
-			},
-			fallbackPayload: payload,
-		};
-		expect(
-			f.database.transaction((tx) => settleAttempt(f.database, tx, f.runtime.opRef, 1, closed, f.settlement, admission))
-				?.runtime.settledAt,
-		).toBe(END);
-		const waiting = transitionToAwaitingChecks({ record: closed, at: END, prNumber: 7, headSha: "a".repeat(40) });
-		// A failed bind can spend native budget without adding an attempt. This tests store lineage only.
-		const spent = recordChecksRetry(recordChecksRetry(waiting, END), END);
-		f.database.transaction((tx) =>
-			f.database.work.putLaneJob(tx, {
-				...spent,
-				laneKey: f.runtime.laneKey,
-				json: JSON.stringify(spent),
-			}),
-		);
-		const opRef = "gw-firstmate-checks";
-		const record = appendAttempt(spent, { opRef, sessionId: SESSION, startedAt: END });
-		const runtime: WorkAttemptRuntime = {
-			...f.runtime,
-			opRef,
-			startedAt: END,
-			reportId: workAttemptReportId(f.database.instanceId, f.runtime.jobId, opRef),
-			deliveryId: workAttemptDeliveryId(f.database.instanceId, f.runtime.jobId, opRef),
-		};
-		const cause = {
-			kind: "checks" as const,
-			priorOpRef: f.runtime.opRef,
-			prNumber: 7,
-			headSha: "a".repeat(40),
-			failingChecks: ["unit", "lint"],
-			retryOrdinal: 2,
-		};
-		const evidence: FirstmatePrepare = { assignment: f.assignment, cause, text: "Repair these checks only.\n한글\n" };
-		const before = prepareState(f);
-		for (const invalid of [
-			{ ...cause, priorOpRef: "gw-wrong-prior" },
-			{ ...cause, retryOrdinal: 1 },
-			{ ...cause, headSha: "b".repeat(40) },
-			{ ...cause, prNumber: 8 },
-		]) {
-			expect(() =>
-				f.database.transaction((tx) =>
-					f.database.work.workAttemptPrepare(tx, runtime, record, true, { ...evidence, cause: invalid }),
-				),
-			).toThrow("FirstMate admission refused");
-			expect(prepareState(f)).toEqual(before);
-		}
-		f.database.transaction((tx) => {
-			f.database.work.workAttemptPrepare(tx, runtime, record, true, evidence);
-			touchWorkSession(f.database, tx, runtime, END);
-		});
-		expect(f.owner.attempt(opRef)).toEqual({
-			opRef,
-			taskId: f.assignment.taskId,
-			jobId: runtime.jobId,
-			sessionId: SESSION,
-			epoch: runtime.epoch,
-			ordinal: 1,
-			cause,
-			text: evidence.text,
-			preparedAt: END,
-		});
-		expect(f.owner.initial(f.assignment.taskId)).toEqual(initial);
-		expect(f.owner.assignment("a")?.mandate).toEqual(f.assignment.mandate);
-		expect(f.database.work.workAttemptGet(opRef)).toEqual(runtime);
-	});
-
 	for (const state of ["attempt_ended", "done"] as const) {
 		test(`owner correction from settled ${state} appends exact input without check authority or changing prior evidence`, async () => {
-			const f = await correctionFixture(false, state);
+			const f = await correctionFixture(state);
 			const c = f.correction;
 			const before = prepareState(f);
 			const prior = f.database.work.workAttemptGet(f.runtime.opRef);
@@ -1333,7 +1236,6 @@ describe("FirstMate immutable store attribution", () => {
 				preparedAt: END,
 			});
 			expect(f.owner.assignment("a")).toEqual(f.assignment);
-			expect(f.owner.assignment("a")?.mandate.checkRetries).toBe(false);
 			expect(firstmateRows(f.raw).assignments).toEqual(before.evidence.assignments);
 			expect(firstmateRows(f.raw).attempts).toEqual(expect.arrayContaining(before.evidence.attempts));
 			expect(f.database.work.workAttemptGet(f.runtime.opRef)).toEqual(prior);
@@ -1469,75 +1371,59 @@ describe("FirstMate immutable store attribution", () => {
 		});
 	}
 
-	test("checks retries remain a separate cause after owner correction", async () => {
-		const f = await correctionFixture(true);
-		const c = f.correction;
-		c.prepare();
-		const closed = closeAttempt({ record: c.record, opRef: c.runtime.opRef, endState: "completed", endedAt: END });
-		f.database.transaction((tx) =>
-			updateAttempt(f.database, tx, c.runtime.opRef, 0, {
-				sendPhase: "accepted",
-				sendEvidence: { source: "receipt", observedAt: END },
-			}),
-		);
-		const payload = buildDeliveryPayload(
-			c.runtime.opRef,
-			f.assignment.thread,
-			"corrected result",
-			c.runtime.deliveryId,
-		)!;
-		f.database.transaction((tx) =>
-			settleAttempt(f.database, tx, c.runtime.opRef, 1, closed, f.settlement, {
-				kind: "persona",
-				row: {
-					messageId: c.runtime.reportId,
-					originKey: originKey(f.assignment.thread),
-					originRefJson: JSON.stringify(f.assignment.thread),
-					body: payload.text,
-					receivedAt: END,
-				},
-				fallbackPayload: payload,
-			}),
-		);
-		const spent = recordChecksRetry(
-			recordChecksRetry(
-				transitionToAwaitingChecks({ record: closed, at: END, prNumber: 7, headSha: "a".repeat(40) }),
-				END,
-			),
-			END,
-		);
-		f.database.transaction((tx) =>
-			f.database.work.putLaneJob(tx, { ...spent, laneKey: c.runtime.laneKey, json: JSON.stringify(spent) }),
-		);
-		const opRef = "gw-checks-after-correction";
-		const record = appendAttempt(spent, { opRef, sessionId: SESSION, startedAt: END });
-		const runtime = {
-			...c.runtime,
+	test("a stored checks-cause attempt still loads after the cause stopped being produced", async () => {
+		const f = await correctionFixture();
+		const prior = f.owner.attempt(f.runtime.opRef)!;
+		const opRef = "gw-legacy-checks";
+		const legacy = {
+			...prior,
 			opRef,
-			reportId: workAttemptReportId(f.database.instanceId, c.runtime.jobId, opRef),
-			deliveryId: workAttemptDeliveryId(f.database.instanceId, c.runtime.jobId, opRef),
-		};
-		const evidence: FirstmatePrepare = {
-			assignment: f.assignment,
+			ordinal: 1,
 			cause: {
-				kind: "checks",
-				priorOpRef: c.runtime.opRef,
+				kind: "checks" as const,
+				priorOpRef: prior.opRef,
 				prNumber: 7,
 				headSha: "a".repeat(40),
 				failingChecks: ["unit"],
-				retryOrdinal: 2,
+				retryOrdinal: 1,
 			},
 			text: "Repair only failed checks",
+			preparedAt: END,
 		};
-		const before = firstmateRows(f.raw);
-		f.database.transaction((tx) => f.database.work.workAttemptPrepare(tx, runtime, record, true, evidence));
-		expect(f.owner.attempt(opRef)?.ordinal).toBe(2);
-		expect(f.owner.attempt(opRef)?.cause).toEqual(evidence.cause);
-		expect(firstmateRows(f.raw).attempts).toEqual(expect.arrayContaining(before.attempts));
-		expect(f.owner.correction(f.assignment.taskId, c.cause, c.evidence.text)?.opRef).toBe(c.runtime.opRef);
+		f.raw
+			.query(
+				"INSERT INTO firstmate_attempts (op_ref, task_id, lane_name, ordinal, record_json) VALUES (?, ?, ?, ?, ?)",
+			)
+			.run(opRef, f.assignment.taskId, f.assignment.name, 1, JSON.stringify(legacy));
+		expect(f.owner.attempt(opRef)).toEqual(legacy);
+		expect(f.owner.attemptsForTask(f.assignment.taskId).map((attempt) => attempt.opRef)).toContain(opRef);
+});
+
+	test("a stored assignment carrying the retired checkRetries flag still loads", async () => {
+		const f = await firstmateFixture();
+		const stored = JSON.parse(JSON.stringify(f.assignment)) as Record<string, unknown>;
+		(stored.mandate as Record<string, unknown>).checkRetries = false;
+		f.raw
+			.query(
+				"INSERT INTO firstmate_assignments (task_id, lane_name, owner_id, message_id, thread_key, worktree_path, git_dir, assignment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			)
+			.run(
+				f.assignment.taskId,
+				f.assignment.name,
+				f.assignment.ownerId,
+				f.assignment.messageId,
+				originKey(f.assignment.thread),
+				f.assignment.worktree.path,
+				f.assignment.worktree.gitDir,
+				JSON.stringify(stored),
+			);
+		const loaded = f.owner.assignment(f.assignment.name);
+		expect(loaded?.taskId).toBe(f.assignment.taskId);
+		expect(loaded?.mandate).toMatchObject({ id: f.assignment.mandate.id, commit: false, push: false });
+		expect(assignmentJson(loaded!)).not.toContain("checkRetries");
 	});
 
-	test("projection wipe and repeated replay preserve attribution bytes and every native identity", async () => {
+test("projection wipe and repeated replay preserve attribution bytes and every native identity", async () => {
 		const f = await firstmateFixture();
 		prepareFirstmate(f);
 		f.database.transaction((tx) =>

@@ -75,7 +75,6 @@ EXAMPLE only: save the following shape as `firstmate-example.json` after replaci
   "mandate": {
     "id": "EXAMPLE_MANDATE_ID",
     "text": "Inspect the assigned scratch checkout and report findings internally; no publication or cleanup.",
-    "checkRetries": false,
     "commit": false,
     "push": false
   },

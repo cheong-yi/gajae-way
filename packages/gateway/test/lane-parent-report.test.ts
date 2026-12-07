@@ -355,7 +355,7 @@ test("settled FirstMate lane reports once through the native lane_report wake; t
 		ownerId: "owner",
 		messageId: "assignment",
 		thread: origin,
-		mandate: { id: "mandate", text: "Trace the reported failure", checkRetries: false, commit: false, push: false },
+		mandate: { id: "mandate", text: "Trace the reported failure", commit: false, push: false },
 		worktree: {
 			path: worktreePath,
 			commonDir: await realpath(git("-C", worktreePath, "rev-parse", "--path-format=absolute", "--git-common-dir")),

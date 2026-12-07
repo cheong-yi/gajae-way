@@ -778,7 +778,6 @@ export interface WorkFirstmateAssignmentParams {
 	readonly mandate: {
 		readonly id: string;
 		readonly text: string;
-		readonly checkRetries: boolean;
 		readonly commit: boolean;
 		readonly push: boolean;
 	};

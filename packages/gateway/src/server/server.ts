@@ -781,8 +781,8 @@ function assertFirstmateWire(value: unknown): asserts value is WorkFirstmateAssi
 		!workObject(mandate) ||
 		!workString(mandate.id) ||
 		!workString(mandate.text) ||
-		["checkRetries", "commit", "push"].some((key) => typeof mandate[key] !== "boolean") ||
-		Object.keys(mandate).some((key) => !["id", "text", "checkRetries", "commit", "push"].includes(key))
+		["commit", "push"].some((key) => typeof mandate[key] !== "boolean") ||
+		Object.keys(mandate).some((key) => !["id", "text", "commit", "push"].includes(key))
 	)
 		invalidWorkWire("firstmate.mandate");
 	if (
