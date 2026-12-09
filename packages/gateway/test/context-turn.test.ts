@@ -466,10 +466,12 @@ test("index policy upgrade restores the omitted project before the first turn's 
 	const sessionPort = sessionPortFromScript({
 		bind: async (key, epoch) => ({ sessionId: `session-${key}-${epoch}` }),
 		respond: async (_session, _text, preamble) => {
-			preambles.push(preamble ?? "");
 			// The map the bootstrap read was refreshed by initialization, not by a
-			// capture that ran earlier in the turn.
-			dailyAtBootstrap.push(await readdir(join(root, "daily")));
+			// capture that ran earlier in the turn. Read the directory before recording
+			// the preamble, so the wait below never sees one without the other.
+			const daily = await readdir(join(root, "daily"));
+			dailyAtBootstrap.push(daily);
+			preambles.push(preamble ?? "");
 			return "ok";
 		},
 	});

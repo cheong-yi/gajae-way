@@ -5,12 +5,13 @@ decisions, and checks that the lane's slot is free afterwards.
 
     release-lane.py --lane NAME --out DIR [test-home]
 
-Run it before cleanup destroys the worktree. Writes approve-NAME.json, retire-NAME.json
+Run it before cleanup destroys the worktree, and destroy nothing when it exits 1.
+A retire held only on an unconsumed lane report is retried for up to 3 minutes. Writes approve-NAME.json, retire-NAME.json
 and release-NAME.log to DIR. Reads gateway.db read-only. Prints PASS/FAIL lines.
 Exit 0: approval recorded `accept_outcome`, retire returned `retired: true`, and the
 lane's `work/task/NAME` session row is unbound. Exit 1: any of those failed. Exit 64: usage.
 """
-import argparse, json, os, sqlite3, subprocess, sys
+import argparse, json, os, sqlite3, subprocess, sys, time
 
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument("--lane", required=True)
@@ -94,7 +95,14 @@ print(f"PASS approval recorded {result['approval']['approvalId']} accept_outcome
 retire = {"firstmate": {**binding, "messageId": f"verify-release-closeout-{name}", "approvalId": result["approval"]["approvalId"], "action": "release_session_preserve_work"}}
 path = f"{out}/retire-{name}.json"
 json.dump(retire, open(path, "w"))
-code, text = run("work", "retire", "--firstmate", path)
+# The pane may not have consumed the lane's outcome report yet; that hold clears on its own.
+# Retry only that hold, for up to 3 minutes. Any other hold is a result.
+for _ in range(18):
+    code, text = run("work", "retire", "--firstmate", path)
+    if '"release_obligations_unsettled"' not in text or '"report_unconsumed"' not in text:
+        break
+    print("WAIT retire held on report_unconsumed; retrying in 10 s", flush=True)
+    time.sleep(10)
 result = json.loads(text) if text.startswith("{") else {}
 if code != 0 or result.get("retired") is not True:
     fail(f"retire held: {text[:400]}")
