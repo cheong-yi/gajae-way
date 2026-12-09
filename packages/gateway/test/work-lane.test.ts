@@ -3900,6 +3900,14 @@ test("the pane corrects a red cycle with the red report's id, and only that repo
 	// It is check-driven: it spends the hard bound and answers the red cycle.
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
+	// A pane that lost the reply retries the same request and gets the saved attempt back.
+	const replay = await f.manager.startFirstmateCorrection({ ...input, messageId: reportId }, pane);
+	expect(replay).toMatchObject({ started: true, opRef: admitted.opRef });
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	// The cleared report authorizes nothing new.
+	await expect(
+		f.manager.startFirstmateCorrection({ ...input, messageId: reportId, text: "something else" }, pane),
+	).rejects.toBeDefined();
 });
 
 test("FirstMate check-driven corrections stop at the hard bound", async () => {

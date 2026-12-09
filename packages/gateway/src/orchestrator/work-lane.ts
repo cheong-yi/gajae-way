@@ -2303,7 +2303,20 @@ export class WorkLaneManager {
 				assignment.thread.threadVisibility === input.thread.threadVisibility,
 			"correction_authority_mismatch",
 		);
-		this.#assertCorrectionCaller(assignment, input.messageId, input.priorOpRef, callerSessionId);
+		const correctionCause = {
+			kind: "correction" as const,
+			priorOpRef: input.priorOpRef,
+			ownerId: input.ownerId,
+			messageId: input.messageId,
+			mandateId: input.mandateId,
+		};
+		this.#assertCorrectionCaller(
+			assignment,
+			input.messageId,
+			input.priorOpRef,
+			callerSessionId,
+			() => owner.correction(assignment.taskId, correctionCause, input.text) !== undefined,
+		);
 		const evidence: FirstmatePrepare = {
 			assignment,
 			cause: {
@@ -2520,7 +2533,8 @@ export class WorkLaneManager {
 		assignment: FirstmateAssignment,
 		messageId: string,
 		priorOpRef: string,
-		callerSessionId?: string,
+		callerSessionId: string | undefined,
+		replayed: () => boolean,
 	): void {
 		const caller = callerSessionId ? this.#db.bindings.originForSessionId(callerSessionId) : undefined;
 		if (caller === undefined) return;
@@ -2535,7 +2549,10 @@ export class WorkLaneManager {
 		);
 		firstmateAssert(
 			this.#db.inbox.wakeRecorded(caller, pane.personaOriginKey, messageId) ||
-				this.#redReportDelivered(assignment, caller, messageId, priorOpRef),
+				this.#redReportDelivered(assignment, caller, messageId, priorOpRef) ||
+				// An exact replay of a correction already admitted from this pane returns its saved
+				// attempt; the red marker it answered is cleared once that attempt runs.
+				replayed(),
 			"correction_wake_unrecorded",
 		);
 	}
