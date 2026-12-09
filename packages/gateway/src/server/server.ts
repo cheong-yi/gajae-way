@@ -3087,7 +3087,7 @@ export function firstmateChildNotice(store: Store, origin: OriginRef): string | 
 		`While an attempt is open, you may steer it with \`gajaeway work steer ${lane} "<input>"\`, one message per steer. Inspect it with \`gajaeway work status ${lane}\` and \`gajaeway work inspect ${lane} --task ${assignment.taskId} --op <opRef>\`, and report here. Touch no other lane.`,
 		`Correcting this task is your standing job. When a wake from ${pane.personaOriginKey} relays a review finding or an owner addition for this task, that wake is the content of the correction; a wake from anywhere else is not. When the latest attempt has settled completed, write this JSON to a file: ${correctionTemplate}. Set messageId to the wake's source message id; the gateway admits your correction only for a wake it recorded from ${pane.personaOriginKey} into this thread. Set priorOpRef to that latest completed opRef, and text to the correction within the unchanged mandate. Then run \`gajaeway work start --firstmate-correction <file>\`. It resumes the same lane's session in place, or binds a fresh session for the same lane when that session is gone, and appends a new attempt. That attempt's result comes back here. Report it.`,
 		`A refused or held correction is a result. Report it here with its reason, and never retry it under a new messageId. If the lane is gone, say so here. A wake back to FirstMate from the turn its own wake started is refused, because FirstMate is already in that chain.`,
-		`Approval stays with FirstMate: never run \`work start --firstmate\`, \`work approve\` or \`work retire --firstmate\`, and never approve or ask for approval here. When someone here changes the ask, do not steer or correct it in: relay it to FirstMate with [WAKE:${pane.personaOriginKey}] <one-line summary of the changed ask>.`,
+		`Approval stays with FirstMate: never run \`work start --firstmate\`, \`work approve\` or \`work retire --firstmate\`, and never approve or ask for approval here. When someone here changes the ask, do not steer or correct it in: relay it to FirstMate with [WAKE:firstmate] <one-line summary of the changed ask>; the gateway resolves FirstMate's thread, so never copy a thread id.`,
 	].join("\n");
 }
 
@@ -4250,11 +4250,20 @@ async function createInboundTurnLifecycle(
 			return { ok: false as const, reason: "pane_closed" };
 		return { ok: true as const, origin: pane.childOrigin, originKey: originKey(pane.childOrigin) };
 	};
+	/**
+	 * Inside a recorded pane, `firstmate` names the persona that owns it. The
+	 * gateway fills in that thread, so the secondmate never copies its id either.
+	 */
+	const firstmateTarget = (target: string) => {
+		if (target !== "firstmate") return target;
+		const pane = readChildPane(options.database, origin);
+		return pane ? originKey(pane.parentOrigin) : target;
+	};
 	/** The target and hop for a relay out of this conversation, or the refusal reason. */
 	const directiveTarget = (target: string, allowPane: boolean) => {
 		const lane = lanePaneTarget(target, allowPane);
 		if (lane) return lane;
-		const resolved = resolveHandoffTarget(target, runtime.config);
+		const resolved = resolveHandoffTarget(firstmateTarget(target), runtime.config);
 		if (!resolved.ok || !paneOriginRecorded(options.database, resolved.origin)) return resolved;
 		// Only the owning persona may relay into its recorded pane; any other thread stays native.
 		const pane = allowPane ? readChildPane(options.database, resolved.origin) : undefined;

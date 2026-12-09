@@ -205,6 +205,10 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 				heldChildOpRef = input.opRef;
 				return;
 			}
+			if (input.text.includes("Do not change the public API")) {
+				scripted.complete(input.opRef, "Noted.\n[WAKE:firstmate] the owner narrowed the ask");
+				return;
+			}
 			scripted.complete(input.opRef, input.text.includes("Run pane directives") ? directive : "[SILENT]");
 		},
 		onBind: (input) => {
@@ -351,7 +355,15 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		expect(preamble).not.toContain("Below deck:");
 		expect(preamble).toContain("FirstMate secondmate pane");
 		expect(preamble).toContain("task pane-task, lane `pane`");
-		expect(preamble).toContain(`[WAKE:${originKey(assignment.thread)}]`);
+		expect(preamble).toContain("[WAKE:firstmate]");
+		expect(preamble).not.toContain(`[WAKE:${originKey(assignment.thread)}]`);
+		// The pane's `firstmate` wake reaches the owning persona's thread without the pane copying its id.
+		await until(() => {
+			const sessionId = db.bindings.getSessionRecord(originKey(assignment.thread))?.sessionId;
+			return port.sendAttempts.some(
+				(input) => input.sessionId === sessionId && input.text.includes("the owner narrowed the ask"),
+			);
+		});
 		// Owner decision 2026-11-28: the secondmate sends the same-task correction; approval stays with FirstMate.
 		expect(preamble).toContain("never run `work start --firstmate`, `work approve` or `work retire --firstmate`");
 		expect(preamble).toContain("never approve or ask for approval here");
