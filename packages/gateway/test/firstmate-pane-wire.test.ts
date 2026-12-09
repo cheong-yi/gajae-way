@@ -196,7 +196,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 	let childBinds = 0;
 	let holdChildTurn = false;
 	let heldChildOpRef: string | undefined;
-	const directive = `[POST:${originKey(child)}] Owner pane note\n[WAKE:${originKey(child)}] Information only\n[WATCH:${originKey(child)}] 30m wait for human child input`;
+	const directive = `[POST:${originKey(child)}] Owner pane note\n[WAKE:lane:pane] Information only\n[WATCH:${originKey(child)}] 30m wait for human child input`;
 	const port = new ScriptedSessionPort({
 		onSend: (input, scripted) => {
 			if (input.sessionId === db.bindings.getSessionRecord("work/task/pane")?.sessionId) return;
@@ -324,6 +324,16 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 				.some(
 					(row) =>
 						row.origin_key === originKey(ordinaryThread) && JSON.parse(row.payload_json).text.includes("not_a_channel"),
+				),
+		).toBe(true);
+		// A lane-name wake resolves only for the persona that owns the lane.
+		expect(
+			db.outbox
+				.rows()
+				.some(
+					(row) =>
+						row.origin_key === originKey(ordinaryThread) &&
+						JSON.parse(row.payload_json).text === "Wake for lane:pane failed: not_your_lane. Nothing was sent there.",
 				),
 		).toBe(true);
 		const send = (messageId: string, text = "Do not change the public API") =>
