@@ -4,7 +4,9 @@
 #
 #   disposable-repo.sh create  <path>   fresh repo, no remotes, one setup commit, /.worktrees ignored
 #   disposable-repo.sh create --local-origin <path>
-#                                       the same, plus remote origin = an empty bare repo at <path>.origin.git
+#                                       the same, plus remote origin = an empty bare repo at
+#                                       <path>.origin/<basename>.git, so the origin's repository
+#                                       name, and the pane's repo slug, is the path's basename
 #   disposable-repo.sh destroy <path>   remove its worktrees, the repo itself, and its local origin if any
 #
 # Both subcommands refuse a path inside this checkout, inside the shared source
@@ -52,10 +54,16 @@ inside() {
 	[[ $1 == "$2" || $1 == "$2"/* ]]
 }
 
+local_origin_path() {
+	# local_origin_path <repo root>: where create --local-origin puts the bare origin.
+	echo "$1.origin/$(basename -- "$1").git"
+}
+
 helper_origin() {
 	# helper_origin <repo root>: true when the repository's only fetch and push URL is the
 	# marked, bare, remote-free origin this helper created beside it.
-	local root=$1 origin=$1.origin.git
+	local root=$1 origin
+	origin=$(local_origin_path "$1")
 	[[ $(git -C "$root" remote get-url --all origin) == "$origin" ]] || return 1
 	[[ $(git -C "$root" remote get-url --push --all origin) == "$origin" ]] || return 1
 	[[ -f $origin/$MARKER_NAME && $(git -C "$origin" rev-parse --is-bare-repository 2>/dev/null) == true ]] || return 1
@@ -107,9 +115,11 @@ create() {
 	git -C "$target" check-ignore -q .worktrees/probe || die "post-check: /.worktrees is not ignored"
 	local remotes=none
 	if ((local_origin)); then
-		local origin=$target.origin.git
-		refuse_protected "$origin"
-		[[ ! -e $origin ]] || die "local origin already exists: $origin"
+		local origin
+		origin=$(local_origin_path "$target")
+		refuse_protected "$target.origin"
+		[[ ! -e $target.origin ]] || die "local origin directory already exists: $target.origin"
+		mkdir -p -- "$target.origin"
 		git init --quiet --bare -- "$origin"
 		date -u +%Y-%m-%dT%H:%M:%SZ >"$origin/$MARKER_NAME"
 		git -C "$target" remote add origin "$origin"
@@ -148,11 +158,14 @@ destroy() {
 	git -C "$target" worktree prune
 	rm -rf -- "$target"
 	echo "destroyed $target"
-	if [[ -f $target.origin.git/$MARKER_NAME ]]; then
-		[[ $(git -C "$target.origin.git" rev-parse --is-bare-repository 2>/dev/null) == true &&
-			-z $(git -C "$target.origin.git" remote) ]] || die "local origin is no longer a bare remote-free repository: $target.origin.git"
-		rm -rf -- "$target.origin.git"
-		echo "destroyed $target.origin.git"
+	local origin
+	origin=$(local_origin_path "$target")
+	if [[ -f $origin/$MARKER_NAME ]]; then
+		[[ $(git -C "$origin" rev-parse --is-bare-repository 2>/dev/null) == true &&
+			-z $(git -C "$origin" remote) ]] || die "local origin is no longer a bare remote-free repository: $origin"
+		rm -rf -- "$origin"
+		rmdir -- "$target.origin"
+		echo "destroyed $origin"
 	fi
 }
 

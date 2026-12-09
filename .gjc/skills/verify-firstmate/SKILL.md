@@ -79,7 +79,7 @@ Cleanup removes the disposable repository and the worktrees it registered. It do
 All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 
 - `doctor-test-home.sh [test-home]` reads the deployment and writes nothing.
-- `disposable-repo.sh create [--local-origin] <absolute-path>` creates a repository with no remotes and one setup commit. `--local-origin` adds an empty bare `origin` at `<path>.origin.git`, for the correction drive. `destroy` removes only a repository this helper created, and its local origin.
+- `disposable-repo.sh create [--local-origin] <absolute-path>` creates a repository with no remotes and one setup commit. `--local-origin` adds an empty bare `origin` at `<path>.origin/<basename>.git`, so the origin's repository name, and the pane's repo slug, is the path's basename. The correction drive and the pane-parent drive use it. `destroy` removes only a repository this helper created, and its local origin.
 - `correction-evidence.sh --lane NAME --session ID --prior OP_REF --since <UTC ISO>` checks that a correction kept the session id, appended a new attempt to the same JSONL, and created no replacement session. Exit codes are in the script header.
 - `live-evidence.sh --since <UTC ISO> [test-home]` reads session logs and work status.
 - `done-hold-watch.sh --lane NAME [--hold-seconds 150]` proves a FirstMate lane in `done` stays bound in one session past at least two sweeps. Exit codes are in the script header.
