@@ -215,8 +215,12 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.#sessionStates.get(input.sessionId);
 	}
 
+	/** Holds a close after it is recorded, to test what may run while it is in flight. */
+	closeGate?: Promise<void>;
+
 	async close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void> {
 		this.closes.push(input);
+		await this.closeGate;
 		const outcome = this.closeOutcomes.get(input.sessionId)?.shift();
 		if (outcome) throw outcome;
 		const state = this.#sessionStates.get(input.sessionId);

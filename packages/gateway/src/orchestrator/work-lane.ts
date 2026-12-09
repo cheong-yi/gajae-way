@@ -2377,7 +2377,7 @@ export class WorkLaneManager {
 						this.#assertFollowUpOpen(assignment.name);
 						this.#options.lanes.assertAdmission(assignment.name);
 						this.#assertCorrectionPredecessor(evidence);
-						const checkDriven = this.#checkDrivenCorrection(assignment, cause.priorOpRef);
+						const checkDriven = this.#spendChecksCorrection(assignment, cause.priorOpRef);
 						const started = await this.#startLocked(
 							{ name: assignment.name, text: input.text, cwd: assignment.worktree.path, resume: false },
 							"start",
@@ -2386,13 +2386,8 @@ export class WorkLaneManager {
 								firstmate: evidence,
 							},
 						);
-						// The red cycle is answered once its correction is running; only then is the bound spent,
-						// so a bind or resume failure before the attempt starts costs nothing.
-						if (checkDriven && started.started) {
-							const owner = this.#db.work.firstmate;
-							owner.recordChecksCorrection(assignment.taskId, owner.checksCorrections(assignment.taskId) + 1);
-							owner.clearChecksRed(assignment.taskId);
-						}
+						// The red cycle is answered once its correction is running; the bound stays spent.
+						if (checkDriven && started.started) this.#db.work.firstmate.clearChecksRed(assignment.taskId);
 						return started;
 					}),
 				),
@@ -2400,18 +2395,17 @@ export class WorkLaneManager {
 		);
 	}
 	/**
-	 * A correction that answers the task's recorded red cycle is check-driven. Once it starts it
-	 * spends one slot of the task's hard bound, which outlives the settled cycle, so red checks
-	 * cannot ping-pong through corrections without limit. A correction for anything else spends nothing.
+	 * A correction that answers the task's recorded red cycle is check-driven. It spends one slot
+	 * of the task's hard bound, which outlives the settled cycle, so red checks cannot ping-pong
+	 * through corrections without limit. A correction for anything else spends nothing.
 	 */
-	#checkDrivenCorrection(assignment: FirstmateAssignment, priorOpRef: string): boolean {
+	#spendChecksCorrection(assignment: FirstmateAssignment, priorOpRef: string): boolean {
 		const owner = this.#db.work.firstmate;
 		const red = owner.checksRed(assignment.taskId);
 		if (!red || red.opRef !== priorOpRef) return false;
-		firstmateAssert(
-			owner.checksCorrections(assignment.taskId) < AWAITING_CHECKS_RETRY_LIMIT,
-			"checks_correction_bound",
-		);
+		const spent = owner.checksCorrections(assignment.taskId);
+		firstmateAssert(spent < AWAITING_CHECKS_RETRY_LIMIT, "checks_correction_bound");
+		owner.recordChecksCorrection(assignment.taskId, spent + 1);
 		return true;
 	}
 	/**
@@ -3871,8 +3865,18 @@ export class WorkLaneManager {
 		observer.toolArgs?.delete(toolCallId);
 		const toolName = frame.payload.toolName;
 		const resultDigest = frame.payload.resultDigest;
-		if (args === undefined || typeof toolName !== "string" || toolName.length === 0) return;
-		if (typeof resultDigest !== "string" || resultDigest.length === 0) return;
+		if (
+			args === undefined ||
+			typeof toolName !== "string" ||
+			toolName.length === 0 ||
+			typeof resultDigest !== "string" ||
+			resultDigest.length === 0
+		) {
+			// A call that cannot be compared breaks the streak: it may have been different work.
+			observer.repeatedToolSignature = undefined;
+			observer.repeatedToolCount = 0;
+			return;
+		}
 		const signature = `${toolName}\0${args}\0${resultDigest}`;
 		if (observer.repeatedToolSignature === signature)
 			observer.repeatedToolCount = (observer.repeatedToolCount ?? 0) + 1;
@@ -3886,33 +3890,45 @@ export class WorkLaneManager {
 	}
 	/**
 	 * Closes the looping session first and records `no_progress` only once it is closed, so
-	 * the attempt never settles while its session still runs. A failed close records nothing,
-	 * and the next full run of repeats tries again.
+	 * the attempt never settles while its session still runs. The close holds the lane's
+	 * session lock, the same lock settlement and every start take, so it can only close the
+	 * session of this still-open attempt, never a successor's turn. A failed close records
+	 * nothing, and the next full run of repeats tries again.
 	 */
 	async #stopNoProgress(observer: Observer): Promise<void> {
 		const opRef = observer.runtime.opRef;
 		const open = () => {
+			if (!this.#writeCurrent(observer)) return undefined;
 			const runtime = this.#db.work.workAttemptGet(opRef);
-			return runtime && runtime.settledAt === null && !runtime.terminal ? runtime : undefined;
+			if (!runtime || runtime.settledAt !== null || runtime.terminal) return undefined;
+			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
+			return binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch ? runtime : undefined;
 		};
-		const before = open();
-		if (!before) return;
-		try {
-			await this.#port.close({ sessionId: before.sessionId, repo: before.cwd });
-		} catch (error) {
-			console.error(`work_no_progress_close_failed opRef=${opRef} detail=${failureReason(error)}`);
-			observer.noProgressStop = false;
-			observer.repeatedToolCount = 0;
-			return;
-		}
-		const runtime = open();
-		if (!runtime || runtime.sessionId !== before.sessionId) return;
-		const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
-			terminal: { kind: "local", observedAt: this.#at(), reasonCode: "no_progress" },
+		const first = open();
+		if (!first) return;
+		const stopped = await this.#port.runExclusive(first.sessionKey, async () => {
+			const before = open();
+			if (!before) return false;
+			try {
+				await this.#port.close({ sessionId: before.sessionId, repo: before.cwd });
+			} catch (error) {
+				console.error(`work_no_progress_close_failed opRef=${opRef} detail=${failureReason(error)}`);
+				observer.noProgressStop = false;
+				observer.repeatedToolCount = 0;
+				return false;
+			}
+			// The lock kept every start out, so the attempt and binding are still this one's
+			// unless the attempt ended on its own while the close ran; then its outcome stands.
+			const runtime = this.#db.work.workAttemptGet(opRef);
+			if (!runtime || runtime.settledAt !== null || runtime.terminal) return false;
+			const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
+				terminal: { kind: "local", observedAt: this.#at(), reasonCode: "no_progress" },
+			});
+			if (!updated) return false;
+			console.error(`work_no_progress opRef=${opRef} session=${runtime.sessionId} repeats=${REPEATED_TOOL_STOP}`);
+			return true;
 		});
-		if (!updated) return;
-		console.error(`work_no_progress opRef=${opRef} session=${runtime.sessionId} repeats=${REPEATED_TOOL_STOP}`);
-		this.#schedule(observer, 0);
+		if (stopped) this.#schedule(observer, 0);
 	}
 	/**
 	 * Advances the persisted `work jobs` `last=` activity checkpoint on real

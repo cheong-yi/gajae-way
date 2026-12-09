@@ -250,6 +250,47 @@ test("a different tool result resets the repeat count", async () => {
 	expect(f.port.closes).toEqual([]);
 });
 
+test("an end that cannot be compared breaks the repeat streak", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	const repeat = () => f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "same" });
+	for (let i = 0; i < 7; i++) repeat();
+	// A different call whose start the tail missed: unknown work between the repeats.
+	f.port.emitToolCall(result.sessionId, "bash", { args: { command: "make" }, resultDigest: "built", start: false });
+	repeat();
+	await Bun.sleep(40);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
+	expect(f.port.closes).toEqual([]);
+});
+
+test("a no-progress close holds the lane lock, so no successor runs while it is in flight", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	let release!: () => void;
+	f.port.closeGate = new Promise((resolve) => {
+		release = resolve;
+	});
+	for (let i = 0; i < 8; i++)
+		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls -la ../repo" }, resultDigest: "same" });
+	await until(() => f.port.closes.length === 1);
+	// The turn ends on its own while the close is in flight. Without the lock it would settle
+	// and a successor would run a turn in the session the close is about to end.
+	f.port.complete(result.opRef, "done after all");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal != null);
+	const sends = f.port.sends.length;
+	const successor = f.manager
+		.start({ name: "a", text: "next", cwd: f.directory, resume: true })
+		.catch((error) => error);
+	await Bun.sleep(150);
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	expect(f.port.sends).toHaveLength(sends);
+	release();
+	await successor;
+	// The natural outcome stands; the stop does not overwrite it.
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).not.toBe("no_progress");
+});
+
 test("different arguments with the same result never end the lane", async () => {
 	const f = await fixture();
 	const result = await started(f, "a", origin);

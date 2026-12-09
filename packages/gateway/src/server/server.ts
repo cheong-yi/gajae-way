@@ -4251,22 +4251,25 @@ async function createInboundTurnLifecycle(
 		return { ok: true as const, origin: pane.childOrigin, originKey: originKey(pane.childOrigin) };
 	};
 	/**
-	 * Inside a recorded pane, `firstmate` names the persona that owns it. The
-	 * gateway fills in that thread, so the secondmate never copies its id either.
+	 * Inside an open recorded pane, `firstmate` names the persona that owns it, for a
+	 * wake or a watch. The gateway fills in that thread, so the secondmate never copies
+	 * its id either. A handoff and any other conversation keep ordinary alias resolution.
 	 */
-	const firstmateTarget = (target: string) => {
-		if (target !== "firstmate") return target;
+	const firstmateTarget = (target: string, allowPane: boolean) => {
+		if (target !== "firstmate" || !allowPane) return target;
 		const pane = readChildPane(options.database, origin);
-		return pane ? originKey(pane.parentOrigin) : target;
+		return pane && !paneKeyClosed(options.database, key) ? originKey(pane.parentOrigin) : target;
 	};
 	/** The target and hop for a relay out of this conversation, or the refusal reason. */
 	const directiveTarget = (target: string, allowPane: boolean) => {
 		const lane = lanePaneTarget(target, allowPane);
 		if (lane) return lane;
-		const resolved = resolveHandoffTarget(firstmateTarget(target), runtime.config);
+		const resolved = resolveHandoffTarget(firstmateTarget(target, allowPane), runtime.config);
 		if (!resolved.ok || !paneOriginRecorded(options.database, resolved.origin)) return resolved;
-		// Only the owning persona may relay into its recorded pane; any other thread stays native.
+		// Only the owning persona may relay into its recorded, open pane; any other thread stays native.
 		const pane = allowPane ? readChildPane(options.database, resolved.origin) : undefined;
+		if (pane?.personaOriginKey === key && paneKeyClosed(options.database, resolved.originKey))
+			return { ok: false as const, reason: "pane_closed" };
 		return pane?.personaOriginKey === key
 			? { ok: true as const, origin: pane.childOrigin, originKey: originKey(pane.childOrigin) }
 			: { ok: false as const, reason: "not_a_channel" };

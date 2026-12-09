@@ -14,3 +14,4 @@ dist-packed/
 !.gjc/skills/verify-firstmate/
 /.worktrees
 dist-*/
+__pycache__/
