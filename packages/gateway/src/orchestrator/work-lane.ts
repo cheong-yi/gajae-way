@@ -3870,7 +3870,14 @@ export class WorkLaneManager {
 	 */
 	#noteRepeatedTool(observer: Observer, frame: { rawKind: string; payload: Record<string, unknown> }): void {
 		const toolCallId = frame.payload.toolCallId;
-		if (typeof toolCallId !== "string" || toolCallId.length === 0) return;
+		if (typeof toolCallId !== "string" || toolCallId.length === 0) {
+			// An end that cannot be paired with its start may have been different work.
+			if (frame.rawKind === "tool_execution_end") {
+				observer.repeatedToolSignature = undefined;
+				observer.repeatedToolCount = 0;
+			}
+			return;
+		}
 		if (frame.rawKind === "tool_execution_start") {
 			observer.toolArgs ??= new Map();
 			if (observer.toolArgs.size >= PENDING_TOOL_ARGS_MAX) observer.toolArgs.clear();

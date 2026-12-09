@@ -258,6 +258,10 @@ test("an end that cannot be compared breaks the repeat streak", async () => {
 	// A different call whose start the tail missed: unknown work between the repeats.
 	f.port.emitToolCall(result.sessionId, "bash", { args: { command: "make" }, resultDigest: "built", start: false });
 	repeat();
+	for (let i = 0; i < 6; i++) repeat();
+	// An end with no tool call id at all breaks the streak the same way.
+	f.port.emitToolEnd(result.sessionId, "bash");
+	repeat();
 	await Bun.sleep(40);
 	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
 	expect(f.port.closes).toEqual([]);
