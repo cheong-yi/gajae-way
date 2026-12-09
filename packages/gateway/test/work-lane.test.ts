@@ -291,6 +291,24 @@ test("a no-progress close holds the lane lock, so no successor runs while it is 
 	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).not.toBe("no_progress");
 });
 
+test("a turn end seen during the close keeps the turn's own outcome", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	let release!: () => void;
+	f.port.closeGate = new Promise((resolve) => {
+		release = resolve;
+	});
+	for (let i = 0; i < 8; i++)
+		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls -la ../repo" }, resultDigest: "same" });
+	await until(() => f.port.closes.length === 1);
+	// The lifecycle end arrives before any terminal status is persisted.
+	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_end");
+	await Bun.sleep(60);
+	release();
+	await Bun.sleep(60);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).not.toBe("no_progress");
+});
+
 test("different arguments with the same result never end the lane", async () => {
 	const f = await fixture();
 	const result = await started(f, "a", origin);

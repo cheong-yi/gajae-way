@@ -3912,12 +3912,17 @@ export class WorkLaneManager {
 	 * session of this still-open attempt, never a successor's turn. A failed close records
 	 * nothing, and the next full run of repeats tries again.
 	 */
+	/** The turn's own end was seen, recorded or not yet persisted; its outcome is the result. */
+	#turnEnded(observer: Observer, runtime: WorkAttemptRuntime): boolean {
+		return runtime.turnEndObservedAt !== undefined || observer.turnEndObservedAt !== undefined;
+	}
 	async #stopNoProgress(observer: Observer): Promise<void> {
 		const opRef = observer.runtime.opRef;
 		const open = () => {
 			if (!this.#writeCurrent(observer)) return undefined;
 			const runtime = this.#db.work.workAttemptGet(opRef);
-			if (!runtime || runtime.settledAt !== null || runtime.terminal) return undefined;
+			if (!runtime || runtime.settledAt !== null || runtime.terminal || this.#turnEnded(observer, runtime))
+				return undefined;
 			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
 			return binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch ? runtime : undefined;
 		};
@@ -3937,7 +3942,8 @@ export class WorkLaneManager {
 			// The lock kept every start out, so the attempt and binding are still this one's
 			// unless the attempt ended on its own while the close ran; then its outcome stands.
 			const runtime = this.#db.work.workAttemptGet(opRef);
-			if (!runtime || runtime.settledAt !== null || runtime.terminal) return false;
+			if (!runtime || runtime.settledAt !== null || runtime.terminal || this.#turnEnded(observer, runtime))
+				return false;
 			const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
 				terminal: { kind: "local", observedAt: this.#at(), reasonCode: "no_progress" },
 			});
