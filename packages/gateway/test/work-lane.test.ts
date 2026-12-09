@@ -219,6 +219,36 @@ test("work.start asks for prewalk on the lane bind only when configured", async 
 	expect(disabledBinds).toHaveLength(1);
 	expect(disabledBinds[0]?.prewalk).toBe(false);
 });
+test("eight identical tool results end the lane and close the session", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	const end = (resultDigest: string) =>
+		f.port.emitToolEnd(result.sessionId, "bash", {
+			args: { command: "ls -la ../repo" },
+			resultDigest,
+		});
+	for (let i = 0; i < 7; i++) end("same");
+	await Bun.sleep(40);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
+	expect(f.port.closes).toEqual([]);
+	end("same");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode === "no_progress");
+	await until(() => f.port.closes.some((close) => close.sessionId === result.sessionId && close.ifIdle !== true));
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+});
+
+test("a different tool result resets the repeat count", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	for (let i = 0; i < 7; i++)
+		f.port.emitToolEnd(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "a" });
+	f.port.emitToolEnd(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "b" });
+	for (let i = 0; i < 6; i++)
+		f.port.emitToolEnd(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "b" });
+	await Bun.sleep(40);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
+	expect(f.port.closes).toEqual([]);
+});
 
 test("work.start during a broker restart waits for broker readiness and starts the lane", async () => {
 	const logs: string[] = [];

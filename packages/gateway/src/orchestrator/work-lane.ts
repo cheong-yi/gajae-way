@@ -197,7 +197,19 @@ const reasons = new Set([
 	"host_lost",
 	"recovery_indeterminate",
 	"output_unavailable",
+	"no_progress",
 ]);
+/** Same tool, same arguments, and same result, this many times, ends the attempt. */
+const REPEATED_TOOL_STOP = 8;
+function repeatedToolSignature(frame: { rawKind: string; payload: Record<string, unknown> }): string | undefined {
+	if (frame.rawKind !== "tool_execution_end") return undefined;
+	const toolName = frame.payload.toolName;
+	const resultDigest = frame.payload.resultDigest;
+	if (typeof toolName !== "string" || toolName.length === 0) return undefined;
+	if (typeof resultDigest !== "string" || resultDigest.length === 0) return undefined;
+	const args = frame.payload.args === undefined ? "" : JSON.stringify(frame.payload.args);
+	return `${toolName}\0${args}\0${resultDigest}`;
+}
 /** Minimum spacing between streamed-frame activity writes for one attempt. */
 const ACTIVITY_TOUCH_MS = 1_000;
 const HOST_LOST_GRACE_MS = 30_000;
@@ -273,6 +285,11 @@ interface Observer {
 	wakeRequested?: boolean;
 	touchedAt?: number;
 	turnEndObservedAt?: string;
+	/** Same tool, arguments, and result seen on the previous tool end. */
+	repeatedToolSignature?: string;
+	repeatedToolCount?: number;
+	/** The repeat stop has already been recorded for this observer. */
+	noProgressStop?: boolean;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
 	goneSince?: number;
 	/** First positive live=false inspect while terminal/missing status remains readable. */
@@ -3780,6 +3797,7 @@ export class WorkLaneManager {
 					} else if (frame.kind === "agent_start") {
 						observer.tail?.setTurnRunning(true);
 					}
+					this.#noteRepeatedTool(observer, frame);
 					this.#schedule(observer, 0);
 					if (frame.commandId !== undefined || frame.turnId !== undefined) this.#touch(observer);
 				},
@@ -3811,6 +3829,33 @@ export class WorkLaneManager {
 	 * nor attempt ownership/completion. These content-driven writes are throttled
 	 * and fenced to the binding and open attempt.
 	 */
+	#noteRepeatedTool(observer: Observer, frame: { rawKind: string; payload: Record<string, unknown> }): void {
+		const signature = repeatedToolSignature(frame);
+		if (!signature) return;
+		if (observer.repeatedToolSignature === signature)
+			observer.repeatedToolCount = (observer.repeatedToolCount ?? 0) + 1;
+		else {
+			observer.repeatedToolSignature = signature;
+			observer.repeatedToolCount = 1;
+		}
+		if ((observer.repeatedToolCount ?? 0) < REPEATED_TOOL_STOP || observer.noProgressStop) return;
+		observer.noProgressStop = true;
+		const runtime = this.#db.work.workAttemptGet(observer.runtime.opRef);
+		if (!runtime || runtime.settledAt !== null || runtime.terminal) return;
+		const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
+			terminal: { kind: "local", observedAt: this.#at(), reasonCode: "no_progress" },
+		});
+		if (!updated) return;
+		console.error(`work_no_progress opRef=${runtime.opRef} session=${runtime.sessionId} repeats=${REPEATED_TOOL_STOP}`);
+		void this.#closeNoProgress(runtime.sessionId, runtime.cwd, runtime.opRef);
+	}
+	async #closeNoProgress(sessionId: string, repo: string, opRef: string): Promise<void> {
+		try {
+			await this.#port.close({ sessionId, repo });
+		} catch (error) {
+			console.error(`work_no_progress_close_failed opRef=${opRef} detail=${failureReason(error)}`);
+		}
+	}
 	#touch(observer: Observer): void {
 		const now = this.#now();
 		if (observer.touchedAt !== undefined && now - observer.touchedAt < ACTIVITY_TOUCH_MS) return;
@@ -5170,6 +5215,11 @@ export class WorkLaneManager {
 					continue;
 				}
 				if (this.#writeCurrent(observer)) {
+					const recorded = this.#db.work.workAttemptGet(runtime.opRef);
+					if (recorded?.terminal?.kind === "local") {
+						this.#schedule(observer, 0);
+						continue;
+					}
 					// The router itself answered session_unavailable for the operation
 					// and inspect agrees: the host died with the attempt open.
 					const hostLost = isSessionUnavailable(statusError) && (live.disowned || live.live === false);

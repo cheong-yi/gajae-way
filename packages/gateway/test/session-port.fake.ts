@@ -736,11 +736,19 @@ export class ScriptedSessionPort implements SessionPort {
 		});
 	}
 
-	emitToolEnd(sessionId: string, toolName: string): void {
+	emitToolEnd(
+		sessionId: string,
+		toolName: string,
+		extra?: { readonly args?: unknown; readonly resultDigest?: string },
+	): void {
 		this.#emit(sessionId, this.#inFlightOpRef(sessionId), {
 			kind: "tool_execution_end",
 			rawKind: "tool_execution_end",
-			payload: { toolName },
+			payload: {
+				toolName,
+				...(extra?.args === undefined ? {} : { args: extra.args }),
+				...(extra?.resultDigest === undefined ? {} : { resultDigest: extra.resultDigest }),
+			},
 			steerEcho: false,
 			idle: false,
 		});

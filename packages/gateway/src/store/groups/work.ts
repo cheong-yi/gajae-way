@@ -1355,6 +1355,7 @@ const WORK_REASON_CODES = new Set([
 	"recovery_indeterminate",
 	"output_unavailable",
 	"operator_abandoned",
+	"no_progress",
 ]);
 
 export function workAssert(condition: unknown, assertion = "work attempt payload validation"): asserts condition {

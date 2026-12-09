@@ -1281,6 +1281,13 @@ export function decodeStreamLine(line: string): readonly TailFrame[] {
 	if (!frame || typeof frame.type !== "string") return [];
 	return decodeStreamFrame(frame);
 }
+function toolResultDigest(event: Record<string, unknown>): string | undefined {
+	if (!Object.hasOwn(event, "result")) return undefined;
+	return createHash("sha256")
+		.update(JSON.stringify({ isError: event.isError === true, result: event.result }))
+		.digest("hex")
+		.slice(0, 16);
+}
 
 function decodeEvent(kind: string, event: Record<string, unknown>, correlation: TurnCorrelation): TailFrame {
 	if (kind === "message_end") {
@@ -1301,6 +1308,7 @@ function decodeEvent(kind: string, event: Record<string, unknown>, correlation: 
 	}
 	if (kind === "tool_execution_start" || kind === "tool_execution_update" || kind === "tool_execution_end") {
 		const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : undefined;
+		const resultDigest = kind === "tool_execution_end" ? toolResultDigest(event) : undefined;
 		return {
 			kind,
 			rawKind: kind,
@@ -1312,6 +1320,7 @@ function decodeEvent(kind: string, event: Record<string, unknown>, correlation: 
 				...(typeof event.intent === "string" ? { intent: event.intent } : {}),
 				...(kind === "tool_execution_start" ? { toolCallStarted: true } : {}),
 				...(kind === "tool_execution_end" && event.isError === true ? { isError: true } : {}),
+				...(resultDigest === undefined ? {} : { resultDigest }),
 			},
 			steerEcho: false,
 			idle: false,
