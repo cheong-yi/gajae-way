@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Operator-bot stand-in for a human mention in the verify-firstmate live drives.
+
+Reads the operator bot token from the Discord adapter's RAM copy, never prints it,
+and hands it to curl on stdin. Prints ids and message text only.
+
+  operator-post.py thread <thread-name> <text-file>
+      Mention the test bot with the file's text in channel 1511208447939706972,
+      then open a public thread on that message. Prints message_id, thread_id, parent_id.
+  operator-post.py reply <thread-id> <text-file>
+      Mention the test bot with the file's text inside an existing thread.
+  operator-post.py read <thread-id> [after-message-id]
+      Print the thread's messages, oldest first, as JSON lines.
+  operator-post.py channel <thread-id>
+      Print the thread's parent_id, the live check for pane-parent-channel.
+
+The text is read from a file so the shell never expands it. Exit 0 on success,
+2 on an HTTP error, 64 on usage.
+"""
+import json
+import subprocess
+import sys
+
+TOKEN_FILE = "/run/user/1000/gajaeway-discord/token"
+API = "https://discord.com/api/v10"
+CHANNEL = "1511208447939706972"
+TEST_BOT = "1557246454714736723"
+
+
+def api(method: str, path: str, body: dict | None = None, allow: tuple[int, ...] = ()):
+    token = open(TOKEN_FILE).read().strip()
+    config = f'header = "Authorization: Bot {token}"\n'
+    args = ["/usr/bin/curl", "-sS", "--max-time", "20", "-K", "-", "-X", method, "-H", "Content-Type: application/json"]
+    if body is not None:
+        args += ["-d", json.dumps(body)]
+    args += ["-w", "\n%{http_code}", API + path]
+    out = subprocess.run(args, input=config, capture_output=True, text=True, check=False)
+    payload, _, code = out.stdout.rpartition("\n")
+    if code not in ("200", "201"):
+        if code == "400" and allow and json.loads(payload or "{}").get("code") in allow:
+            return None
+        print(f"operator-post: HTTP {code or 'error'}: {payload[:300] or out.stderr.strip()[:300]}", file=sys.stderr)
+        sys.exit(2)
+    return json.loads(payload)
+
+
+def mention(path: str) -> str:
+    return f"<@{TEST_BOT}> " + open(path).read().strip()
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[0] == "thread":
+        msg = api("POST", f"/channels/{CHANNEL}/messages", {"content": mention(argv[2])})
+        # The test gateway may open the thread on the mention first (code 160004).
+        # A message's thread has the message's id, so read that thread instead.
+        thread = api("POST", f"/channels/{CHANNEL}/messages/{msg['id']}/threads", {"name": argv[1]}, (160004,))
+        if thread is None:
+            thread = api("GET", f"/channels/{msg['id']}")
+        print(f"message_id={msg['id']}")
+        print(f"thread_id={thread['id']}")
+        print(f"parent_id={thread.get('parent_id')}")
+        print("stand_in=operator-bot")
+        return 0
+    if len(argv) == 3 and argv[0] == "reply":
+        msg = api("POST", f"/channels/{argv[1]}/messages", {"content": mention(argv[2])})
+        print(f"message_id={msg['id']}")
+        print("stand_in=operator-bot")
+        return 0
+    if len(argv) in (2, 3) and argv[0] == "read":
+        query = "?limit=100" + (f"&after={argv[2]}" if len(argv) == 3 else "&after=0")
+        for message in sorted(api("GET", f"/channels/{argv[1]}/messages{query}"), key=lambda m: int(m["id"])):
+            print(json.dumps({"id": message["id"], "at": message["timestamp"], "author": message["author"]["id"], "content": message["content"]}))
+        return 0
+    if len(argv) == 2 and argv[0] == "channel":
+        thread = api("GET", f"/channels/{argv[1]}")
+        print(f"thread_id={thread['id']}")
+        print(f"parent_id={thread.get('parent_id')}")
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

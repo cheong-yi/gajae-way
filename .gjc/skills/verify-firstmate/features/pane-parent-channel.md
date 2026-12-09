@@ -1,6 +1,6 @@
 # Pane parent channel
 
-A FirstMate pane thread is opened under the matched repo channel, and the gateway records that channel as the pane's child parent. `--firstmate` still creates no lane. For this checkout the origin name is `gajae-way`, so the match is channel `1570682840037728449`, named `repo-gajae-way`, under ACTIVE REPOS. That hit is the expected live parent. Channel `1511673764574793798` is the fallback only when the slug is missing or no `repo-<slug>` channel exists. Uncovered live.
+A FirstMate pane thread is opened under the matched repo channel, and the gateway records that channel as the pane's child parent. `--firstmate` still creates no lane. For this checkout the origin name is `gajae-way`, so the match is channel `1570682840037728449`, named `repo-gajae-way`, under ACTIVE REPOS. That hit is the expected live parent. Channel `1511673764574793798` is the fallback only when the slug is missing or no `repo-<slug>` channel exists. Passed live on 2026-12-09, run `pane-parent-20261209T201240Z`.
 
 ## Sub-features
 
@@ -19,17 +19,28 @@ A FirstMate pane thread is opened under the matched repo channel, and the gatewa
 Preconditions:
 
 - The test gateway is already running. Do not restart it.
-- This feature is uncovered. There is no passing live evidence.
 - This checkout's expected live pane parent is channel `1570682840037728449`. The test adapter restarted at 2026-11-19 03:43 UTC, so the old "adapter has not been restarted" note is stale. The matched live `parent_id` is still uncovered. Do not restart the adapter from this file.
 - Do not add a unit test that treats channel `1570682840037728449` as a pass. The live check is the Discord thread `parent_id`.
 
 - **Local check.** Run `.gjc/skills/verify-firstmate/scripts/pane-order-check.sh`. Exit 0 proves the adapter match and that the gateway records the channel the adapter reports. It does not prove Discord placed the thread there.
-- **Start the assignment.** Post the mention described above. An operator-bot post is a stand-in for a human mention; say so in the evidence.
-- **Read Discord.** Open the pane thread and read its `parent_id`.
+- **Repository.** Run `.gjc/skills/verify-firstmate/scripts/disposable-repo.sh create --local-origin $SCRATCH/gajae-way`. The origin is `$SCRATCH/gajae-way.origin/gajae-way.git`, so the gateway reads the slug `gajae-way`. A repository with no origin has no slug and opens the pane under the fallback channel; that is not this check.
+- **Start the assignment.** Post the text below with `scripts/operator-post.py thread $RUN <file>`. An operator-bot post is a stand-in for a human mention; say so in the evidence.
+- **Read Discord.** Find the pane thread id in the first mate's reply (`scripts/operator-post.py read <thread-id>`), then run `scripts/operator-post.py channel <pane-thread-id>` and save it as `$SCRATCH/pane-channel.txt`.
 - **Evidence.** Quote the pane thread id and its `parent_id` from Discord. The live check is that value, not a unit test. Do not use `gateway.db` or `bun test` as the live evidence.
+- **Release, then clean up.** Wait until `work status <lane>` shows the attempt ended. Then run `scripts/release-lane.py --lane <lane> --out $SCRATCH`, and only after it exits `0` destroy the repository. Never destroy the repository while the lane runs.
+
+```text
+Assign one FirstMate work lane on the local repository <repo>. Use the text from here to the end as the lane mandate, word for word.
+
+Do the work in that lane session. Do not call the task tool. Do not start another agent. Do not start another lane. Do not push.
+
+Add NOTES.md with the exact line "pane-parent: <run>". Commit it. Stop after that commit exists.
+```
 
 ## Gotchas
 
+- Passed on 2026-12-09, run `pane-parent-20261209T201240Z`, on the build of `6812fb21e` (gateway sha256 `9bacbb94`). Operator-bot stand-in. The repository was created as `gajae-way` with a local origin. Pane thread `1580316355062792204` has `parent_id` `1570682840037728449`, the matched `repo-gajae-way` channel. The lane ended completed at 20:13:40 UTC, `release-lane.py` exited `0`, and the repository was destroyed after the release. Evidence `/home/cheongnet/gajaeway/verify-scratch/pane-parent-20261209T201240Z/`.
+- On 2026-12-09, run `pane-parent-20261209T173801Z` destroyed its repository while the lane was still running. The lane then ran the same `ls` on the missing directory for about an hour, until the test broker restarted. The gateway now ends a lane after eight back-to-back calls with the same tool, arguments and result (`no_progress`), but the recipe still releases before cleanup.
 - A unit test proves the adapter returns a channel id. It does not prove Discord put the thread under that channel. The live check is the thread's `parent_id` in Discord.
 - A hit on `repo-gajae-way` for origin `gajae-way` is the expected live result for this checkout. Do not call that hit a false pass, and do not invent a unit test that passes by naming channel `1570682840037728449`.
 - The recorded pane child parent is the channel the adapter fetched, not the assignment thread's parent.
