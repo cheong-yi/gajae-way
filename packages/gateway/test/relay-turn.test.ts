@@ -741,10 +741,12 @@ test("decodeStreamLine keeps a short digest of a tool result and not the result 
 			kind: "tool_execution_end",
 			payload: {
 				event_type: "tool_execution_end",
-				event: { toolCallId: "tc-1", toolName: "bash", args: { command: "ls" }, result: "gone", isError: false },
+				// GJC's tool end carries no arguments; the start does, under the same toolCallId.
+				event: { toolCallId: "tc-1", toolName: "bash", result: "gone", isError: false },
 			},
 		}),
 	);
+	expect(frame?.payload.toolCallId).toBe("tc-1");
 	expect(frame?.payload.result).toBeUndefined();
 	expect(frame?.payload.resultDigest).toMatch(/^[0-9a-f]{16}$/);
 	const [again] = decodeStreamLine(

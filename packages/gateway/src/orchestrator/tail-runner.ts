@@ -1315,6 +1315,7 @@ function decodeEvent(kind: string, event: Record<string, unknown>, correlation: 
 			...correlation,
 			...(toolCallId ? { eventId: `${kind}:${toolCallId}` } : {}),
 			payload: {
+				...(toolCallId ? { toolCallId } : {}),
 				...(typeof event.toolName === "string" ? { toolName: event.toolName } : {}),
 				...(event.args === undefined ? {} : { args: event.args }),
 				...(typeof event.intent === "string" ? { intent: event.intent } : {}),

@@ -223,7 +223,7 @@ test("eight identical tool results end the lane and close the session", async ()
 	const f = await fixture();
 	const result = await started(f, "a", origin);
 	const end = (resultDigest: string) =>
-		f.port.emitToolEnd(result.sessionId, "bash", {
+		f.port.emitToolCall(result.sessionId, "bash", {
 			args: { command: "ls -la ../repo" },
 			resultDigest,
 		});
@@ -241,13 +241,48 @@ test("a different tool result resets the repeat count", async () => {
 	const f = await fixture();
 	const result = await started(f, "a", origin);
 	for (let i = 0; i < 7; i++)
-		f.port.emitToolEnd(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "a" });
-	f.port.emitToolEnd(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "b" });
+		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "a" });
+	f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "b" });
 	for (let i = 0; i < 6; i++)
-		f.port.emitToolEnd(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "b" });
+		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "b" });
 	await Bun.sleep(40);
 	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
 	expect(f.port.closes).toEqual([]);
+});
+
+test("different arguments with the same result never end the lane", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	// Distinct commands that all print nothing, such as `git add` of different files.
+	for (let i = 0; i < 20; i++)
+		f.port.emitToolCall(result.sessionId, "bash", { args: { command: `git add file-${i}` }, resultDigest: "empty" });
+	// An end whose start the tail never saw carries no arguments, so it is not counted.
+	for (let i = 0; i < 20; i++)
+		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "same", start: false });
+	await Bun.sleep(40);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
+	expect(f.port.closes).toEqual([]);
+});
+
+test("a failed close records no stop, and the next run of repeats closes the session", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	f.port.closeOutcomes.set(result.sessionId, [new Error("broker busy")]);
+	const repeat = () =>
+		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls -la ../repo" }, resultDigest: "same" });
+	for (let i = 0; i < 8; i++) repeat();
+	await until(() => f.port.closes.length === 1);
+	await Bun.sleep(40);
+	// The session is still running, so the attempt stays open.
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
+	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	for (let i = 0; i < 7; i++) repeat();
+	await Bun.sleep(40);
+	expect(f.port.closes).toHaveLength(1);
+	repeat();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode === "no_progress");
+	expect(f.port.closes).toHaveLength(2);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 });
 
 test("work.start during a broker restart waits for broker readiness and starts the lane", async () => {
@@ -3783,6 +3818,9 @@ test("FirstMate red checks report PR evidence to the secondmate and start no att
 	expect(report?.body).toContain("pr=611");
 	expect(report?.body).toContain(`head=${cycle.headSha}`);
 	expect(report?.body).toContain("parser-test, lint");
+	// The pane cannot correct on its own; the report names the relay that admits one.
+	expect(report?.body).toContain("A correction needs FirstMate's relay");
+	expect(report?.body).toContain("[WAKE:firstmate]");
 	expect(report?.body).toContain("Failed log tail:\nFAILED parser-test: expected 2, received 1");
 	expect(report?.body).not.toContain("checks=passed");
 	// The red cycle is answerable: the correction path admits a task whose checks ended red.

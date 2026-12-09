@@ -199,17 +199,10 @@ const reasons = new Set([
 	"output_unavailable",
 	"no_progress",
 ]);
-/** Same tool, same arguments, and same result, this many times, ends the attempt. */
+/** Same tool, same arguments, and same result, this many times in a row, ends the attempt. */
 const REPEATED_TOOL_STOP = 8;
-function repeatedToolSignature(frame: { rawKind: string; payload: Record<string, unknown> }): string | undefined {
-	if (frame.rawKind !== "tool_execution_end") return undefined;
-	const toolName = frame.payload.toolName;
-	const resultDigest = frame.payload.resultDigest;
-	if (typeof toolName !== "string" || toolName.length === 0) return undefined;
-	if (typeof resultDigest !== "string" || resultDigest.length === 0) return undefined;
-	const args = frame.payload.args === undefined ? "" : JSON.stringify(frame.payload.args);
-	return `${toolName}\0${args}\0${resultDigest}`;
-}
+/** Tool starts waiting for their end; a lost end never grows the record past this. */
+const PENDING_TOOL_ARGS_MAX = 64;
 /** Minimum spacing between streamed-frame activity writes for one attempt. */
 const ACTIVITY_TOUCH_MS = 1_000;
 const HOST_LOST_GRACE_MS = 30_000;
@@ -285,10 +278,15 @@ interface Observer {
 	wakeRequested?: boolean;
 	touchedAt?: number;
 	turnEndObservedAt?: string;
+	/**
+	 * Arguments of started tool calls, by tool call id. GJC's tool end carries no
+	 * arguments, so the end is matched to its start here.
+	 */
+	toolArgs?: Map<string, string>;
 	/** Same tool, arguments, and result seen on the previous tool end. */
 	repeatedToolSignature?: string;
 	repeatedToolCount?: number;
-	/** The repeat stop has already been recorded for this observer. */
+	/** The repeat stop is closing the session, or has closed it. */
 	noProgressStop?: boolean;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
 	goneSince?: number;
@@ -3823,39 +3821,74 @@ export class WorkLaneManager {
 			});
 	}
 	/**
-	 * Advances the persisted `work jobs` `last=` activity checkpoint on real
-	 * content, not polls/hello/heartbeats. Preparation and settlement also write
-	 * their timestamps, so the checkpoint alone proves neither observed content
-	 * nor attempt ownership/completion. These content-driven writes are throttled
-	 * and fenced to the binding and open attempt.
+	 * Counts tool calls that repeat the same tool, arguments, and result back to back.
+	 * A tool end whose start was not seen is not counted: without its arguments, two
+	 * different calls with the same output cannot be told apart.
 	 */
 	#noteRepeatedTool(observer: Observer, frame: { rawKind: string; payload: Record<string, unknown> }): void {
-		const signature = repeatedToolSignature(frame);
-		if (!signature) return;
+		const toolCallId = frame.payload.toolCallId;
+		if (typeof toolCallId !== "string" || toolCallId.length === 0) return;
+		if (frame.rawKind === "tool_execution_start") {
+			observer.toolArgs ??= new Map();
+			if (observer.toolArgs.size >= PENDING_TOOL_ARGS_MAX) observer.toolArgs.clear();
+			observer.toolArgs.set(toolCallId, JSON.stringify(frame.payload.args ?? null));
+			return;
+		}
+		if (frame.rawKind !== "tool_execution_end") return;
+		const args = observer.toolArgs?.get(toolCallId);
+		observer.toolArgs?.delete(toolCallId);
+		const toolName = frame.payload.toolName;
+		const resultDigest = frame.payload.resultDigest;
+		if (args === undefined || typeof toolName !== "string" || toolName.length === 0) return;
+		if (typeof resultDigest !== "string" || resultDigest.length === 0) return;
+		const signature = `${toolName}\0${args}\0${resultDigest}`;
 		if (observer.repeatedToolSignature === signature)
 			observer.repeatedToolCount = (observer.repeatedToolCount ?? 0) + 1;
 		else {
 			observer.repeatedToolSignature = signature;
 			observer.repeatedToolCount = 1;
 		}
-		if ((observer.repeatedToolCount ?? 0) < REPEATED_TOOL_STOP || observer.noProgressStop) return;
+		if (observer.repeatedToolCount < REPEATED_TOOL_STOP || observer.noProgressStop) return;
 		observer.noProgressStop = true;
-		const runtime = this.#db.work.workAttemptGet(observer.runtime.opRef);
-		if (!runtime || runtime.settledAt !== null || runtime.terminal) return;
+		void this.#stopNoProgress(observer);
+	}
+	/**
+	 * Closes the looping session first and records `no_progress` only once it is closed, so
+	 * the attempt never settles while its session still runs. A failed close records nothing,
+	 * and the next full run of repeats tries again.
+	 */
+	async #stopNoProgress(observer: Observer): Promise<void> {
+		const opRef = observer.runtime.opRef;
+		const open = () => {
+			const runtime = this.#db.work.workAttemptGet(opRef);
+			return runtime && runtime.settledAt === null && !runtime.terminal ? runtime : undefined;
+		};
+		const before = open();
+		if (!before) return;
+		try {
+			await this.#port.close({ sessionId: before.sessionId, repo: before.cwd });
+		} catch (error) {
+			console.error(`work_no_progress_close_failed opRef=${opRef} detail=${failureReason(error)}`);
+			observer.noProgressStop = false;
+			observer.repeatedToolCount = 0;
+			return;
+		}
+		const runtime = open();
+		if (!runtime || runtime.sessionId !== before.sessionId) return;
 		const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
 			terminal: { kind: "local", observedAt: this.#at(), reasonCode: "no_progress" },
 		});
 		if (!updated) return;
-		console.error(`work_no_progress opRef=${runtime.opRef} session=${runtime.sessionId} repeats=${REPEATED_TOOL_STOP}`);
-		void this.#closeNoProgress(runtime.sessionId, runtime.cwd, runtime.opRef);
+		console.error(`work_no_progress opRef=${opRef} session=${runtime.sessionId} repeats=${REPEATED_TOOL_STOP}`);
+		this.#schedule(observer, 0);
 	}
-	async #closeNoProgress(sessionId: string, repo: string, opRef: string): Promise<void> {
-		try {
-			await this.#port.close({ sessionId, repo });
-		} catch (error) {
-			console.error(`work_no_progress_close_failed opRef=${opRef} detail=${failureReason(error)}`);
-		}
-	}
+	/**
+	 * Advances the persisted `work jobs` `last=` activity checkpoint on real
+	 * content, not polls/hello/heartbeats. Preparation and settlement also write
+	 * their timestamps, so the checkpoint alone proves neither observed content
+	 * nor attempt ownership/completion. These content-driven writes are throttled
+	 * and fenced to the binding and open attempt.
+	 */
 	#touch(observer: Observer): void {
 		const now = this.#now();
 		if (observer.touchedAt !== undefined && now - observer.touchedAt < ACTIVITY_TOUCH_MS) return;
@@ -5982,7 +6015,7 @@ function firstmateRedChecksText(
 	const suffix = ` pr=${cycle.prNumber ?? "unknown"} head=${cycle.headSha}${
 		facts?.remoteHeadSha ? ` remoteHead=${facts.remoteHeadSha}` : ""
 	}`;
-	const lead = `[lane ${name}] checks=red: ${names}. No automatic re-steer; decide whether one correction is worth it.`;
+	const lead = `[lane ${name}] checks=red. No automatic re-steer. A correction needs FirstMate's relay: if one correction is worth it, say so here and wake FirstMate with [WAKE:firstmate]. Failing: ${names}.`;
 	const log = red.failureLogTail
 		? `\nFailed log tail:\n${utf8Prefix(sanitizeDiagnostic(red.failureLogTail), 900)}`
 		: "";
