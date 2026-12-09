@@ -3910,7 +3910,9 @@ export class WorkLaneManager {
 		}
 		if (observer.repeatedToolCount < REPEATED_TOOL_STOP || observer.noProgressStop) return;
 		observer.noProgressStop = true;
-		void this.#stopNoProgress(observer);
+		this.#stopNoProgress(observer).catch((error: unknown) => {
+			console.error(`work_no_progress_stop_failed opRef=${observer.runtime.opRef} detail=${failureReason(error)}`);
+		});
 	}
 	/**
 	 * Closes the looping session first and records `no_progress` only once it is closed, so
