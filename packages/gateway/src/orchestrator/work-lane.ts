@@ -3948,6 +3948,8 @@ export class WorkLaneManager {
 			}
 			// The lock kept every start out, so the attempt and binding are still this one's
 			// unless the attempt ended on its own while the close ran; then its outcome stands.
+			// A torn-down observer writes nothing; recovery settles the attempt from the closed host.
+			if (!this.#writeCurrent(observer)) return false;
 			const runtime = this.#db.work.workAttemptGet(opRef);
 			if (!runtime || runtime.settledAt !== null || runtime.terminal || this.#turnEnded(observer, runtime))
 				return false;
@@ -4722,16 +4724,22 @@ export class WorkLaneManager {
 			: newOpRef(`checks-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
-		const checksText = redChecks
-			? firstmateRedChecksText(name, cycle, redChecks, facts, reportId, last?.opRef)
-			: checksReportText(name, cycle, outcome, facts);
 		const outcomeKind = redChecks ? "failed" : outcome.kind;
-		const text = assignment
-			? utf8Prefix(
-					`[FirstMate ${name}] task=${assignment.taskId} op=${last?.opRef} state=${settled.state} checks=${outcomeKind}\n${checksText}\ninspect: work inspect ${name} --task ${assignment.taskId} --op ${last?.opRef}`,
-					2048,
-				)
-			: checksText;
+		// Only the pane's inbox copy of a red report admits a correction, so only it names one.
+		const reportText = (correction: { reportId: string; priorOpRef: string | undefined } | undefined) => {
+			const checksText = redChecks
+				? firstmateRedChecksText(name, cycle, redChecks, facts, correction)
+				: checksReportText(name, cycle, outcome, facts);
+			return assignment
+				? utf8Prefix(
+						`[FirstMate ${name}] task=${assignment.taskId} op=${last?.opRef} state=${settled.state} checks=${outcomeKind}\n${checksText}\ninspect: work inspect ${name} --task ${assignment.taskId} --op ${last?.opRef}`,
+						2048,
+					)
+				: checksText;
+		};
+		// Only a persona parent's inbox copy is a red report a pane can answer.
+		const text = reportText({ reportId, priorOpRef: last?.opRef });
+		const fallbackText = reportText(undefined);
 		const effects = this.#db.transaction((tx): ChecksReportEffects => {
 			this.#putJob(name, settled, tx);
 			if (assignment) {
@@ -4778,7 +4786,7 @@ export class WorkLaneManager {
 					return { persona: parent.originKey };
 				}
 				record("fallback");
-				return { fallback: this.#enqueueFallback(tx, reportRef, parent.origin, text, deliveryId) };
+				return { fallback: this.#enqueueFallback(tx, reportRef, parent.origin, fallbackText, deliveryId) };
 			}
 			if (parent?.kind === "lane") {
 				if (this.#db.work.laneParentAvailable(parent.name)) {
@@ -4789,7 +4797,7 @@ export class WorkLaneManager {
 							parentName: parent.name,
 							childName: name,
 							childOpRef: reportRef,
-							body: text,
+							body: fallbackText,
 							root: parent.root,
 						},
 						at,
@@ -4797,7 +4805,7 @@ export class WorkLaneManager {
 					return { laneParent: parent.name };
 				}
 				if (parent.root)
-					return { fallback: this.#enqueueFallback(tx, reportRef, parent.root.origin, text, deliveryId) };
+					return { fallback: this.#enqueueFallback(tx, reportRef, parent.root.origin, fallbackText, deliveryId) };
 			}
 			return {};
 		});
@@ -6088,15 +6096,17 @@ function firstmateRedChecksText(
 	cycle: AwaitingChecks,
 	red: Extract<ChecksOutcome, { kind: "red" }>,
 	facts: Awaited<ReturnType<typeof collectRepoFacts>>,
-	reportId: string,
-	priorOpRef: string | undefined,
+	correction: { reportId: string; priorOpRef: string | undefined } | undefined,
 ): string {
 	const names = red.failingChecks.length > 0 ? red.failingChecks.slice(0, 12).join(", ") : "unnamed checks";
 	const suffix = ` pr=${cycle.prNumber ?? "unknown"} head=${cycle.headSha}${
 		facts?.remoteHeadSha ? ` remoteHead=${facts.remoteHeadSha}` : ""
 	}`;
-	// This report authorizes one check-driven correction: the pane sends it with this message id.
-	const lead = `[lane ${name}] checks=red. No automatic re-steer; decide whether one correction is worth it. To send it, use messageId=${reportId} and priorOpRef=${priorOpRef ?? "unknown"}. Failing: ${names}.`;
+	// The pane's inbox copy authorizes one check-driven correction under this message id.
+	const send = correction
+		? ` To send it, use messageId=${correction.reportId} and priorOpRef=${correction.priorOpRef ?? "unknown"}.`
+		: "";
+	const lead = `[lane ${name}] checks=red. No automatic re-steer; decide whether one correction is worth it.${send} Failing: ${names}.`;
 	const log = red.failureLogTail
 		? `\nFailed log tail:\n${utf8Prefix(sanitizeDiagnostic(red.failureLogTail), 900)}`
 		: "";
