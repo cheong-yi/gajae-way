@@ -2303,7 +2303,7 @@ export class WorkLaneManager {
 				assignment.thread.threadVisibility === input.thread.threadVisibility,
 			"correction_authority_mismatch",
 		);
-		this.#assertCorrectionCaller(assignment, input.messageId, callerSessionId);
+		this.#assertCorrectionCaller(assignment, input.messageId, input.priorOpRef, callerSessionId);
 		const evidence: FirstmatePrepare = {
 			assignment,
 			cause: {
@@ -2377,7 +2377,7 @@ export class WorkLaneManager {
 						this.#assertFollowUpOpen(assignment.name);
 						this.#options.lanes.assertAdmission(assignment.name);
 						this.#assertCorrectionPredecessor(evidence);
-						const checkDriven = this.#spendChecksCorrection(assignment, cause.priorOpRef);
+						const checkDriven = this.#checkDrivenCorrection(assignment, cause.priorOpRef);
 						const started = await this.#startLocked(
 							{ name: assignment.name, text: input.text, cwd: assignment.worktree.path, resume: false },
 							"start",
@@ -2386,8 +2386,13 @@ export class WorkLaneManager {
 								firstmate: evidence,
 							},
 						);
-						// The red cycle is answered once its correction is running; the bound stays spent.
-						if (checkDriven && started.started) this.#db.work.firstmate.clearChecksRed(assignment.taskId);
+						// The red cycle is answered once its correction is running; only then is the bound spent,
+						// so a bind or resume failure before the attempt starts costs nothing.
+						if (checkDriven && started.started) {
+							const owner = this.#db.work.firstmate;
+							owner.recordChecksCorrection(assignment.taskId, owner.checksCorrections(assignment.taskId) + 1);
+							owner.clearChecksRed(assignment.taskId);
+						}
 						return started;
 					}),
 				),
@@ -2395,17 +2400,18 @@ export class WorkLaneManager {
 		);
 	}
 	/**
-	 * A correction that answers the task's recorded red cycle is check-driven. It spends one slot
-	 * of the task's hard bound, which outlives the settled cycle, so red checks cannot ping-pong
-	 * through corrections without limit. A correction for anything else spends nothing.
+	 * A correction that answers the task's recorded red cycle is check-driven. Once it starts it
+	 * spends one slot of the task's hard bound, which outlives the settled cycle, so red checks
+	 * cannot ping-pong through corrections without limit. A correction for anything else spends nothing.
 	 */
-	#spendChecksCorrection(assignment: FirstmateAssignment, priorOpRef: string): boolean {
+	#checkDrivenCorrection(assignment: FirstmateAssignment, priorOpRef: string): boolean {
 		const owner = this.#db.work.firstmate;
 		const red = owner.checksRed(assignment.taskId);
 		if (!red || red.opRef !== priorOpRef) return false;
-		const spent = owner.checksCorrections(assignment.taskId);
-		firstmateAssert(spent < AWAITING_CHECKS_RETRY_LIMIT, "checks_correction_bound");
-		owner.recordChecksCorrection(assignment.taskId, spent + 1);
+		firstmateAssert(
+			owner.checksCorrections(assignment.taskId) < AWAITING_CHECKS_RETRY_LIMIT,
+			"checks_correction_bound",
+		);
 		return true;
 	}
 	/**
@@ -2510,11 +2516,18 @@ export class WorkLaneManager {
 		}
 	}
 	/**
-	 * The pane is authorized only by its owning persona's wake. The owning persona is the task's
-	 * assignment thread, recorded in the pane's gateway provenance; it is never recomputed from
-	 * the configured gateway owner. A caller bound to any other gateway origin is refused.
+	 * The pane is authorized by its owning persona's wake, or by the gateway's red-checks report
+	 * for the exact latest attempt. The owning persona is the task's assignment thread, recorded in
+	 * the pane's gateway provenance; it is never recomputed from the configured gateway owner. A
+	 * caller bound to any other gateway origin is refused. A red-report correction is check-driven,
+	 * so it spends the task's hard checks bound.
 	 */
-	#assertCorrectionCaller(assignment: FirstmateAssignment, messageId: string, callerSessionId?: string): void {
+	#assertCorrectionCaller(
+		assignment: FirstmateAssignment,
+		messageId: string,
+		priorOpRef: string,
+		callerSessionId?: string,
+	): void {
 		const caller = callerSessionId ? this.#db.bindings.originForSessionId(callerSessionId) : undefined;
 		if (caller === undefined) return;
 		const pane = readLanePane(this.#db, assignment.name);
@@ -2527,9 +2540,28 @@ export class WorkLaneManager {
 			"correction_caller_not_pane",
 		);
 		firstmateAssert(
-			this.#db.inbox.wakeRecorded(caller, pane.personaOriginKey, messageId),
+			this.#db.inbox.wakeRecorded(caller, pane.personaOriginKey, messageId) ||
+				this.#redReportDelivered(assignment, caller, messageId, priorOpRef),
 			"correction_wake_unrecorded",
 		);
+	}
+	/** The gateway delivered its red-checks report for `priorOpRef` to this pane as `messageId`. */
+	#redReportDelivered(assignment: FirstmateAssignment, pane: string, messageId: string, priorOpRef: string): boolean {
+		if (this.#db.work.firstmate.checksRed(assignment.taskId)?.opRef !== priorOpRef) return false;
+		if (this.#db.inbox.messageDisposition(pane, messageId)?.message.source !== "lane_report") return false;
+		const prefix = checksOutcomePrefix(assignment.taskId);
+		return this.#db.core.metaKeysInRange(prefix, `${prefix}\uffff`).some((key) => {
+			try {
+				const outcome = JSON.parse(this.#db.core.metaGet(key) ?? "") as {
+					opRef?: unknown;
+					route?: unknown;
+					id?: unknown;
+				};
+				return outcome.opRef === priorOpRef && outcome.route === "persona" && outcome.id === messageId;
+			} catch {
+				return false;
+			}
+		});
 	}
 	#rotateGoneCorrectionSession(prior: { sessionId: string; epoch: number }, sessionKey: string): void {
 		const next = this.#db.transaction((tx) => {
@@ -4639,8 +4671,13 @@ export class WorkLaneManager {
 		const runtime = last ? this.#attemptByOpRef(last.opRef) : undefined;
 		const parent = runtime?.output.knownSilence === null ? runtime.parent : null;
 		const assignment = this.#db.work.firstmate.assignment(name);
+		const reportRef = assignment
+			? `firstmate-checks-${createHash("sha256").update(`${assignment.taskId}\0${last?.opRef}\0${cycle.since}\0${cycle.headSha}`).digest("hex")}`
+			: newOpRef(`checks-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
+		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
+		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
 		const checksText = redChecks
-			? firstmateRedChecksText(name, cycle, redChecks, facts)
+			? firstmateRedChecksText(name, cycle, redChecks, facts, reportId, last?.opRef)
 			: checksReportText(name, cycle, outcome, facts);
 		const outcomeKind = redChecks ? "failed" : outcome.kind;
 		const text = assignment
@@ -4649,11 +4686,6 @@ export class WorkLaneManager {
 					2048,
 				)
 			: checksText;
-		const reportRef = assignment
-			? `firstmate-checks-${createHash("sha256").update(`${assignment.taskId}\0${last?.opRef}\0${cycle.since}\0${cycle.headSha}`).digest("hex")}`
-			: newOpRef(`checks-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
-		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
-		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
 		const effects = this.#db.transaction((tx): ChecksReportEffects => {
 			this.#putJob(name, settled, tx);
 			if (assignment) {
@@ -6010,12 +6042,15 @@ function firstmateRedChecksText(
 	cycle: AwaitingChecks,
 	red: Extract<ChecksOutcome, { kind: "red" }>,
 	facts: Awaited<ReturnType<typeof collectRepoFacts>>,
+	reportId: string,
+	priorOpRef: string | undefined,
 ): string {
 	const names = red.failingChecks.length > 0 ? red.failingChecks.slice(0, 12).join(", ") : "unnamed checks";
 	const suffix = ` pr=${cycle.prNumber ?? "unknown"} head=${cycle.headSha}${
 		facts?.remoteHeadSha ? ` remoteHead=${facts.remoteHeadSha}` : ""
 	}`;
-	const lead = `[lane ${name}] checks=red. No automatic re-steer. A correction needs FirstMate's relay: if one correction is worth it, say so here and wake FirstMate with [WAKE:firstmate]. Failing: ${names}.`;
+	// This report authorizes one check-driven correction: the pane sends it with this message id.
+	const lead = `[lane ${name}] checks=red. No automatic re-steer; decide whether one correction is worth it. To send it, use messageId=${reportId} and priorOpRef=${priorOpRef ?? "unknown"}. Failing: ${names}.`;
 	const log = red.failureLogTail
 		? `\nFailed log tail:\n${utf8Prefix(sanitizeDiagnostic(red.failureLogTail), 900)}`
 		: "";

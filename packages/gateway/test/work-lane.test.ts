@@ -3818,9 +3818,9 @@ test("FirstMate red checks report PR evidence to the secondmate and start no att
 	expect(report?.body).toContain("pr=611");
 	expect(report?.body).toContain(`head=${cycle.headSha}`);
 	expect(report?.body).toContain("parser-test, lint");
-	// The pane cannot correct on its own; the report names the relay that admits one.
-	expect(report?.body).toContain("A correction needs FirstMate's relay");
-	expect(report?.body).toContain("[WAKE:firstmate]");
+	// The report names the identity that admits the pane's own check-driven correction.
+	expect(report?.body).toContain(`messageId=${reportId}`);
+	expect(report?.body).toContain(`priorOpRef=${original.opRef}`);
 	expect(report?.body).toContain("Failed log tail:\nFAILED parser-test: expected 2, received 1");
 	expect(report?.body).not.toContain("checks=passed");
 	// The red cycle is answerable: the correction path admits a task whose checks ended red.
@@ -3828,6 +3828,36 @@ test("FirstMate red checks report PR evidence to the secondmate and start no att
 	if (!correction.started) throw new Error("unexpected hold");
 	expect(f.owner.attempt(correction.opRef)).toMatchObject({ ordinal: 1, cause: { kind: "correction" } });
 	expect(f.port.sends).toHaveLength(sends + 1);
+	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
+});
+
+test("the pane corrects a red cycle with the red report's id, and only that report authorizes it", async () => {
+	const checks = scriptedChecks({ prNumber: 613, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const original = await startWorker(f);
+	await settleFirstmateSetup(f, original.opRef);
+	const cycle = f.job().awaitingChecks!;
+	checks.set({ prNumber: 613, status: "red", failingChecks: ["parser-test"] });
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	const reportRef = `firstmate-checks-${createHash("sha256").update(`${f.assignment.taskId}\0${original.opRef}\0${cycle.since}\0${cycle.headSha}`).digest("hex")}`;
+	const reportId = workAttemptReportId(f.db.instanceId, f.job().jobId, reportRef);
+	expect(f.db.inbox.messageDisposition(workerParentKey(f.assignment), reportId)?.message.source).toBe("lane_report");
+	const pane = paneSessionId(f);
+	const input = correctionInput(f, original.opRef);
+	// No wake and no red report under this id: refused, and nothing is spent.
+	await expect(
+		f.manager.startFirstmateCorrection({ ...input, messageId: "forged-message" }, pane),
+	).rejects.toMatchObject({ detail: { reason: "correction_wake_unrecorded" } });
+	// The red report names the wrong predecessor: refused.
+	await expect(
+		f.manager.startFirstmateCorrection({ ...input, messageId: reportId, priorOpRef: "gw-work-not-the-latest" }, pane),
+	).rejects.toMatchObject({ detail: { reason: "correction_wake_unrecorded" } });
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	const admitted = await f.manager.startFirstmateCorrection({ ...input, messageId: reportId }, pane);
+	if (!admitted.started) throw new Error("unexpected correction hold");
+	expect(admitted.sessionId).toBe(original.sessionId);
+	// It is check-driven: it spends the hard bound and answers the red cycle.
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 });
 

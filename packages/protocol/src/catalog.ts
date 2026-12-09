@@ -839,7 +839,7 @@ export type WorkStartResult =
 			readonly taskId: string;
 			readonly name: string;
 			readonly worktree: string;
-			/** The open pane's origin key, the target FirstMate uses to relay to its secondmate. Set by the server. */
+			/** The open pane's origin key, for the record. FirstMate relays with `[WAKE:lane:<name>]`, not this key. Set by the server. */
 			readonly paneOriginKey?: string;
 	  }
 	| {

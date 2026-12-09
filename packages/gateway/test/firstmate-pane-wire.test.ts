@@ -377,6 +377,9 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		expect(preamble).toContain(
 			`the gateway admits your correction only for a wake it recorded from ${originKey(assignment.thread)} into this thread`,
 		);
+		expect(preamble).toContain(
+			"A red-checks report here also admits one correction: use the messageId and priorOpRef that report names.",
+		);
 		expect(preamble).toContain("While an attempt is open, you may steer it with `gajaeway work steer pane");
 		// The correction identity admission compares against the assignment, ready to fill in.
 		expect(preamble).toContain(
