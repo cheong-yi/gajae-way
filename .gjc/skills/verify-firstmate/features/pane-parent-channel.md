@@ -39,6 +39,7 @@ Add NOTES.md with the exact line "pane-parent: <run>". Commit it. Stop after tha
 
 ## Gotchas
 
+- Passed again on 2026-12-10 on the installed build of `053d19f9f`, run `pane-parent-20261210T021337Z`: pane thread `1580407186494988389`, `parent_id` `1570682840037728449`, `release-lane.py` exit `0` before cleanup.
 - Passed again on 2026-12-10, run `pane-parent-20261210T013411Z`, on the build of `a2f752ab6`: pane thread `1580397284280238153`, `parent_id` `1570682840037728449`, `release-lane.py` exit `0` before cleanup.
 - Passed again on 2026-12-09, run `pane-parent-20261209T203051Z`, on the build of `7bd937d9a`: pane thread `1580320925289553963`, `parent_id` `1570682840037728449`, `release-lane.py` exit `0` before cleanup.
 - Run `pane-parent-20261209T202838Z` on the same build also opened its pane under `1570682840037728449`, but its release ran before the pane had consumed the lane's report and was held with `report_unconsumed`. The drive then destroyed the repository anyway, so the later retire was held on `session.close` and the lane keeps its slot until the idle sweep. `release-lane.py` now retries that one hold for up to 3 minutes, and the recipe destroys nothing unless the release exits `0`.
