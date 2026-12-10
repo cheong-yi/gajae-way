@@ -2231,7 +2231,9 @@ export class WorkGroup {
 				(row.state !== "held" || row.hold_reason === "wake_acceptance_uncertain"),
 		);
 		workAssert(runtime.settledAt !== null);
-		const definitiveRefusal = runtime.terminal?.reasonCode === "send_rejected";
+		// A coded refusal can name an op the session already holds, so only a proven non-delivery
+		// requeues the report; an unproven one stays held exactly like an unproven send.
+		const definitiveRefusal = workAttemptNeverSubmitted(runtime);
 		const isHeld = record.state === "awaiting_operator" || record.state === "stalled";
 		let state: LaneReportState;
 		let holdReason: string | null = null;

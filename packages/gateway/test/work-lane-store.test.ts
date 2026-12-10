@@ -2689,16 +2689,22 @@ describe("work attempt durable transactions", () => {
 	});
 
 	test("wake_unaccepted settles only the linked child transition", async () => {
-		for (const [root, reasonCode, expectedState] of [
-			[{ originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN }, "send_rejected", "fallback"],
-			[null, "send_rejected", "undeliverable"],
-			[{ originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN }, "session_dead", "held"],
+		for (const [root, terminalSpec, expectedState] of [
+			[{ originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN }, { reasonCode: "send_rejected" }, "fallback"],
+			[null, { reasonCode: "send_rejected" }, "undeliverable"],
+			// A conflict names an op the session already holds: the report is not proven undelivered.
+			[
+				{ originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN },
+				{ reasonCode: "send_rejected", refusalCode: "client_ref_conflict" },
+				"held",
+			],
+			[{ originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN }, { reasonCode: "session_dead" }, "held"],
 		] as const) {
 			const f = await fixture();
 			const linkedId = seedLinkedWakeReport(f, root);
 			const runtime = { ...f.runtime, parent: null, wakeReportId: linkedId };
 			f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
-			const terminal = { kind: "local" as const, observedAt: END, reasonCode };
+			const terminal = { kind: "local" as const, observedAt: END, ...terminalSpec };
 			const staged = f.database.transaction((tx) =>
 				updateAttempt(f.database, tx, runtime.opRef, 0, {
 					terminal,
@@ -2708,8 +2714,8 @@ describe("work attempt durable transactions", () => {
 			const closed = closeAttempt({
 				record: f.record,
 				opRef: runtime.opRef,
-				endState: reasonCode === "send_rejected" ? "failed" : "terminal_uncertain",
-				errorCode: reasonCode,
+				endState: terminalSpec.reasonCode === "send_rejected" ? "failed" : "terminal_uncertain",
+				errorCode: terminalSpec.reasonCode,
 				endedAt: END,
 			});
 			const result = f.database.transaction((tx) =>
