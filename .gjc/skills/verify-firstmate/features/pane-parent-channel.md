@@ -39,6 +39,7 @@ Add NOTES.md with the exact line "pane-parent: <run>". Commit it. Stop after tha
 
 ## Gotchas
 
+- Passed again on 2026-12-10 on the installed build of `53416efd6` (gateway sha256 `704ad044`), run `pane-parent-20261210T025618Z`: pane thread `1580417950005993483`, `parent_id` `1570682840037728449`, lane session `9b2674bd-e07e-4719-a5c1-ffaefcd96740` ended completed with commit `6028090` and the exact `pane-parent:` line, `release-lane.py` exit `0` before cleanup. Operator-bot stand-in; the origin `gajae-way` had the empty local origin.
 - Passed again on 2026-12-10 on the installed build of `053d19f9f`, run `pane-parent-20261210T021337Z`: pane thread `1580407186494988389`, `parent_id` `1570682840037728449`, `release-lane.py` exit `0` before cleanup.
 - Passed again on 2026-12-10, run `pane-parent-20261210T013411Z`, on the build of `a2f752ab6`: pane thread `1580397284280238153`, `parent_id` `1570682840037728449`, `release-lane.py` exit `0` before cleanup.
 - Passed again on 2026-12-09, run `pane-parent-20261209T203051Z`, on the build of `7bd937d9a`: pane thread `1580320925289553963`, `parent_id` `1570682840037728449`, `release-lane.py` exit `0` before cleanup.
