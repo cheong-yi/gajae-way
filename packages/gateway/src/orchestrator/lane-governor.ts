@@ -999,17 +999,20 @@ function gjcSessionRuntimePath(path: string): boolean {
 
 /**
  * Held reason when the task checkout has tracked or untracked changes, or when its
- * status cannot be read. A worktree that no longer exists holds no work to preserve.
+ * status cannot be read. A worktree that no longer exists holds no work to preserve,
+ * but only ENOENT or ENOTDIR proves that: the lookup reached the missing entry. Any
+ * other resolution failure, such as an inaccessible ancestor, holds the lane.
  * An untracked file that gjc wrote as session runtime state is not a change; a
  * tracked change on such a path still is.
  */
 export async function dirtyCheckout(repo: string): Promise<string | undefined> {
-	if (!existsSync(repo)) return undefined;
 	let root: string;
 	try {
 		root = realpathSync(repo);
-	} catch {
-		return undefined;
+	} catch (error) {
+		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(diagnostic(error))}`;
 	}
 	// A directory that is no longer its own worktree root preserves nothing git can see: the
 	// repository is gone, as when a destroyed disposable repo leaves its worktree directory

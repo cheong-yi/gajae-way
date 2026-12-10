@@ -1,7 +1,7 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
@@ -1742,6 +1742,29 @@ test("a present checkout with unreadable metadata or unsafe ownership is held", 
 		await writeFile(join(dead, ".git"), "gitdir: /nonexistent/firstmate-test-gitdir\n");
 		expect(await dirtyCheckout(dead)).toBeUndefined();
 	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("a dirty checkout behind an inaccessible ancestor is held, not released", async () => {
+	// Root reads through mode 0o000, so this scenario cannot be reproduced there.
+	if (process.getuid?.() === 0) return;
+	const base = await mkdtemp(join(tmpdir(), "dirty-checkout-unreachable-"));
+	const parent = join(base, "locked");
+	const repo = join(parent, "checkout");
+	try {
+		execFileSync("git", ["init", "-q", repo]);
+		const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args]);
+		await writeFile(join(repo, "NOTES.md"), "x\n");
+		git("-c", "user.email=a@b", "-c", "user.name=a", "add", "NOTES.md");
+		git("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init");
+		await writeFile(join(repo, "NOTES.md"), "y\n");
+		// The repository still exists and is dirty; only the lookup is denied. Absence is not
+		// proven, so the lane is held with the resolution error as its diagnostic.
+		await chmod(parent, 0o000);
+		expect(await dirtyCheckout(repo)).toMatch(/^dirty checkout check failed at .*EACCES/s);
+	} finally {
+		await chmod(parent, 0o700).catch(() => {});
 		await rm(base, { recursive: true, force: true });
 	}
 });
