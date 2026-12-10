@@ -400,8 +400,6 @@ interface StartContext {
 	readonly wakeReportId?: string;
 	/** Only the check-polling path may add an attempt while the lane is parked. */
 	readonly checksRetry?: boolean;
-	/** Flipped false by the first send attempt, so a caller can tell a pre-send refusal from a send outcome. */
-	readonly sendGate?: { preSend: boolean };
 }
 
 /**
@@ -533,6 +531,7 @@ export class WorkLaneManager {
 			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
 			const bindingMatches = binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch;
 			this.#db.work.workAttemptPrepare(tx, runtime, record, runtime.mode === "historical" || bindingMatches, firstmate);
+			this.#chargeChecksCorrection(firstmate);
 			if (runtime.successorOf) {
 				const source = this.#job(runtime.successorOf.name, true)!;
 				this.#putJob(
@@ -2392,27 +2391,14 @@ export class WorkLaneManager {
 						this.#assertFollowUpOpen(assignment.name);
 						this.#options.lanes.assertAdmission(assignment.name);
 						this.#assertCorrectionPredecessor(evidence);
-						const reservation = this.#spendChecksCorrection(assignment, cause.priorOpRef);
-						const sendGate = { preSend: true };
-						let started: WorkStartResult;
-						try {
-							started = await this.#startLocked(
-								{ name: assignment.name, text: input.text, cwd: assignment.worktree.path, resume: false },
-								"start",
-								{
-									parent: this.#workerParent(assignment),
-									firstmate: evidence,
-									sendGate,
-								},
-							);
-						} catch (error) {
-							// A refusal before any send started no correction: give the slot back.
-							if (reservation && sendGate.preSend) this.#refundChecksCorrection(reservation);
-							throw error;
-						}
-						if (reservation && sendGate.preSend && !started.started) this.#refundChecksCorrection(reservation);
+						const checkDriven = this.#assertChecksCorrectionBound(assignment, cause.priorOpRef);
+						const started = await this.#startLocked(
+							{ name: assignment.name, text: input.text, cwd: assignment.worktree.path, resume: false },
+							"start",
+							{ parent: this.#workerParent(assignment), firstmate: evidence },
+						);
 						// The red cycle is answered once its correction is running; the bound stays spent.
-						if (reservation && started.started) this.#db.work.firstmate.clearChecksRed(assignment.taskId);
+						if (checkDriven && started.started) this.#db.work.firstmate.clearChecksRed(assignment.taskId);
 						return started;
 					}),
 				),
@@ -2420,28 +2406,36 @@ export class WorkLaneManager {
 		);
 	}
 	/**
-	 * A correction that answers the task's recorded red cycle is check-driven. It spends one slot
-	 * of the task's hard bound, which outlives the settled cycle, so red checks cannot ping-pong
-	 * through corrections without limit. A correction for anything else spends nothing. The spend
-	 * is returned as a reservation so a pre-send refusal can give it back; acceptance finalizes it.
+	 * A correction that answers the task's recorded red cycle is check-driven. Its attempt spends
+	 * one slot of the task's hard bound, which outlives the settled cycle, so red checks cannot
+	 * ping-pong through corrections without limit. A correction for anything else spends nothing.
+	 * This only refuses a full bound before any bind; the spend itself is recorded with the attempt.
 	 */
-	#spendChecksCorrection(
-		assignment: FirstmateAssignment,
-		priorOpRef: string,
-	): { taskId: string; spent: number } | undefined {
-		const owner = this.#db.work.firstmate;
-		const red = owner.checksRed(assignment.taskId);
-		if (!red || red.opRef !== priorOpRef) return undefined;
-		const spent = owner.checksCorrections(assignment.taskId);
-		firstmateAssert(spent < AWAITING_CHECKS_RETRY_LIMIT, "checks_correction_bound");
-		owner.recordChecksCorrection(assignment.taskId, spent + 1);
-		return { taskId: assignment.taskId, spent };
+	#assertChecksCorrectionBound(assignment: FirstmateAssignment, priorOpRef: string): boolean {
+		const checkDriven = this.#isChecksCorrection(assignment.taskId, priorOpRef);
+		if (checkDriven)
+			firstmateAssert(
+				this.#db.work.firstmate.checksCorrections(assignment.taskId) < AWAITING_CHECKS_RETRY_LIMIT,
+				"checks_correction_bound",
+			);
+		return checkDriven;
 	}
-	/** Gives back a reservation only while it is still the count this call recorded. */
-	#refundChecksCorrection(reservation: { taskId: string; spent: number }): void {
+	#isChecksCorrection(taskId: string, priorOpRef: string): boolean {
+		const red = this.#db.work.firstmate.checksRed(taskId);
+		return red !== undefined && red.opRef === priorOpRef;
+	}
+	/**
+	 * Spends the slot in the transaction that durably records the attempt, after its bind. A bind
+	 * or directive-read failure therefore spends nothing, and no reservation needs a refund.
+	 */
+	#chargeChecksCorrection(firstmate: FirstmatePrepare | undefined): void {
+		if (!firstmate || firstmate.cause.kind !== "correction") return;
+		const { taskId } = firstmate.assignment;
+		if (!this.#isChecksCorrection(taskId, firstmate.cause.priorOpRef)) return;
 		const owner = this.#db.work.firstmate;
-		if (owner.checksCorrections(reservation.taskId) !== reservation.spent + 1) return;
-		owner.recordChecksCorrection(reservation.taskId, reservation.spent);
+		const spent = owner.checksCorrections(taskId);
+		firstmateAssert(spent < AWAITING_CHECKS_RETRY_LIMIT, "checks_correction_bound");
+		owner.recordChecksCorrection(taskId, spent + 1);
 	}
 	/**
 	 * Every correction admission fact that does not need the broker, checked before any bind.
@@ -3062,6 +3056,7 @@ export class WorkLaneManager {
 			binding: Awaited<ReturnType<SessionPort["bind"]>>;
 			runtime: WorkAttemptRuntime;
 			notice: { readonly text: string; readonly hash: string } | undefined;
+			sendText: string;
 		};
 		// The exact binding this call's fresh correction bind left: first the empty binding it binds
 		// into, then whatever bind recorded there. A bind-wait retry continues only from it, and a
@@ -3200,9 +3195,12 @@ export class WorkLaneManager {
 							sessionId: binding.sessionId,
 							startedAt: runtime.startedAt,
 						});
+						// Read the operator directives before the attempt is recorded: a failing read is a
+						// proven pre-send failure, never a send whose delivery is uncertain.
+						const sendText = this.#withDirectives(input.text, context.parent);
 						// Reserve mapped ownership before releasing shared admission; transport follows commit.
 						this.#prepareAttempt(runtime, record, context.firstmate);
-						return { binding, runtime, notice };
+						return { binding, runtime, notice, sendText };
 					}),
 				{ ...WORK_BIND_BROKER_WAIT, ...this.#options.brokerWait },
 			).catch((error: unknown) => {
@@ -3226,7 +3224,7 @@ export class WorkLaneManager {
 			throw error;
 		}
 		this.#live();
-		const { binding, runtime, notice } = prepared;
+		const { binding, runtime, notice, sendText } = prepared;
 		const opRef = runtime.opRef;
 
 		if (context.runCall?.active && !this.#detachedOwners.has(context.runCall.owner)) {
@@ -3269,13 +3267,12 @@ export class WorkLaneManager {
 		let refusalCode: string | undefined;
 		let source: "receipt" | "status" = "receipt";
 		let transportUnavailableError = false;
-		if (context.sendGate) context.sendGate.preSend = false;
 		try {
 			const receipt = await this.#port.send({
 				sessionId: runtime.sessionId,
 				repo: runtime.cwd,
 				opRef,
-				text: this.#withDirectives(input.text, context.parent),
+				text: sendText,
 				...(observer.tail ? { relay: observer.tail } : {}),
 				...(notice ? { systemPreamble: notice.text } : {}),
 				codingRegister: true,

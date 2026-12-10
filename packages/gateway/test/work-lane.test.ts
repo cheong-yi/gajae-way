@@ -4000,7 +4000,7 @@ test("FirstMate check-driven corrections stop at the hard bound", async () => {
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(2);
 });
 
-test("a pre-send bind refusal gives the check-driven correction slot back", async () => {
+test("a correction whose bind never finishes spends no bound", async () => {
 	const checks = scriptedChecks({ prNumber: 614, status: "pending", failingChecks: [] });
 	const f = await firstmateFixture({ checkStatusClient: checks.client });
 	const original = await startWorker(f);
@@ -4010,29 +4010,72 @@ test("a pre-send bind refusal gives the check-driven correction slot back", asyn
 	await pollUntil(f, () => f.job().state === "attempt_ended");
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
 	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
-	const failing = spyOn(f.port, "bind").mockImplementation(async () => {
-		throw new Error("session create refused");
+	let failBind!: (error: Error) => void;
+	const pending = new Promise<never>((_, reject) => {
+		failBind = reject;
 	});
+	const bind = spyOn(f.port, "bind").mockImplementation(async () => await pending);
+	const correction = f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+	const outcome = correction.then(
+		() => undefined,
+		(error: unknown) => error,
+	);
 	try {
-		// Two refusals before any send started no correction, so neither may spend the bound.
-		for (const _ of [1, 2]) {
-			await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toMatchObject({
-				detail: { reasonCode: "bind_failed" },
-			});
-			expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
-		}
+		// The gateway exits while the bind is in flight. No durable attempt exists, so the
+		// hard bound must not have moved while the process is gone.
+		await until(() => bind.mock.calls.length > 0);
+		expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
 	} finally {
-		failing.mockRestore();
+		failBind(new Error("gateway exited during bind"));
+		bind.mockRestore();
 	}
-	// The bound survived both refusals: the correction still starts and is spent once.
-	const started = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
-	if (!started.started) throw new Error("the correction was refused after two pre-send failures");
+	expect(await outcome).toBeDefined();
+	// A fresh orchestrator over the same store reads the same durable spend.
+	const next = await f.restart();
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	// The bound survived: the correction still starts and is spent once.
+	const started = await next.startFirstmateCorrection(correctionInput(f, original.opRef));
+	if (!started.started) throw new Error("the correction was refused after the abandoned bind");
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 	// Replaying the admitted correction returns the saved attempt without spending again.
-	const replay = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+	const replay = await next.startFirstmateCorrection(correctionInput(f, original.opRef));
 	expect(replay).toMatchObject({ started: true, opRef: started.opRef });
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+});
+
+test("a directive read that fails before send spends no bound", async () => {
+	const checks = scriptedChecks({ prNumber: 615, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	checks.set({ prNumber: 615, status: "red", failingChecks: ["parser-test"] });
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	const sends = f.port.sends.length;
+	const attempts = f.job().attempts.length;
+	const ranges = f.db.core.metaKeysInRange.bind(f.db.core);
+	const unreadable = spyOn(f.db.core, "metaKeysInRange").mockImplementation((start, end) => {
+		if (start.startsWith("work_directive:")) throw new Error("directive store unreadable");
+		return ranges(start, end);
+	});
+	try {
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toThrow(
+			"directive store unreadable",
+		);
+	} finally {
+		unreadable.mockRestore();
+	}
+	// The read failed before the attempt was recorded and before the send: nothing was spent,
+	// no attempt was admitted, and the red cycle is still answerable.
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.job().attempts).toHaveLength(attempts);
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.owner.checksRed(f.assignment.taskId)?.opRef).toBe(original.opRef);
+	const started = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+	if (!started.started) throw new Error("the correction was refused after the directive read failed");
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 });
 
 async function inspectWithoutExecution(
