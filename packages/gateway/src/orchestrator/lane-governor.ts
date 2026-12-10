@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { LogLevel } from "@gajae-gateway/log";
 import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol";
@@ -998,48 +998,51 @@ function gjcSessionRuntimePath(path: string): boolean {
 }
 
 /**
- * Held reason when the task checkout has tracked or untracked changes, or when its
- * status cannot be read. A worktree that no longer exists holds no work to preserve,
- * but only ENOENT or ENOTDIR proves that: the lookup reached the missing entry. Any
- * other resolution failure, such as an inaccessible ancestor, holds the lane.
- * An untracked file that gjc wrote as session runtime state is not a change; a
- * tracked change on such a path still is.
+ * Held reason when the task checkout may hold work, or undefined when its release is proven
+ * safe. Only three outcomes release:
+ * - the worktree directory is absent: resolution fails with ENOENT or ENOTDIR;
+ * - `git status` on that exact worktree root succeeds and shows no change;
+ * - git cannot inspect the directory, and the directory holds nothing but git metadata
+ *   (`.git`), as when a destroyed repository left an empty worktree directory behind.
+ * Every other outcome holds the lane with a diagnostic, including an inaccessible ancestor,
+ * unsafe ownership, a dangling `.git` pointer beside files, and an unreadable directory.
+ * An untracked file that gjc wrote as session runtime state is not a change; a tracked
+ * change on such a path still is.
  */
 export async function dirtyCheckout(repo: string): Promise<string | undefined> {
+	const failed = (reason: string) => `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(reason)}`;
 	let root: string;
 	try {
 		root = realpathSync(repo);
 	} catch (error) {
 		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
 		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
-		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(diagnostic(error))}`;
+		return failed(diagnostic(error));
 	}
-	// A directory that is no longer its own worktree root preserves nothing git can see: the
-	// repository is gone, as when a destroyed disposable repo leaves its worktree directory
-	// behind. Holding there would keep the lane and its slot forever, because `git status`
-	// fails the same way every sweep. Only positive evidence releases: git names a different
-	// root, or the directory has no git metadata of its own. A failing probe on a directory
-	// that still has its metadata, such as unreadable metadata or unsafe ownership, holds.
+	let uninspectable: string | undefined;
 	try {
 		const probe = await runGit(["-C", repo, "rev-parse", "--show-toplevel"]);
-		if (probe.exitCode !== 0) {
-			if (ownGitMetadataGone(root)) return undefined;
-			return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(probe.stderr.trim() || `git rev-parse exited ${probe.exitCode}`)}`;
-		}
+		if (probe.exitCode !== 0) uninspectable = probe.stderr.trim() || `git rev-parse exited ${probe.exitCode}`;
 		// Remove only git's terminating newline: a worktree path may end in whitespace.
-		const toplevel = realpathSync(stripGitNewline(probe.stdout));
-		if (toplevel !== root) return undefined;
+		else if (realpathSync(stripGitNewline(probe.stdout)) !== root)
+			uninspectable = "the directory is not its own worktree root";
 	} catch (error) {
-		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(diagnostic(error))}`;
+		return failed(diagnostic(error));
+	}
+	if (uninspectable !== undefined) {
+		const leftovers = nonGitEntries(root);
+		if (leftovers === 0) return undefined;
+		const contents =
+			leftovers === undefined ? "its contents cannot be listed" : `it holds ${leftovers} entry(ies) besides .git`;
+		return failed(`${uninspectable}; ${contents}`);
 	}
 	let status: Awaited<ReturnType<typeof runGit>>;
 	try {
 		status = await runGit(["-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"]);
 	} catch (error) {
-		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(diagnostic(error))}`;
+		return failed(diagnostic(error));
 	}
-	if (status.exitCode !== 0)
-		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(status.stderr.trim() || `git status exited ${status.exitCode}`)}`;
+	if (status.exitCode !== 0) return failed(status.stderr.trim() || `git status exited ${status.exitCode}`);
 	// `-z` entries are `XY path`; a rename or copy carries its source path as the next entry.
 	const entries = status.stdout.split("\0");
 	const changes: string[] = [];
@@ -1055,33 +1058,12 @@ export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 	return `dirty checkout at ${repo}: ${changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
 }
 
-/**
- * True when `root` has no git metadata of its own: no `.git` entry, or a `.git` file whose
- * `gitdir:` target no longer exists. Any other state, including an unreadable `.git`, is
- * not proof the repository is gone.
- */
-function ownGitMetadataGone(root: string): boolean {
-	const dotGit = join(root, ".git");
-	let stats: ReturnType<typeof lstatSync>;
+/** Count of entries in `root` other than `.git`, or undefined when the directory cannot be listed. */
+function nonGitEntries(root: string): number | undefined {
 	try {
-		stats = lstatSync(dotGit);
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT";
-	}
-	if (!stats.isFile()) return false;
-	let content: string;
-	try {
-		content = readFileSync(dotGit, "utf8");
+		return readdirSync(root).filter((name) => name !== ".git").length;
 	} catch {
-		return false;
-	}
-	const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
-	if (!match?.[1]) return false;
-	try {
-		lstatSync(resolve(root, match[1]));
-		return false;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT";
+		return undefined;
 	}
 }
 

@@ -1,7 +1,7 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
@@ -1779,6 +1779,33 @@ test("a present checkout with unreadable metadata or unsafe ownership is held", 
 		await mkdir(dead);
 		await writeFile(join(dead, ".git"), "gitdir: /nonexistent/firstmate-test-gitdir\n");
 		expect(await dirtyCheckout(dead)).toBeUndefined();
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("a worktree whose repository is gone is held while it still holds files", async () => {
+	const base = await mkdtemp(join(tmpdir(), "dirty-checkout-dangling-"));
+	const main = join(base, "main");
+	const worktree = join(base, "wt");
+	try {
+		execFileSync("git", ["init", "-q", main]);
+		const git = (...args: string[]) => execFileSync("git", ["-C", main, ...args]);
+		await writeFile(join(main, "NOTES.md"), "x\n");
+		git("-c", "user.email=a@b", "-c", "user.name=a", "add", "NOTES.md");
+		git("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init");
+		git("worktree", "add", "-q", "-b", "lane", worktree);
+		await writeFile(join(worktree, "UNCOMMITTED.md"), "work\n");
+		expect(await dirtyCheckout(worktree)).toMatch(/^dirty checkout at /);
+		// The main repository moves away: the worktree's `.git` pointer now dangles, git cannot
+		// inspect the checkout, and the uncommitted file is still there.
+		await rename(main, join(base, "moved"));
+		expect(await dirtyCheckout(worktree)).toMatch(/^dirty checkout check failed at .*besides \.git/s);
+		// With only the dangling `.git` pointer left, nothing remains to preserve.
+		for (const name of await readdir(worktree)) {
+			if (name !== ".git") await rm(join(worktree, name), { recursive: true, force: true });
+		}
+		expect(await dirtyCheckout(worktree)).toBeUndefined();
 	} finally {
 		await rm(base, { recursive: true, force: true });
 	}
