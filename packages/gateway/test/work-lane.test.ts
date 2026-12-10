@@ -9914,6 +9914,55 @@ test("rejected nested wake settles wake_unaccepted and falls back the child exac
 	expect(wakeSendAttempts).toBe(1);
 });
 
+for (const [code, expected] of [
+	["steer_refused", "fallback"],
+	["invalid_params", "fallback"],
+	["not_running", "fallback"],
+	["no_active_turn", "fallback"],
+	["session_not_found", "fallback"],
+	["client_ref_conflict", "held"],
+] as const) {
+	test(`nested wake refused ${code} leaves the child report ${expected}`, async () => {
+		const f = await fixture({ allowNested: () => true });
+		f.setOwnerTarget(origin);
+		f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+		const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+		if (!parent.started) throw new Error("parent did not start");
+		f.port.complete(parent.opRef, "parent first result");
+		await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+		let wakeSendAttempts = 0;
+		f.notices.length = 0;
+		const send = f.port.send.bind(f.port);
+		f.port.send = async (input) => {
+			if (input.opRef.includes("-lr-")) {
+				wakeSendAttempts++;
+				if (code === "client_ref_conflict") throw new OpRefRejectedError(input.opRef, code, { code });
+				throw new GjcCliError("refused", 0, "", { code });
+			}
+			return send(input);
+		};
+		const child = await f.manager.start({
+			name: "child",
+			text: "child work",
+			cwd: f.directory,
+			callerSessionId: parent.sessionId,
+		});
+		if (!child.started) throw new Error("child did not start");
+		f.port.complete(child.opRef, "child result");
+		await until(() => ["fallback", "held"].includes(f.db.work.laneReportsByParent("parent")[0]?.state ?? ""));
+		const report = f.db.work.laneReportsByParent("parent")[0]!;
+		expect(report.state).toBe(expected);
+		expect(f.db.work.workAttemptGet(report.claim_ref!)?.decision).toBe("wake_unaccepted");
+		// A proven refusal delivers the child's own report once; an unproven one delivers nothing.
+		expect(f.db.outbox.rows().map((row) => row.turn_id)).toEqual(expected === "fallback" ? [child.opRef] : []);
+		expect(f.notices).toHaveLength(expected === "fallback" ? 1 : 0);
+		await f.manager.recover();
+		expect(f.db.work.laneReportsByParent("parent")[0]?.state).toBe(expected);
+		expect(f.db.outbox.rows()).toHaveLength(expected === "fallback" ? 1 : 0);
+		expect(wakeSendAttempts).toBe(1);
+	});
+}
+
 test("uncertain nested wake keeps its claim and consumes after status acceptance without resend", async () => {
 	const f = await fixture({ allowNested: () => true });
 	f.setOwnerTarget(origin);
