@@ -400,6 +400,8 @@ interface StartContext {
 	readonly wakeReportId?: string;
 	/** Only the check-polling path may add an attempt while the lane is parked. */
 	readonly checksRetry?: boolean;
+	/** Flipped false by the first send attempt, so a caller can tell a pre-send refusal from a send outcome. */
+	readonly sendGate?: { preSend: boolean };
 }
 
 /**
@@ -2390,17 +2392,27 @@ export class WorkLaneManager {
 						this.#assertFollowUpOpen(assignment.name);
 						this.#options.lanes.assertAdmission(assignment.name);
 						this.#assertCorrectionPredecessor(evidence);
-						const checkDriven = this.#spendChecksCorrection(assignment, cause.priorOpRef);
-						const started = await this.#startLocked(
-							{ name: assignment.name, text: input.text, cwd: assignment.worktree.path, resume: false },
-							"start",
-							{
-								parent: this.#workerParent(assignment),
-								firstmate: evidence,
-							},
-						);
+						const reservation = this.#spendChecksCorrection(assignment, cause.priorOpRef);
+						const sendGate = { preSend: true };
+						let started: WorkStartResult;
+						try {
+							started = await this.#startLocked(
+								{ name: assignment.name, text: input.text, cwd: assignment.worktree.path, resume: false },
+								"start",
+								{
+									parent: this.#workerParent(assignment),
+									firstmate: evidence,
+									sendGate,
+								},
+							);
+						} catch (error) {
+							// A refusal before any send started no correction: give the slot back.
+							if (reservation && sendGate.preSend) this.#refundChecksCorrection(reservation);
+							throw error;
+						}
+						if (reservation && sendGate.preSend && !started.started) this.#refundChecksCorrection(reservation);
 						// The red cycle is answered once its correction is running; the bound stays spent.
-						if (checkDriven && started.started) this.#db.work.firstmate.clearChecksRed(assignment.taskId);
+						if (reservation && started.started) this.#db.work.firstmate.clearChecksRed(assignment.taskId);
 						return started;
 					}),
 				),
@@ -2410,16 +2422,26 @@ export class WorkLaneManager {
 	/**
 	 * A correction that answers the task's recorded red cycle is check-driven. It spends one slot
 	 * of the task's hard bound, which outlives the settled cycle, so red checks cannot ping-pong
-	 * through corrections without limit. A correction for anything else spends nothing.
+	 * through corrections without limit. A correction for anything else spends nothing. The spend
+	 * is returned as a reservation so a pre-send refusal can give it back; acceptance finalizes it.
 	 */
-	#spendChecksCorrection(assignment: FirstmateAssignment, priorOpRef: string): boolean {
+	#spendChecksCorrection(
+		assignment: FirstmateAssignment,
+		priorOpRef: string,
+	): { taskId: string; spent: number } | undefined {
 		const owner = this.#db.work.firstmate;
 		const red = owner.checksRed(assignment.taskId);
-		if (!red || red.opRef !== priorOpRef) return false;
+		if (!red || red.opRef !== priorOpRef) return undefined;
 		const spent = owner.checksCorrections(assignment.taskId);
 		firstmateAssert(spent < AWAITING_CHECKS_RETRY_LIMIT, "checks_correction_bound");
 		owner.recordChecksCorrection(assignment.taskId, spent + 1);
-		return true;
+		return { taskId: assignment.taskId, spent };
+	}
+	/** Gives back a reservation only while it is still the count this call recorded. */
+	#refundChecksCorrection(reservation: { taskId: string; spent: number }): void {
+		const owner = this.#db.work.firstmate;
+		if (owner.checksCorrections(reservation.taskId) !== reservation.spent + 1) return;
+		owner.recordChecksCorrection(reservation.taskId, reservation.spent);
 	}
 	/**
 	 * Every correction admission fact that does not need the broker, checked before any bind.
@@ -3247,6 +3269,7 @@ export class WorkLaneManager {
 		let refusalCode: string | undefined;
 		let source: "receipt" | "status" = "receipt";
 		let transportUnavailableError = false;
+		if (context.sendGate) context.sendGate.preSend = false;
 		try {
 			const receipt = await this.#port.send({
 				sessionId: runtime.sessionId,

@@ -3960,6 +3960,41 @@ test("FirstMate check-driven corrections stop at the hard bound", async () => {
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(2);
 });
 
+test("a pre-send bind refusal gives the check-driven correction slot back", async () => {
+	const checks = scriptedChecks({ prNumber: 614, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	checks.set({ prNumber: 614, status: "red", failingChecks: ["parser-test"] });
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const failing = spyOn(f.port, "bind").mockImplementation(async () => {
+		throw new Error("session create refused");
+	});
+	try {
+		// Two refusals before any send started no correction, so neither may spend the bound.
+		for (const _ of [1, 2]) {
+			await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toMatchObject({
+				detail: { reasonCode: "bind_failed" },
+			});
+			expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+		}
+	} finally {
+		failing.mockRestore();
+	}
+	// The bound survived both refusals: the correction still starts and is spent once.
+	const started = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+	if (!started.started) throw new Error("the correction was refused after two pre-send failures");
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
+	// Replaying the admitted correction returns the saved attempt without spending again.
+	const replay = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+	expect(replay).toMatchObject({ started: true, opRef: started.opRef });
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+});
+
 async function inspectWithoutExecution(
 	f: Awaited<ReturnType<typeof firstmateFixture>>,
 	opRef: string,
