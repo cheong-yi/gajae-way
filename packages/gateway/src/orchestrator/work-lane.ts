@@ -90,7 +90,6 @@ import {
 	workAssert,
 	workAttemptDeliveryId,
 	workAttemptEndState,
-	workAttemptNeverSubmitted,
 	workAttemptReportId,
 } from "../store/groups/work";
 import type { WriteTx } from "../store/tx";
@@ -2434,17 +2433,9 @@ export class WorkLaneManager {
 		const red = this.#db.work.firstmate.checksRed(taskId);
 		return red !== undefined && red.opRef === priorOpRef;
 	}
-	/** A settled attempt whose terminal proves the send never reached the session. */
-	#neverSubmitted(opRef: string): boolean {
-		const runtime = this.#db.work.workAttemptGet(opRef);
-		return runtime !== undefined && workAttemptNeverSubmitted(runtime);
-	}
 	/** The trailing attempts a session refused outright: they never reached it. */
 	#refusedTail(job: LaneJobRecord): readonly LaneJobRecord["attempts"][number][] {
-		const attempts = job.attempts;
-		let index = attempts.length;
-		while (index > 0 && this.#neverSubmitted(attempts[index - 1]!.opRef)) index--;
-		return attempts.slice(index);
+		return this.#db.work.firstmate.refusedTail(job.attempts);
 	}
 	/**
 	 * Spends the slot in the transaction that durably records the attempt, after its bind. A bind
@@ -2489,7 +2480,7 @@ export class WorkLaneManager {
 			job &&
 				(job.state === "done" ||
 					job.state === "attempt_ended" ||
-					(job.state === "awaiting_operator" && refused.length > 0)) &&
+					((job.state === "awaiting_operator" || job.state === "stalled") && refused.length > 0)) &&
 				job.awaitingChecks === undefined &&
 				job.attempts.every((attempt) => attempt.endedAt !== undefined) &&
 				tail?.opRef === cause.priorOpRef &&
@@ -2528,8 +2519,15 @@ export class WorkLaneManager {
 			(pending.sessionId === "" || pending.sessionId === binding.sessionId);
 		const own = inMemory || durable;
 		// A refused correction may have bound the fresh session it never used; the retry resumes it.
+		// The recorded session and epoch pair must both still hold, or a later rebind of the same
+		// session is a different binding and refuses.
 		const unused = refused.at(-1);
-		const adopted = unused !== undefined && binding?.sessionId === unused.sessionId;
+		const unusedRuntime = unused === undefined ? undefined : this.#db.work.workAttemptGet(unused.opRef);
+		const adopted =
+			unused !== undefined &&
+			unusedRuntime !== undefined &&
+			binding?.sessionId === unusedRuntime.sessionId &&
+			binding.epoch === unusedRuntime.epoch;
 		firstmateAssert(
 			runtime.sessionKey === sessionKey &&
 				(released || own || adopted || (binding?.sessionId === prior.sessionId && binding.epoch === prior.epoch)),

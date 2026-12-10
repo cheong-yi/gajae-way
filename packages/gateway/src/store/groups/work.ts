@@ -850,9 +850,16 @@ export class FirstmateStore {
 	}
 
 	/** A settled attempt whose terminal proves the send never reached the session. */
-	#neverSubmitted(opRef: string): boolean {
+	attemptNeverSubmitted(opRef: string): boolean {
 		const runtime = this.#work.workAttemptGet(opRef);
 		return runtime !== undefined && workAttemptNeverSubmitted(runtime);
+	}
+
+	/** The trailing attempts a session refused outright, in order: they never reached it. */
+	refusedTail(attempts: readonly LaneJobRecord["attempts"][number][]): readonly LaneJobRecord["attempts"][number][] {
+		let index = attempts.length;
+		while (index > 0 && this.attemptNeverSubmitted(attempts[index - 1]!.opRef)) index--;
+		return attempts.slice(index);
 	}
 
 	/** All immutable preparations, including uncertain and superseded attempts. */
@@ -883,7 +890,7 @@ export class FirstmateStore {
 		let match: FirstmateAttempt | undefined;
 		for (const row of rows) {
 			// A refused send never reached the session: it owns no message identity, so the retry is new.
-			if (this.#neverSubmitted(row.op_ref)) continue;
+			if (this.attemptNeverSubmitted(row.op_ref)) continue;
 			const attempt = this.attempt(row.op_ref)!;
 			const persisted = attempt.cause;
 			if (persisted.kind !== "correction" || persisted.messageId !== cause.messageId) continue;
@@ -1018,7 +1025,8 @@ export class FirstmateStore {
 			// A correction whose send was definitively refused reached no session: it owns no lineage,
 			// so the attempt it answers stays the predecessor and the refused one only holds its ordinal.
 			const lineage = record.attempts.slice(0, -1);
-			const anchorIndex = lineage.findLastIndex((attempt) => !this.#neverSubmitted(attempt.opRef));
+			const refusedTail = this.refusedTail(lineage);
+			const anchorIndex = lineage.length - refusedTail.length - 1;
 			const prior = anchorIndex < 0 ? undefined : lineage[anchorIndex];
 			const previous = this.attempt(cause.priorOpRef);
 			firstmateAssert(assigned && this.initial(assignment.taskId), "initial_attribution_missing");
@@ -1036,12 +1044,12 @@ export class FirstmateStore {
 				firstmateAssert(!this.correction(assignment.taskId, cause, text), "correction_already_attempted");
 				const nativeJson = this.#work.laneJobJson(runtime.jobId);
 				const native = nativeJson === undefined ? undefined : parseLaneJobRecord(nativeJson);
-				const refused = native === undefined ? 0 : native.attempts.length - anchorIndex - 1;
+				const refused = refusedTail.length;
 				const priorRuntime = this.#work.workAttemptGet(cause.priorOpRef);
 				firstmateAssert(
 					(native?.state === "done" ||
 						native?.state === "attempt_ended" ||
-						(native?.state === "awaiting_operator" && refused > 0)) &&
+						((native?.state === "awaiting_operator" || native?.state === "stalled") && refused > 0)) &&
 						native.awaitingChecks === undefined &&
 						native.attempts.every((attempt) => attempt.endedAt !== undefined) &&
 						prior.endState === "completed" &&
@@ -1421,15 +1429,24 @@ export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 }
 
 /**
- * A definitive refusal or a proven loss: the send never reached the session. Such an attempt
- * spends no check-driven slot, owns no message identity and blocks no later correction.
+ * Refusal codes that prove the prompt was never admitted. `busy` is occupancy, refused before any
+ * turn exists. Every other authenticated code, `client_ref_conflict` above all, can name an op the
+ * session already holds, so a send that returns one stays spent.
+ */
+const NEVER_ADMITTED_REFUSALS: ReadonlySet<string> = new Set(["busy"]);
+
+/**
+ * A proven non-admission: the send never reached the session. Such an attempt spends no
+ * check-driven slot, owns no message identity and blocks no later correction. Only evidence that
+ * proves the session received nothing counts; an unproven send keeps its slot.
  */
 export function workAttemptNeverSubmitted(runtime: WorkAttemptRuntime): boolean {
-	return (
-		runtime.settledAt !== null &&
-		!workAccepted(runtime) &&
-		(runtime.terminal?.reasonCode === "send_rejected" || runtime.terminal?.reasonCode === "send_undelivered")
-	);
+	if (runtime.settledAt === null || workAccepted(runtime)) return false;
+	const terminal = runtime.terminal;
+	if (terminal?.reasonCode === "send_undelivered") return true;
+	if (terminal?.reasonCode !== "send_rejected") return false;
+	// No code: this gateway refused before it called send, which is its own proof.
+	return terminal.refusalCode === undefined || NEVER_ADMITTED_REFUSALS.has(terminal.refusalCode);
 }
 
 const WORK_REASON_CODES = new Set([

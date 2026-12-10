@@ -1868,6 +1868,11 @@ test("a worktree whose repository is gone is held over anything in .gjc that is 
 		await mkdir(link);
 		await symlink(join(skill, ".gjc", "_session-abc"), join(link, ".gjc"));
 		expect(await dirtyCheckout(link)).toMatch(held);
+		// Inside the discounted runtime paths a symlink is skipped by path, exactly as a readable
+		// checkout skips it, so a runtime-only worktree still releases.
+		const inside = await orphan("inside");
+		await symlink(join(skill, ".gjc", "skills"), join(inside, ".gjc", "_session-abc", "link"));
+		expect(await dirtyCheckout(inside)).toBeUndefined();
 	} finally {
 		await rm(base, { recursive: true, force: true });
 	}

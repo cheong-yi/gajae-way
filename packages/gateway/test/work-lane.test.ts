@@ -4183,6 +4183,70 @@ test("a correction whose send acceptance is unproven keeps its slot and is never
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
 });
 
+test("a correction refused client_ref_conflict keeps its slot and is never sent again", async () => {
+	const { f, original } = await redChecksFixture(620);
+	const send = f.port.send;
+	// The session already holds this opRef: the conflict is evidence of an admission, not of none.
+	f.port.send = async (request) => {
+		throw new OpRefRejectedError(request.opRef, "client_ref_conflict", { code: "client_ref_conflict" });
+	};
+	const input = correctionInput(f, original.opRef, "correction-one");
+	try {
+		await expect(f.manager.startFirstmateCorrection(input)).rejects.toMatchObject({
+			detail: { reasonCode: "send_rejected", cause: "client_ref_conflict" },
+		});
+	} finally {
+		f.port.send = send;
+	}
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	const sends = f.port.sends.length;
+	// The same request is the saved attempt, not a new correction.
+	await f.manager.startFirstmateCorrection(input).catch(() => undefined);
+	// A new request finds its predecessor closed by the attempt the session may hold.
+	await expect(
+		f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-two")),
+	).rejects.toMatchObject({ detail: { reason: "correction_predecessor_not_settled" } });
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.job().attempts).toHaveLength(2);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+});
+
+test("a busy-refused correction still refuses a same-session binding at another epoch", async () => {
+	const { f, original } = await redChecksFixture(621);
+	await refuseCorrectionBusy(f, correctionInput(f, original.opRef, "correction-one"));
+	f.db.transaction((tx) => {
+		f.db.bindings.rotateEpoch(tx, original.sessionKey);
+		f.db.bindings.bind(tx, original.sessionKey, original.sessionId);
+	});
+	const sends = f.port.sends.length;
+	await expect(
+		f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-two")),
+	).rejects.toMatchObject({ detail: { reason: "correction_session_changed" } });
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.job().attempts).toHaveLength(2);
+});
+
+test("consecutive busy-refused corrections stop at the stall budget", async () => {
+	const { f, original } = await redChecksFixture(622);
+	// Each refusal appends one failed attempt, so the existing continuation budget bounds the tail.
+	for (let index = 0; index < 3; index++)
+		await refuseCorrectionBusy(f, correctionInput(f, original.opRef, `refused-${index}`));
+	expect(f.job().attempts).toHaveLength(4);
+	expect(f.job().state).toBe("stalled");
+	// Past the budget the hold stands: no send, no attempt, no slot.
+	const sends = f.port.sends.length;
+	expect(await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "refused-3"))).toMatchObject({
+		started: false,
+		held: true,
+		state: "stalled",
+	});
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.job().attempts).toHaveLength(4);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+});
+
 test("a correction whose bind never finishes spends no bound", async () => {
 	const checks = scriptedChecks({ prNumber: 614, status: "pending", failingChecks: [] });
 	const f = await firstmateFixture({ checkStatusClient: checks.client });

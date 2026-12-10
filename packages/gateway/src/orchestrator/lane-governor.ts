@@ -1085,8 +1085,10 @@ function workEntries(root: string): number | undefined {
 
 /**
  * True when `directory` holds nothing but gjc's session runtime state, the untracked state a
- * readable checkout discounts. A symlink is not followed: it may point at work. The walk is
- * bounded so that a pathological tree holds the lane instead of stalling the sweep.
+ * readable checkout discounts. `lstat` never follows a symlink, so a link in a directory position
+ * holds the lane rather than pointing at work. Inside the discounted runtime paths, entries are
+ * skipped by path exactly as `gjcSessionRuntimePath` skips them for a readable checkout. The walk
+ * is bounded so that a pathological tree holds the lane instead of stalling the sweep.
  */
 function gjcRuntimeOnly(directory: string, relative: string, budget = { remaining: 512 }): boolean {
 	let stat: ReturnType<typeof lstatSync>;
@@ -1095,7 +1097,7 @@ function gjcRuntimeOnly(directory: string, relative: string, budget = { remainin
 	} catch {
 		return false;
 	}
-	if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+	if (!stat.isDirectory()) return false;
 	let names: string[];
 	try {
 		names = readdirSync(directory);
