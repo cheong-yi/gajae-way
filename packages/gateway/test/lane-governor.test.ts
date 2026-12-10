@@ -1712,3 +1712,36 @@ test("a directory that is no longer its own worktree root preserves nothing", as
 		await rm(base, { recursive: true, force: true });
 	}
 });
+
+test("a present checkout with unreadable metadata or unsafe ownership is held", async () => {
+	const base = await mkdtemp(join(tmpdir(), "dirty-checkout-hold-"));
+	try {
+		execFileSync("git", ["init", "-q", base]);
+		const git = (...args: string[]) => execFileSync("git", ["-C", base, ...args]);
+		await writeFile(join(base, "NOTES.md"), "x\n");
+		git("-c", "user.email=a@b", "-c", "user.name=a", "add", "NOTES.md");
+		git("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init");
+		await writeFile(join(base, "NOTES.md"), "y\n");
+		expect(await dirtyCheckout(base)).toMatch(/^dirty checkout at /);
+		// Unsafe ownership: git refuses to read a repository it does not trust, and the
+		// changes still exist, so the lane is held with git's own diagnostic.
+		process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+		try {
+			expect(await dirtyCheckout(base)).toMatch(/^dirty checkout check failed at .*dubious ownership/s);
+		} finally {
+			delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER;
+		}
+		// Unreadable metadata: `.git` is there, so the repository is not gone.
+		git("checkout", "--", "NOTES.md");
+		await writeFile(join(base, ".git", "HEAD"), "garbage\n");
+		expect(await dirtyCheckout(base)).toMatch(/^dirty checkout check failed at .*not a git repository/s);
+		// Metadata that is gone is positive evidence, as when a destroyed repo left only its
+		// worktree directory behind: a `.git` file pointing at a missing gitdir.
+		const dead = join(base, "wt-dead");
+		await mkdir(dead);
+		await writeFile(join(dead, ".git"), "gitdir: /nonexistent/firstmate-test-gitdir\n");
+		expect(await dirtyCheckout(dead)).toBeUndefined();
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { LogLevel } from "@gajae-gateway/log";
 import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol";
@@ -1014,16 +1014,16 @@ export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 	// A directory that is no longer its own worktree root preserves nothing git can see: the
 	// repository is gone, as when a destroyed disposable repo leaves its worktree directory
 	// behind. Holding there would keep the lane and its slot forever, because `git status`
-	// fails the same way every sweep.
+	// fails the same way every sweep. Only positive evidence releases: git names a different
+	// root, or the directory has no git metadata of its own. A failing probe on a directory
+	// that still has its metadata, such as unreadable metadata or unsafe ownership, holds.
 	try {
 		const probe = await runGit(["-C", repo, "rev-parse", "--show-toplevel"]);
-		if (probe.exitCode !== 0) return undefined;
-		let toplevel: string | undefined;
-		try {
-			toplevel = realpathSync(probe.stdout.trim());
-		} catch {
-			toplevel = undefined;
+		if (probe.exitCode !== 0) {
+			if (ownGitMetadataGone(root)) return undefined;
+			return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(probe.stderr.trim() || `git rev-parse exited ${probe.exitCode}`)}`;
 		}
+		const toplevel = realpathSync(probe.stdout.trim());
 		if (toplevel !== root) return undefined;
 	} catch (error) {
 		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(diagnostic(error))}`;
@@ -1049,6 +1049,36 @@ export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 	}
 	if (changes.length === 0) return undefined;
 	return `dirty checkout at ${repo}: ${changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
+}
+
+/**
+ * True when `root` has no git metadata of its own: no `.git` entry, or a `.git` file whose
+ * `gitdir:` target no longer exists. Any other state, including an unreadable `.git`, is
+ * not proof the repository is gone.
+ */
+function ownGitMetadataGone(root: string): boolean {
+	const dotGit = join(root, ".git");
+	let stats: ReturnType<typeof lstatSync>;
+	try {
+		stats = lstatSync(dotGit);
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+	if (!stats.isFile()) return false;
+	let content: string;
+	try {
+		content = readFileSync(dotGit, "utf8");
+	} catch {
+		return false;
+	}
+	const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
+	if (!match?.[1]) return false;
+	try {
+		lstatSync(resolve(root, match[1]));
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
 }
 
 function diagnostic(error: unknown): string {
