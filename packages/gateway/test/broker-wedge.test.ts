@@ -1,4 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -380,4 +382,94 @@ test("admissionHold reflects an emitted non-wedged bind hold reason", async () =
 	} finally {
 		await manager.stop();
 	}
+});
+
+test("a poisoned create rotation inside bind names the correction's pending session at the epoch it persisted", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-broker-wedge-correction-"));
+	directories.push(home);
+	const database = await Store.open(join(home, "gateway.db"));
+	databases.push(database);
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const laneKey = "work/task/a";
+	let creates = 0;
+	const run = async (args: readonly string[]) => {
+		if (args.includes("session.create")) {
+			creates++;
+			// The first create's key is poisoned; bind rotates the epoch and replays on a fresh key.
+			if (creates === 1)
+				return {
+					exitCode: 1,
+					stdout: JSON.stringify({ ok: false, error: { code: "terminal_uncertain", message: "startup pending" } }),
+					stderr: "",
+				};
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({ ok: true, result: { sessionId: "correction-session" } }),
+				stderr: "",
+			};
+		}
+		if (args.includes("inspect"))
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: { session: { live: true } } }), stderr: "" };
+		throw new Error(`unexpected command: ${args.join(" ")}`);
+	};
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo: REPO }),
+		sleep: async () => {},
+		onBindingPersisted: (tx, bound) => database.work.firstmate.recordBoundCorrectionSession(tx, bound),
+	});
+	// A real dedicated worktree: the assignment record checks the paths and branch it names.
+	const base = join(home, "base");
+	const path = join(home, "worktree");
+	mkdirSync(base, { recursive: true });
+	const git = (...args: string[]) =>
+		execFileSync("git", ["-C", base, ...args])
+			.toString()
+			.trim();
+	execFileSync("git", ["init", "-q", base]);
+	writeFileSync(join(base, "NOTES.md"), "x\n");
+	git("add", "NOTES.md");
+	git("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init");
+	git("worktree", "add", "-q", "-b", "firstmate/a", path);
+	database.transaction((tx) =>
+		database.work.firstmate.recordAssignment(tx, {
+			taskId: "task-a",
+			name: "a",
+			ownerId: "owner",
+			messageId: "assignment-message",
+			thread: { platform: "discord", kind: "thread", conversationId: "task-thread", parentId: "cockpit" },
+			mandate: { id: "mandate-a", text: "Fix the parser.", commit: false, push: false },
+			worktree: {
+				path: realpathSync(path),
+				commonDir: realpathSync(
+					execFileSync("git", ["-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"])
+						.toString()
+						.trim(),
+				),
+				gitDir: realpathSync(execFileSync("git", ["-C", path, "rev-parse", "--absolute-git-dir"]).toString().trim()),
+				branch: "firstmate/a",
+			},
+		}),
+	);
+	const rotated = database.transaction((tx) => database.bindings.rotateEpoch(tx, laneKey));
+	database.work.firstmate.recordPendingCorrection({
+		taskId: "task-a",
+		priorOpRef: "gw-work-prior",
+		epoch: rotated,
+		sessionId: "",
+	});
+	const bound = await port.bind({ originKey: laneKey, epoch: rotated, repo: REPO, codingRegister: true });
+	// The pending record now names the session and epoch the binding transaction persisted, so a
+	// restart before bind returned finds the record and the binding at the same epoch.
+	expect(creates).toBe(2);
+	expect(bound).toMatchObject({ sessionId: "correction-session", epoch: rotated + 1 });
+	expect(database.bindings.getSessionRecord(laneKey)).toEqual({ sessionId: "correction-session", epoch: rotated + 1 });
+	expect(database.work.firstmate.pendingCorrection("task-a")).toEqual({
+		taskId: "task-a",
+		priorOpRef: "gw-work-prior",
+		epoch: rotated + 1,
+		sessionId: "correction-session",
+	});
 });

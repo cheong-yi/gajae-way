@@ -34,7 +34,9 @@ import {
 	type BrokerOperationKind,
 	type BrokerOperationRecord,
 	isBrokerPromptBusyRefusal,
+	type OwnedBrokerBinding,
 } from "../store/groups/bindings";
+import type { WriteTx } from "../store/tx";
 import { GjcCliUnavailableError, GjcCommandQueueTimeoutError, isBrokerUnavailable } from "./broker";
 import {
 	type FailedTransportCause,
@@ -578,6 +580,12 @@ export interface BrokerSessionPortOptions {
 	readonly authority: BrokerAuthority;
 	readonly now?: () => number;
 	readonly sleep?: (ms: number) => Promise<void>;
+	/**
+	 * Runs inside the transaction that persists a cold binding, before the binding is indexed or
+	 * returned. Callers use it to name that bound session durably, so a crash before bind returns
+	 * does not leave their record naming only a pre-bind guess at the epoch.
+	 */
+	readonly onBindingPersisted?: (tx: WriteTx, binding: OwnedBrokerBinding) => void;
 }
 
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
@@ -660,6 +668,7 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #bindings = new Map<string, Promise<SessionBinding>>();
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
+	readonly #onBindingPersisted?: (tx: WriteTx, binding: OwnedBrokerBinding) => void;
 
 	constructor(options: BrokerSessionPortOptions) {
 		this.#database = options.database;
@@ -676,6 +685,7 @@ export class BrokerSessionPort implements SessionPort {
 		this.#tailRunner = options.tailRunner;
 		this.#now = options.now ?? (() => Date.now());
 		this.#sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+		this.#onBindingPersisted = options.onBindingPersisted;
 	}
 
 	async failedTurnEvidence(input: FailedTurnEvidenceInput): Promise<FailedTurnEvidence | undefined> {
@@ -934,15 +944,24 @@ export class BrokerSessionPort implements SessionPort {
 		// Persist ownership before waiting for Router indexing, but retain the
 		// pending create intent until readiness and startup configuration finish.
 		// A retry can then distinguish this cold binding from a dead old session.
-		const recorded = this.#database.transaction((tx) =>
-			this.#database.bindings.recordOwnedBinding(tx, {
+		const recorded = this.#database.transaction((tx) => {
+			const persisted = this.#database.bindings.recordOwnedBinding(tx, {
 				authority: this.#authority,
 				sessionId,
 				originKey: input.originKey,
 				epoch: input.epoch,
 				repo: input.repo,
-			}),
-		);
+			});
+			if (persisted)
+				this.#onBindingPersisted?.(tx, {
+					authority: this.#authority,
+					sessionId,
+					originKey: input.originKey,
+					epoch: input.epoch,
+					repo: input.repo,
+				});
+			return persisted;
+		});
 		if (!recorded) {
 			throw new Error(
 				`session bind for ${input.originKey} epoch ${input.epoch} lost to a concurrent durable epoch change`,

@@ -3342,6 +3342,52 @@ test("a bind-wait retry after rotating a gone correction session adopts that rot
 	expect(f.job().attempts).toHaveLength(2);
 });
 
+test("a restart after the port rotated and persisted a correction binding completes that correction once", async () => {
+	const f = await firstmateFixture();
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	// The predecessor's session is gone, so the correction rotates the lane and binds fresh.
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const sessionKey = original.sessionKey;
+	const prior = f.db.bindings.getSessionRecord(sessionKey)!;
+	// The state the port leaves when it rotates, persists the replacement, and then dies inside bind:
+	// the lane rotation names no session, and the persisted binding's own transaction names it.
+	const fresh = f.db.transaction((tx) => {
+		const reserved = f.db.bindings.rotateEpoch(tx, sessionKey);
+		f.db.work.firstmate.recordPendingCorrection({
+			taskId: f.assignment.taskId,
+			priorOpRef: original.opRef,
+			epoch: reserved,
+			sessionId: "",
+		});
+		const persisted = f.db.bindings.rotateEpoch(tx, sessionKey);
+		const sessionId = crypto.randomUUID();
+		expect(f.db.bindings.bindAtEpoch(tx, sessionKey, sessionId, persisted)).toBe(true);
+		f.db.work.firstmate.recordBoundCorrectionSession(tx, { originKey: sessionKey, sessionId, epoch: persisted });
+		return { sessionId, epoch: persisted };
+	});
+	expect(fresh.epoch).toBe(prior.epoch + 2);
+	expect(f.db.bindings.getSessionRecord(sessionKey)).toEqual(fresh);
+	// Restart the runtime over the same home, then retry the correction: it adopts the binding its
+	// own bind wrote.
+	const manager = await f.restart();
+	const binds: SessionBindInput[] = [];
+	const bind = f.port.bind.bind(f.port);
+	f.port.bind = async (input) => {
+		binds.push(input);
+		return await bind(input);
+	};
+	const admitted = await manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-retry"));
+	if (!admitted.started) throw new Error("the restarted correction was refused");
+	// The bound is spent once: one bind, the same session, the same epoch.
+	expect(binds).toHaveLength(1);
+	expect(admitted.sessionId).toBe(fresh.sessionId);
+	expect(f.db.bindings.getSessionRecord(sessionKey)).toEqual(fresh);
+	expect(f.db.work.firstmate.pendingCorrection(f.assignment.taskId)).toBeUndefined();
+	expect(f.job().attempts).toHaveLength(2);
+});
+
 test("a bind-wait retry continues the fresh session bound for a predecessor that retirement had already unbound", async () => {
 	const f = await firstmateFixture({ brokerWait: { initialMs: 1, maxMs: 1, deadlineMs: 5_000 } });
 	const original = await startWorker(f);

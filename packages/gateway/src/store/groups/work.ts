@@ -717,6 +717,28 @@ export class FirstmateStore {
 	recordPendingCorrection(record: FirstmatePendingCorrection): void {
 		this.#core.metaSet(PENDING_CORRECTION_PREFIX + record.taskId, JSON.stringify(record));
 	}
+	/**
+	 * Adopts the session a correction's own bind persisted, in the transaction that persists the
+	 * binding. The port can rotate the epoch inside bind after a poisoned create key, so the
+	 * record written before that bind names neither the persisted epoch nor its session, and a
+	 * restart between the binding write and bind's return would refuse the retry. Only a record
+	 * written before any bind (empty session) at an earlier epoch is adopted: that is the state
+	 * the correction's own rotation leaves, and binds for a lane are serialized under admission.
+	 */
+	recordBoundCorrectionSession(tx: WriteTx, binding: { originKey: string; sessionId: string; epoch: number }): void {
+		this.#core.assertActive(tx);
+		if (!binding.sessionId || !binding.originKey.startsWith("work/task/")) return;
+		const row = this.#db
+			.prepare("SELECT task_id FROM firstmate_assignments WHERE lane_name = ?")
+			.get(binding.originKey.slice("work/task/".length)) as { task_id: string } | null;
+		if (!row) return;
+		const pending = this.pendingCorrection(row.task_id);
+		if (!pending || pending.sessionId !== "" || pending.epoch >= binding.epoch) return;
+		this.#core.metaSet(
+			PENDING_CORRECTION_PREFIX + row.task_id,
+			JSON.stringify({ ...pending, epoch: binding.epoch, sessionId: binding.sessionId }),
+		);
+	}
 
 	clearPendingCorrection(taskId: string): void {
 		this.#core.metaDelete(PENDING_CORRECTION_PREFIX + taskId);
