@@ -327,6 +327,17 @@ test("different arguments with the same result never end the lane", async () => 
 	expect(f.port.closes).toEqual([]);
 });
 
+test("a tool start that omits arguments never builds a repeat streak", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	// The decoder omits `args` for an event that carried none. The same tool with the same
+	// result is then not provably the same work, so no run of them may stop the lane.
+	for (let i = 0; i < 12; i++) f.port.emitToolCall(result.sessionId, "bash", { resultDigest: "same" });
+	await Bun.sleep(40);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
+	expect(f.port.closes).toEqual([]);
+});
+
 test("a failed close records no stop, and the next run of repeats closes the session", async () => {
 	const f = await fixture();
 	const result = await started(f, "a", origin);

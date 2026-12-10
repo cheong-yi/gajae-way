@@ -3902,9 +3902,16 @@ export class WorkLaneManager {
 			return;
 		}
 		if (frame.rawKind === "tool_execution_start") {
+			// The decoder omits `args` when the event carried none. Two such calls with the same
+			// tool and result are not provably the same work, so neither is counted.
+			if (frame.payload.args === undefined) {
+				observer.repeatedToolSignature = undefined;
+				observer.repeatedToolCount = 0;
+				return;
+			}
 			observer.toolArgs ??= new Map();
 			if (observer.toolArgs.size >= PENDING_TOOL_ARGS_MAX) observer.toolArgs.clear();
-			observer.toolArgs.set(toolCallId, JSON.stringify(frame.payload.args ?? null));
+			observer.toolArgs.set(toolCallId, JSON.stringify(frame.payload.args));
 			return;
 		}
 		if (frame.rawKind !== "tool_execution_end") return;

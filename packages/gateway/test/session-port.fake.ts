@@ -753,11 +753,12 @@ export class ScriptedSessionPort implements SessionPort {
 	/**
 	 * One tool call as GJC streams it: the start carries the arguments, the end carries
 	 * only the result. `start: false` drops the start, as a tail that attached mid-call sees it.
+	 * Undefined `args` omits them, as tail-runner does for an event that carried none.
 	 */
 	emitToolCall(
 		sessionId: string,
 		toolName: string,
-		call: { readonly args: unknown; readonly resultDigest: string; readonly start?: boolean },
+		call: { readonly args?: unknown; readonly resultDigest: string; readonly start?: boolean },
 	): void {
 		const opRef = this.#inFlightOpRef(sessionId);
 		const toolCallId = `tool-${++this.#toolCalls}`;
@@ -765,7 +766,12 @@ export class ScriptedSessionPort implements SessionPort {
 			this.#emit(sessionId, opRef, {
 				kind: "tool_execution_start",
 				rawKind: "tool_execution_start",
-				payload: { toolCallId, toolName, args: call.args, toolCallStarted: true },
+				payload: {
+					toolCallId,
+					toolName,
+					...(call.args === undefined ? {} : { args: call.args }),
+					toolCallStarted: true,
+				},
 				steerEcho: false,
 				idle: false,
 			});
