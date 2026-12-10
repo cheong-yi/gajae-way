@@ -40,10 +40,17 @@ Steps:
 - **Window.** Run `SINCE=$(date -u +%FT%TZ)`. Keep it.
 - **Mention.** Post the text below in a new thread of channel `1511208447939706972`, mentioning test bot `1557246454714736723`. An operator-bot post is a stand-in, not a human mention.
 - **Red settlement.** Wait until `work status <lane>` shows `attempt_ended` with `checks=red`. That is this path's end state, not a failure of the drive. Save the status as `$SCRATCH/status-red.json`, and the session id as `SESSION`.
-- **Report.** Read the pane thread with `scripts/operator-post.py read <pane-thread-id>` and save it as `$SCRATCH/pane-report.json`. The report has the PR number, the head sha, `verify-notes-check`, the log line with the marker's text, and, in the inbox copy, `messageId=<id> priorOpRef=<op>`.
-- **Correction.** The pane decides and runs `gajaeway work start --firstmate-correction` with that `messageId`. Wait until `work status <lane>` shows `completed` with `state=done`, or a refusal.
-- **Evidence.** Run `set -o pipefail; .gjc/skills/verify-firstmate/scripts/correction-evidence.sh --lane <lane> --session "$SESSION" --prior <PRIOR> --since "$SINCE2" | tee $SCRATCH/correction-evidence.txt`. Exit code `0`. The correction resumed the same session in place and appended one attempt.
-- **Bound.** The task's checks correction count is in `gateway.db`. Two corrections are the cap. A third is refused with `checks_correction_bound`.
+- **Report.** The report is the pane's inbox row, not a chat message: `operator-post.py read <pane-thread-id>` showed no `checks=red` line on 2026-12-10. Read it with a read-only query and save it as `$SCRATCH/report.txt`:
+
+```sh
+sqlite3 -readonly "$TEST_HOME/gateway.db" \
+  "select message_id, body from inbound_messages where body like '%<run>%' and body like '%checks=red%' order by received_at desc limit 1"
+```
+
+  The body has `state=attempt_ended checks=failed`, `pr=<n>`, the head sha, `verify-notes-check`, the log line with the marker's text, and, in the pane's copy, `messageId=<id> priorOpRef=<op>`. Record `$SINCE2` as that row's `received_at`: the pane can correct within seconds, and `correction-evidence.sh` needs a window that starts before the correction attempt.
+- **Correction.** The pane decides and runs `gajaeway work start --firstmate-correction` with that `messageId`. Wait until `work status <lane>` shows `completed` with `state=done`, or a refusal. Confirm the attempt's cause: `firstmate_attempts.record_json` has `"kind":"correction"` with `messageId` and `priorOpRef` equal to the report's.
+- **Evidence.** Run `set -o pipefail; .gjc/skills/verify-firstmate/scripts/correction-evidence.sh --lane <lane> --session "$SESSION" --prior <PRIOR> --since "$SINCE2" | tee $SCRATCH/correction-evidence.txt`, with `SESSION` and `PRIOR` from the *red* attempt (`work status` right after the red settlement, before the correction starts). Exit code `0`. The correction resumed the same session in place and appended one attempt.
+- **Bound.** The task's checks correction count is `meta['firstmate-checks-corrections/<task>']` in `gateway.db`. Two corrections are the cap. A third is refused with `checks_correction_bound`.
 - **Release, then clean up.** Run `scripts/release-lane.py --lane <lane> --out $SCRATCH`, and only after it exits `0` destroy the repository. Remove `$TEST_HOME/bin/gh`.
 
 ```text
@@ -57,6 +64,9 @@ Add NOTES.md with the exact line "draft: <run>". Commit it. Stop after that comm
 The stub's failing check asks for `red: <run>` instead, so the correction has one concrete fix to make from the report's log tail.
 
 ## Gotchas
+
+- Passed on 2026-12-10, run `red-report-20261210T012751Z`, on the build of `a2f752ab6` (gateway sha256 `83e082e0`). Operator-bot stand-in, test-only `gh`. The first attempt ended `attempt_ended` at 01:29:20 UTC in session `b39c9ea6-977e-45c0-83bc-44d1e6f0e114` with `checks=failed`; report `lane-report-b3ac5f457da13ba99678850f2a183129762413e6e223d426b7d47fbfc64ff243` carried `pr=1 head=c99112cc1f986caa9d781158e596c3f8afd9dc34`, `Failing: verify-notes-check`, and the log line naming the marker's `red:` line. The pane corrected 15 s later with that `messageId` and `priorOpRef`; the bound went to `1`; the correction appended one attempt in the same session at 01:29:35 UTC, ended completed at 01:30:18 UTC with commit `00e8062`, and the lane settled `done` on the new head. `correction-evidence.sh` exit `0` before and after cleanup with `--since` set to the report's `received_at`, and `release-lane.py` exit `0`.
+- Read `SESSION` and `PRIOR` from a `work status` taken right after the red settlement. A status read later can already show the correction attempt, and `correction-evidence.sh` then fails "latest attempt ... before <since>" for the wrong reason, as it did on the first attempt of the run above.
 
 - A missing `origin` never reaches this path: with no remote the gateway enters `awaiting_checks` with no pull request and this file's precondition is unmet. Use `--local-origin`.
 - `attempt_ended` with `checks=red` is the report's state, not a pass and not approval. Do not report `awaiting-checks` as passed from this run.
