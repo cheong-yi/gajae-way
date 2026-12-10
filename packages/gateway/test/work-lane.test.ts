@@ -4078,6 +4078,63 @@ test("a directive read that fails before send spends no bound", async () => {
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 });
 
+test("a correction whose fresh session survives a restart resumes that exact session once", async () => {
+	const checks = scriptedChecks({ prNumber: 616, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const original = await startWorker(f);
+	await settleFirstmateSetup(f, original.opRef);
+	checks.set({ prNumber: 616, status: "red", failingChecks: ["parser-test"] });
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	const attempts = f.job().attempts.length;
+	const sends = f.port.sends.length;
+	// The prior session is gone, so the correction binds a replacement and then loses its process
+	// before the attempt record. The broker cannot idle-close that session either, so the binding
+	// stays and nothing in memory survives to prove it is this correction's own.
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const ranges = f.db.core.metaKeysInRange.bind(f.db.core);
+	const unreadable = spyOn(f.db.core, "metaKeysInRange").mockImplementation((start, end) => {
+		if (start.startsWith("work_directive:")) throw new Error("directive store unreadable");
+		return ranges(start, end);
+	});
+	const unavailable = spyOn(f.port, "close").mockImplementation(async () => {
+		throw new Error("broker unavailable");
+	});
+	try {
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toThrow(
+			"directive store unreadable",
+		);
+	} finally {
+		unreadable.mockRestore();
+		unavailable.mockRestore();
+	}
+	const bound = f.db.bindings.getSessionRecord(workSessionKey(f.assignment.name))!;
+	expect(bound.sessionId).not.toBe(original.sessionId);
+	// The replacement binding carries the correction's durable identity.
+	expect(f.owner.pendingCorrection(f.assignment.taskId)).toEqual({
+		taskId: f.assignment.taskId,
+		priorOpRef: original.opRef,
+		epoch: bound.epoch,
+		sessionId: bound.sessionId,
+	});
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.job().attempts).toHaveLength(attempts);
+	// A fresh orchestrator over the same store finishes on that exact unused session.
+	const next = await f.restart();
+	const started = await next.startFirstmateCorrection(correctionInput(f, original.opRef));
+	if (!started.started) throw new Error("the correction was refused after the restart");
+	expect(started.sessionId).toBe(bound.sessionId);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.job().attempts).toHaveLength(attempts + 1);
+	expect(f.port.sends).toHaveLength(sends + 1);
+	expect(f.port.sends.at(-1)?.sessionId).toBe(bound.sessionId);
+	expect(f.owner.pendingCorrection(f.assignment.taskId)).toBeUndefined();
+	// The bound is spent once: the replay returns the saved attempt and sends nothing.
+	const replay = await next.startFirstmateCorrection(correctionInput(f, original.opRef));
+	expect(replay).toMatchObject({ started: true, opRef: started.opRef });
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.port.sends).toHaveLength(sends + 1);
+});
+
 async function inspectWithoutExecution(
 	f: Awaited<ReturnType<typeof firstmateFixture>>,
 	opRef: string,

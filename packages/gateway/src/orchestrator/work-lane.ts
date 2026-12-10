@@ -124,6 +124,12 @@ import { isRelayTransportFailure, type TailHandle } from "./tail-runner";
 
 const owners = new WeakSet<Store>();
 
+/** A correction's durable identity: the task it answers and the attempt whose cycle it answers. */
+interface CorrectionFreshIdentity {
+	readonly assignment: FirstmateAssignment;
+	readonly cause: { readonly priorOpRef: string };
+}
+
 /** Internal trusted-local observation only. Select an immutable task and exact operation, never latest. */
 export interface FirstmateInspectionInput {
 	readonly allowClosed?: boolean;
@@ -550,6 +556,9 @@ export class WorkLaneManager {
 			}
 			this.#refreshWorkSession(tx, runtime, runtime.startedAt);
 		});
+		// The attempt record now owns this session: the correction's pending identity is spent.
+		if (firstmate?.cause.kind === "correction")
+			this.#db.work.firstmate.clearPendingCorrection(firstmate.assignment.taskId);
 	}
 	#updateAttempt(opRef: string, expectedVersion: number, patch: WorkAttemptPatch): WorkAttemptRuntime | undefined {
 		return this.#db.transaction((tx) => {
@@ -2484,7 +2493,20 @@ export class WorkLaneManager {
 		const binding = this.#db.bindings.getSessionRecord(sessionKey);
 		const released = binding?.sessionId === "" && (binding?.epoch ?? 0) > prior.epoch;
 		// A bind-wait retry continues only from the exact binding this call's fresh bind left.
-		const own = fresh !== undefined && binding?.sessionId === fresh.sessionId && binding.epoch === fresh.epoch;
+		const inMemory = fresh !== undefined && binding?.sessionId === fresh.sessionId && binding.epoch === fresh.epoch;
+		// A retry or restart after a crash continues from the fresh session the durable pending record
+		// names: the rotation or the release moved the epoch, and only this correction can have bound
+		// a session there. An empty recorded session precedes that bind, so the bound session it finds
+		// is adopted.
+		const pending = this.#db.work.firstmate.pendingCorrection(assignment.taskId);
+		const durable =
+			pending !== undefined &&
+			pending.priorOpRef === cause.priorOpRef &&
+			binding !== undefined &&
+			pending.epoch === binding.epoch &&
+			pending.epoch > prior.epoch &&
+			(pending.sessionId === "" || pending.sessionId === binding.sessionId);
+		const own = inMemory || durable;
 		firstmateAssert(
 			runtime.sessionKey === sessionKey &&
 				(released || own || (binding?.sessionId === prior.sessionId && binding.epoch === prior.epoch)),
@@ -2590,7 +2612,11 @@ export class WorkLaneManager {
 			}
 		});
 	}
-	#rotateGoneCorrectionSession(prior: { sessionId: string; epoch: number }, sessionKey: string): void {
+	#rotateGoneCorrectionSession(
+		prior: { sessionId: string; epoch: number },
+		sessionKey: string,
+		correction: CorrectionFreshIdentity,
+	): void {
 		const next = this.#db.transaction((tx) => {
 			const current = this.#db.bindings.getSessionRecord(sessionKey);
 			firstmateAssert(
@@ -2599,9 +2625,21 @@ export class WorkLaneManager {
 			);
 			return this.#db.bindings.rotateEpoch(tx, sessionKey);
 		});
+		// Recorded before any session is bound. A crash between the rotation and this record leaves an
+		// empty binding past the prior epoch, which the predecessor guard already admits.
+		this.#recordPendingCorrection(correction, next, "");
 		console.info(
 			`firstmate_correction_session_rebound origin=${sessionKey} session=${prior.sessionId} epoch=${prior.epoch} nextEpoch=${next}`,
 		);
+	}
+	/** Records the fresh session a correction is preparing, so a restart can resume that exact one. */
+	#recordPendingCorrection(correction: CorrectionFreshIdentity, epoch: number, sessionId: string): void {
+		this.#db.work.firstmate.recordPendingCorrection({
+			taskId: correction.assignment.taskId,
+			priorOpRef: correction.cause.priorOpRef,
+			epoch,
+			sessionId,
+		});
 	}
 	/**
 	 * A correction refused between its fresh bind and its send leaves a session that never got a
@@ -2613,6 +2651,7 @@ export class WorkLaneManager {
 		fresh: { sessionId: string; epoch: number },
 		sessionKey: string,
 		repo: string,
+		taskId: string,
 	): Promise<void> {
 		const exact = () => {
 			const current = this.#db.bindings.getSessionRecord(sessionKey);
@@ -2627,7 +2666,11 @@ export class WorkLaneManager {
 			);
 			return;
 		}
-		const next = this.#db.transaction((tx) => (exact() ? this.#db.bindings.rotateEpoch(tx, sessionKey) : undefined));
+		const next = this.#db.transaction((tx) => {
+			if (!exact()) return undefined;
+			return this.#db.bindings.rotateEpoch(tx, sessionKey);
+		});
+		if (next !== undefined) this.#db.work.firstmate.clearPendingCorrection(taskId);
 		console.info(
 			`firstmate_correction_fresh_session_released origin=${sessionKey} session=${fresh.sessionId} epoch=${fresh.epoch} nextEpoch=${next ?? "unchanged"}`,
 		);
@@ -3109,11 +3152,12 @@ export class WorkLaneManager {
 								: undefined;
 							// The gone session's binding is rotated first, the way native retire rotates it, so
 							// bind creates the fresh session instead of re-judging a binding already proven gone.
-							if (continued && !resumed) this.#rotateGoneCorrectionSession(continued, sessionKey);
+							if (continued && !resumed) this.#rotateGoneCorrectionSession(continued, sessionKey, correction!);
 							const freshInto = correction !== undefined && !resumed;
 							if (freshInto) {
 								const into = this.#db.bindings.getSessionRecord(sessionKey);
 								correctionFresh = { sessionId: into?.sessionId ?? "", epoch: into?.epoch ?? 0 };
+								this.#recordPendingCorrection(correction!, correctionFresh.epoch, correctionFresh.sessionId);
 							}
 							try {
 								binding =
@@ -3133,6 +3177,9 @@ export class WorkLaneManager {
 								const after = freshInto ? this.#db.bindings.getSessionRecord(sessionKey) : undefined;
 								if (after && correctionFresh && after.epoch >= correctionFresh.epoch)
 									correctionFresh = { sessionId: after.sessionId, epoch: after.epoch };
+								// Name the bound session durably, so a restart before the attempt record resumes it.
+								if (freshInto && correction && correctionFresh?.sessionId)
+									this.#recordPendingCorrection(correction, correctionFresh.epoch, correctionFresh.sessionId);
 							}
 							if (resumed && continued)
 								firstmateAssert(
@@ -3209,7 +3256,13 @@ export class WorkLaneManager {
 			});
 		} catch (error) {
 			// Nothing was prepared: a refusal after a fresh correction bind leaves that session unprompted.
-			if (correctionFresh) await this.#releaseFreshCorrectionSession(correctionFresh, sessionKey, worktreePath);
+			if (correctionFresh)
+				await this.#releaseFreshCorrectionSession(
+					correctionFresh,
+					sessionKey,
+					worktreePath,
+					correction!.assignment.taskId,
+				);
 			if (createdWorktree && bindAttemptStarted) {
 				console.error(`worktree_creation_retained name=${input.name} reason=session_bind_may_reference_worktree`);
 			} else if (createdWorktree) {
@@ -3245,7 +3298,13 @@ export class WorkLaneManager {
 					terminal: { kind: "local", observedAt: this.#at(), reasonCode: "send_rejected" },
 				});
 			this.#schedule(observer, 0);
-			if (correctionFresh) await this.#releaseFreshCorrectionSession(correctionFresh, sessionKey, worktreePath);
+			if (correctionFresh)
+				await this.#releaseFreshCorrectionSession(
+					correctionFresh,
+					sessionKey,
+					worktreePath,
+					correction!.assignment.taskId,
+				);
 			throw error;
 		}
 		if (!this.#writeCurrent(observer)) {

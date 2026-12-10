@@ -150,6 +150,19 @@ export interface FirstmateChecksRed {
 
 const CHECKS_RED_PREFIX = "firstmate-checks-red/";
 const CHECKS_CORRECTION_PREFIX = "firstmate-checks-corrections/";
+/**
+ * A correction that prepares a fresh session. Recorded before its bind and updated with the bound
+ * session, so a restart between the binding write and the attempt record still recognizes that
+ * exact unused session instead of refusing the retry forever.
+ */
+export interface FirstmatePendingCorrection {
+	readonly taskId: string;
+	readonly priorOpRef: string;
+	readonly epoch: number;
+	readonly sessionId: string;
+}
+
+const PENDING_CORRECTION_PREFIX = "firstmate-pending-correction/";
 
 /** Immutable policy/evidence stays under the existing work table owner, outside journal replay. */
 export class FirstmateStore {
@@ -684,6 +697,29 @@ export class FirstmateStore {
 
 	recordChecksCorrection(taskId: string, count: number): void {
 		this.#core.metaSet(CHECKS_CORRECTION_PREFIX + taskId, String(count));
+	}
+
+	pendingCorrection(taskId: string): FirstmatePendingCorrection | undefined {
+		const raw = this.#core.metaGet(PENDING_CORRECTION_PREFIX + taskId);
+		if (raw === undefined) return undefined;
+		const value = JSON.parse(raw) as FirstmatePendingCorrection;
+		firstmateAssert(
+			value.taskId === taskId &&
+				identityText(value.priorOpRef) &&
+				Number.isSafeInteger(value.epoch) &&
+				value.epoch >= 0 &&
+				typeof value.sessionId === "string",
+			"pending_correction_corrupt",
+		);
+		return value;
+	}
+
+	recordPendingCorrection(record: FirstmatePendingCorrection): void {
+		this.#core.metaSet(PENDING_CORRECTION_PREFIX + record.taskId, JSON.stringify(record));
+	}
+
+	clearPendingCorrection(taskId: string): void {
+		this.#core.metaDelete(PENDING_CORRECTION_PREFIX + taskId);
 	}
 
 	assignment(name: string): FirstmateAssignment | undefined {
