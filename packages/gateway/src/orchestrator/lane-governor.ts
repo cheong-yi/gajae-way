@@ -6,7 +6,7 @@ import { type LaneJobRecord, parseLaneJobRecord } from "@gajae-gateway/subsessio
 import { DEFAULT_WORK_IDLE_RETIRE_MS, DEFAULT_WORK_MAX_LANES } from "../config";
 import type { Store } from "../store";
 import type { WriteTx } from "../store/tx";
-import { runGit } from "./git-command";
+import { runGit, stripGitNewline } from "./git-command";
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionBusy, type SessionPort } from "./session-port";
 
@@ -1026,7 +1026,8 @@ export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 			if (ownGitMetadataGone(root)) return undefined;
 			return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(probe.stderr.trim() || `git rev-parse exited ${probe.exitCode}`)}`;
 		}
-		const toplevel = realpathSync(probe.stdout.trim());
+		// Remove only git's terminating newline: a worktree path may end in whitespace.
+		const toplevel = realpathSync(stripGitNewline(probe.stdout));
 		if (toplevel !== root) return undefined;
 	} catch (error) {
 		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(diagnostic(error))}`;

@@ -1713,6 +1713,44 @@ test("a directory that is no longer its own worktree root preserves nothing", as
 	}
 });
 
+/** A repository with a linked worktree whose path ends in a space. */
+async function spacedWorktree(prefix: string): Promise<{ base: string; spaced: string }> {
+	const base = await mkdtemp(join(tmpdir(), prefix));
+	execFileSync("git", ["init", "-q", base]);
+	const git = (...args: string[]) => execFileSync("git", ["-C", base, ...args]);
+	await writeFile(join(base, "NOTES.md"), "x\n");
+	git("-c", "user.email=a@b", "-c", "user.name=a", "add", "NOTES.md");
+	git("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init");
+	const spaced = join(base, "task ");
+	git("worktree", "add", "-q", "-b", "trailing-space", spaced);
+	return { base, spaced };
+}
+
+test("a worktree path ending in a space is read as itself, not trimmed", async () => {
+	const { base, spaced } = await spacedWorktree("dirty-checkout-space-");
+	try {
+		// Trimming git's newline used to leave `<base>/task`, so a clean lane whose trimmed
+		// sibling does not exist stayed held as a failed root check.
+		expect(await dirtyCheckout(spaced)).toBeUndefined();
+		await writeFile(join(spaced, "NOTES.md"), "y\n");
+		expect(await dirtyCheckout(spaced)).toMatch(/^dirty checkout at /);
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("a sibling at the trimmed path does not release a dirty trailing-space lane", async () => {
+	const { base, spaced } = await spacedWorktree("dirty-checkout-space-sibling-");
+	try {
+		await mkdir(join(base, "task"));
+		await writeFile(join(spaced, "NOTES.md"), "y\n");
+		// The trimmed root matched the sibling, which released the lane without a status check.
+		expect(await dirtyCheckout(spaced)).toMatch(/^dirty checkout at /);
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
 test("a present checkout with unreadable metadata or unsafe ownership is held", async () => {
 	const base = await mkdtemp(join(tmpdir(), "dirty-checkout-hold-"));
 	try {

@@ -97,7 +97,7 @@ import { type BrokerWaitOptions, GjcCliUnavailableError, isBrokerUnavailable, wa
 import { isEmbeddedModuleDir } from "./embedded-module";
 import { readFailedTransportCause } from "./failed-turn-evidence";
 import { paneClosed, paneDeliveryGuard, readChildPane, readLanePane } from "./firstmate-pane";
-import { GIT_COMMAND_TIMEOUT_MS, runGit } from "./git-command";
+import { GIT_COMMAND_TIMEOUT_MS, runGit, stripGitNewline } from "./git-command";
 import {
 	dirtyCheckout,
 	type LaneForceRetireReason,
@@ -414,7 +414,7 @@ export function getServiceDirectory(): string {
 	const moduleDir = import.meta.dir;
 	const anchor = isEmbeddedModuleDir(moduleDir) ? dirname(process.execPath) : moduleDir;
 	try {
-		return execSync("git rev-parse --show-toplevel", { cwd: anchor, encoding: "utf-8" }).trim();
+		return stripGitNewline(execSync("git rev-parse --show-toplevel", { cwd: anchor, encoding: "utf-8" }));
 	} catch {
 		return anchor;
 	}
@@ -6393,7 +6393,7 @@ async function createWorktreeFromRepo(
 				});
 			}
 			const sourceRoot = await runGit(["-C", repo, "rev-parse", "--show-toplevel"], { timeoutMs: timeouts.local });
-			sourceRepository = sourceRoot.exitCode === 0 ? resolve(sourceRoot.stdout.trim()) : resolve(repo);
+			sourceRepository = sourceRoot.exitCode === 0 ? resolve(stripGitNewline(sourceRoot.stdout)) : resolve(repo);
 			const remoteHead = await runGit(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], {
 				cwd: sourceRepository,
 				timeoutMs: timeouts.local,
