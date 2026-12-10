@@ -38,6 +38,7 @@ Add NOTES.md with the exact line "pane-parent: <run>". Commit it. Stop after tha
 ```
 
 ## Gotchas
+- Passed again on 2026-12-10 on the installed build of `338ad1688` (gateway sha256 `b75d00c5`), run `pane-parent-20261210T201709Z`: pane thread `1580679888342352034` has `parent_id` `1570682840037728449`, the matched `repo-gajae-way` channel; lane session `7432259e-9cd2-40a3-8e8e-b212b50353cc` ended completed at 20:18:19 UTC, `release-lane.py` exit `0` before cleanup. Operator-bot stand-in; the origin `gajae-way` had the empty local origin.
 - Passed on 2026-12-10 on the installed build of `c50291d11` (gateway sha256 `17f2d429`), run `pane-parent-20261210T061114Z`: pane thread `1580467002806636645` has `parent_id` `1570682840037728449`, the matched `repo-gajae-way` channel; lane session `65607617-72aa-43f8-ba69-38cd03f4a767` ended completed at 06:12:34 UTC with commit `05c24e8` and the exact `pane-parent:` line, `release-lane.py` exit `0` before cleanup. Operator-bot stand-in; the origin `gajae-way` had the empty local origin.
 - Passed again on 2026-12-10 on the installed build of `a7d2823d7` (gateway sha256 `34754bff`), run `pane-parent-20261210T050213Z`: pane thread `1580449624643084309`, `parent_id` `1570682840037728449`, lane session `4d7afa5e-5a36-4fff-b399-f2f77b1074e4` ended completed with commit `8363099` and the exact `pane-parent:` line, `release-lane.py` exit `0` before cleanup. Operator-bot stand-in; the origin `gajae-way` had the empty local origin.
 
