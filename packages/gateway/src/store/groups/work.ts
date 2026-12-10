@@ -1049,7 +1049,7 @@ export class FirstmateStore {
 				firstmateAssert(
 					(native?.state === "done" ||
 						native?.state === "attempt_ended" ||
-						((native?.state === "awaiting_operator" || native?.state === "stalled") && refused > 0)) &&
+						(native?.state === "awaiting_operator" && refused > 0)) &&
 						native.awaitingChecks === undefined &&
 						native.attempts.every((attempt) => attempt.endedAt !== undefined) &&
 						prior.endState === "completed" &&
@@ -1429,11 +1429,19 @@ export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 }
 
 /**
- * Refusal codes that prove the prompt was never admitted. `busy` is occupancy, refused before any
- * turn exists. Every other authenticated code, `client_ref_conflict` above all, can name an op the
- * session already holds, so a send that returns one stays spent.
+ * Refusal codes that prove the prompt was never admitted. Each attempt sends its op once, so a
+ * coded answer means the session took nothing under that op. `client_ref_conflict` is left out:
+ * it names an op the session already holds. `sdk_refused` is left out: it is the redacted
+ * fallback and names no code. A code absent from this set keeps the send spent.
  */
-const NEVER_ADMITTED_REFUSALS: ReadonlySet<string> = new Set(["busy"]);
+const NEVER_ADMITTED_REFUSALS: ReadonlySet<string> = new Set([
+	"busy",
+	"steer_refused",
+	"invalid_params",
+	"not_running",
+	"no_active_turn",
+	"session_not_found",
+]);
 
 /**
  * A proven non-admission: the send never reached the session. Such an attempt spends no
@@ -2231,7 +2239,7 @@ export class WorkGroup {
 				(row.state !== "held" || row.hold_reason === "wake_acceptance_uncertain"),
 		);
 		workAssert(runtime.settledAt !== null);
-		// A coded refusal can name an op the session already holds, so only a proven non-delivery
+		// A conflict can name an op the session already holds, so only a proven non-delivery
 		// requeues the report; an unproven one stays held exactly like an unproven send.
 		const definitiveRefusal = workAttemptNeverSubmitted(runtime);
 		const isHeld = record.state === "awaiting_operator" || record.state === "stalled";

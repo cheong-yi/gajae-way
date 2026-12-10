@@ -2699,6 +2699,24 @@ describe("work attempt durable transactions", () => {
 				"held",
 			],
 			[{ originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN }, { reasonCode: "session_dead" }, "held"],
+			// A coded answer other than a conflict proves the session admitted nothing under this op.
+			...(
+				["busy", "steer_refused", "invalid_params", "not_running", "no_active_turn", "session_not_found"] as const
+			).map(
+				(refusalCode) =>
+					[
+						{ originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN },
+						{ reasonCode: "send_rejected", refusalCode },
+						"fallback",
+					] as const,
+			),
+			[null, { reasonCode: "send_rejected", refusalCode: "session_not_found" }, "undeliverable"],
+			// The redacted fallback names no code, so it is not proof of refusal.
+			[
+				{ originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN },
+				{ reasonCode: "send_rejected", refusalCode: "sdk_refused" },
+				"held",
+			],
 		] as const) {
 			const f = await fixture();
 			const linkedId = seedLinkedWakeReport(f, root);

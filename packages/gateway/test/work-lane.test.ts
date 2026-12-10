@@ -4213,6 +4213,37 @@ test("a correction refused client_ref_conflict keeps its slot and is never sent 
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
 });
 
+for (const code of ["steer_refused", "invalid_params", "not_running", "no_active_turn", "session_not_found"]) {
+	test(`a correction refused ${code} spends no bound and blocks no later correction`, async () => {
+		const { f, original } = await redChecksFixture(623);
+		const send = f.port.send;
+		f.port.send = async () => {
+			throw new GjcCliError("refused", 0, "", { code });
+		};
+		try {
+			await expect(
+				f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-one")),
+			).rejects.toMatchObject({ detail: { reasonCode: "send_rejected", cause: code } });
+		} finally {
+			f.port.send = send;
+		}
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+		await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
+		expect(f.job().attempts).toHaveLength(2);
+		expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+		expect(f.owner.checksRed(f.assignment.taskId)?.opRef).toBe(original.opRef);
+		const sends = f.port.sends.length;
+		const retry = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-two"));
+		if (!retry.started) throw new Error(`the correction was held after a ${code} refusal`);
+		expect(f.port.sends).toHaveLength(sends + 1);
+		expect(f.owner.attempt(retry.opRef)).toMatchObject({
+			ordinal: 2,
+			cause: { kind: "correction", priorOpRef: original.opRef },
+		});
+		expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	});
+}
+
 test("a busy-refused correction still refuses a same-session binding at another epoch", async () => {
 	const { f, original } = await redChecksFixture(621);
 	await refuseCorrectionBusy(f, correctionInput(f, original.opRef, "correction-one"));
