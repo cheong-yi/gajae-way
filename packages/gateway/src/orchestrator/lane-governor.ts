@@ -1002,8 +1002,9 @@ function gjcSessionRuntimePath(path: string): boolean {
  * safe. Only three outcomes release:
  * - the worktree directory is absent: resolution fails with ENOENT or ENOTDIR;
  * - `git status` on that exact worktree root succeeds and shows no change;
- * - git cannot inspect the directory, and the directory holds nothing but git metadata
- *   (`.git`), as when a destroyed repository left an empty worktree directory behind.
+ * - git cannot inspect the directory, and the directory holds nothing that can be task work:
+ *   no entry besides git metadata (`.git`) and gjc's own session runtime state under `.gjc`,
+ *   as when a destroyed repository left a worktree directory behind.
  * Every other outcome holds the lane with a diagnostic, including an inaccessible ancestor,
  * unsafe ownership, a dangling `.git` pointer beside files, and an unreadable directory.
  * An untracked file that gjc wrote as session runtime state is not a change; a tracked
@@ -1030,10 +1031,12 @@ export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 		return failed(diagnostic(error));
 	}
 	if (uninspectable !== undefined) {
-		const leftovers = nonGitEntries(root);
+		const leftovers = workEntries(root);
 		if (leftovers === 0) return undefined;
 		const contents =
-			leftovers === undefined ? "its contents cannot be listed" : `it holds ${leftovers} entry(ies) besides .git`;
+			leftovers === undefined
+				? "its contents cannot be listed"
+				: `it holds ${leftovers} entry(ies) besides .git and gjc runtime state`;
 		return failed(`${uninspectable}; ${contents}`);
 	}
 	let status: Awaited<ReturnType<typeof runGit>>;
@@ -1058,13 +1061,54 @@ export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 	return `dirty checkout at ${repo}: ${changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
 }
 
-/** Count of entries in `root` other than `.git`, or undefined when the directory cannot be listed. */
-function nonGitEntries(root: string): number | undefined {
+/**
+ * Count of entries in `root` that can hold task work, or undefined when the directory cannot be
+ * listed. Git metadata and gjc's own session runtime state under `.gjc` are not work; the rest
+ * of `.gjc`, such as skills, is, exactly as `gjcSessionRuntimePath` decides for a readable
+ * checkout. A `.gjc` that is not a real directory is work, since it may be a symlink or a file.
+ */
+function workEntries(root: string): number | undefined {
+	let names: string[];
 	try {
-		return readdirSync(root).filter((name) => name !== ".git").length;
+		names = readdirSync(root);
 	} catch {
 		return undefined;
 	}
+	let count = 0;
+	for (const name of names) {
+		if (name === ".git") continue;
+		if (name === ".gjc" && gjcRuntimeOnly(join(root, name), ".gjc")) continue;
+		count++;
+	}
+	return count;
+}
+
+/**
+ * True when `directory` holds nothing but gjc's session runtime state, the untracked state a
+ * readable checkout discounts. A symlink is not followed: it may point at work. The walk is
+ * bounded so that a pathological tree holds the lane instead of stalling the sweep.
+ */
+function gjcRuntimeOnly(directory: string, relative: string, budget = { remaining: 512 }): boolean {
+	let stat: ReturnType<typeof lstatSync>;
+	try {
+		stat = lstatSync(directory);
+	} catch {
+		return false;
+	}
+	if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+	let names: string[];
+	try {
+		names = readdirSync(directory);
+	} catch {
+		return false;
+	}
+	for (const name of names) {
+		const child = `${relative}/${name}`;
+		if (gjcSessionRuntimePath(child)) continue;
+		if (--budget.remaining < 0) return false;
+		if (!gjcRuntimeOnly(join(directory, name), child, budget)) return false;
+	}
+	return true;
 }
 
 function diagnostic(error: unknown): string {

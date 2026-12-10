@@ -1,7 +1,7 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
@@ -1806,6 +1806,68 @@ test("a worktree whose repository is gone is held while it still holds files", a
 			if (name !== ".git") await rm(join(worktree, name), { recursive: true, force: true });
 		}
 		expect(await dirtyCheckout(worktree)).toBeUndefined();
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("a worktree whose repository is gone is released when only gjc runtime state is left", async () => {
+	const base = await mkdtemp(join(tmpdir(), "dirty-checkout-gjc-runtime-"));
+	const worktree = join(base, "wt");
+	try {
+		// The repository was deleted: the `.git` pointer dangles and git cannot inspect the checkout.
+		await mkdir(worktree);
+		await writeFile(join(worktree, ".git"), "gitdir: /nonexistent/firstmate-test-gitdir\n");
+		// What gjc itself wrote into the session's cwd is not task work.
+		await mkdir(join(worktree, ".gjc", "_session-abc", "runtime"), { recursive: true });
+		await writeFile(join(worktree, ".gjc", "_session-abc", "runtime", "runtime-state.json"), "{}\n");
+		await mkdir(join(worktree, ".gjc", "state", "sdk"), { recursive: true });
+		await writeFile(join(worktree, ".gjc", "state", "sdk", "lifecycle.json"), "{}\n");
+		expect(await dirtyCheckout(worktree)).toBeUndefined();
+		// The same holds with no `.git` entry at all, as on the test home's leftover lane.
+		await rm(join(worktree, ".git"));
+		expect(await dirtyCheckout(worktree)).toBeUndefined();
+		// An empty directory under `.gjc` holds no file to preserve.
+		await mkdir(join(worktree, ".gjc", "skills"));
+		expect(await dirtyCheckout(worktree)).toBeUndefined();
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
+test("a worktree whose repository is gone is held over anything in .gjc that is not runtime state", async () => {
+	const base = await mkdtemp(join(tmpdir(), "dirty-checkout-gjc-work-"));
+	const held = /^dirty checkout check failed at .*besides \.git/s;
+	const orphan = async (name: string) => {
+		const worktree = join(base, name);
+		await mkdir(join(worktree, ".gjc", "_session-abc", "runtime"), { recursive: true });
+		await writeFile(join(worktree, ".gjc", "_session-abc", "runtime", "runtime-state.json"), "{}\n");
+		return worktree;
+	};
+	try {
+		// A skill under `.gjc` is work, exactly as it is when git can read the checkout.
+		const skill = await orphan("skill");
+		await mkdir(join(skill, ".gjc", "skills", "verify-x"), { recursive: true });
+		await writeFile(join(skill, ".gjc", "skills", "verify-x", "SKILL.md"), "work\n");
+		expect(await dirtyCheckout(skill)).toMatch(held);
+		// State outside the SDK state root is not known to be runtime state.
+		const state = await orphan("state");
+		await mkdir(join(state, ".gjc", "state", "plans"), { recursive: true });
+		await writeFile(join(state, ".gjc", "state", "plans", "plan.md"), "work\n");
+		expect(await dirtyCheckout(state)).toMatch(held);
+		// Runtime state does not excuse a file beside it.
+		const beside = await orphan("beside");
+		await writeFile(join(beside, "UNCOMMITTED.md"), "work\n");
+		expect(await dirtyCheckout(beside)).toMatch(held);
+		// A `.gjc` that is a file or a symlink is not gjc's runtime directory.
+		const file = join(base, "file");
+		await mkdir(file);
+		await writeFile(join(file, ".gjc"), "work\n");
+		expect(await dirtyCheckout(file)).toMatch(held);
+		const link = join(base, "link");
+		await mkdir(link);
+		await symlink(join(skill, ".gjc", "_session-abc"), join(link, ".gjc"));
+		expect(await dirtyCheckout(link)).toMatch(held);
 	} finally {
 		await rm(base, { recursive: true, force: true });
 	}
