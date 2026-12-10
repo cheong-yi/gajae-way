@@ -338,6 +338,35 @@ test("a tool start that omits arguments never builds a repeat streak", async () 
 	expect(f.port.closes).toEqual([]);
 });
 
+test("a failure before the no-progress close re-arms the stop", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	const repeat = () =>
+		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls -la ../repo" }, resultDigest: "same" });
+	for (let i = 0; i < 7; i++) repeat();
+	const get = f.db.work.workAttemptGet.bind(f.db.work);
+	let failed = false;
+	const read = spyOn(f.db.work, "workAttemptGet").mockImplementation((opRef) => {
+		// Only the stop's own read fails, once: its first step is this record.
+		if (!failed && opRef === result.opRef && (new Error().stack ?? "").includes("stopNoProgress")) {
+			failed = true;
+			throw new Error("work attempt record unavailable");
+		}
+		return get(opRef);
+	});
+	// The eighth repeat reaches the stop, whose first attempt-record read fails.
+	repeat();
+	await until(() => failed);
+	read.mockRestore();
+	await Bun.sleep(40);
+	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
+	expect(f.port.closes).toEqual([]);
+	// Nothing ended the session, so the next full run of repeats tries again and stops it.
+	for (let i = 0; i < 8; i++) repeat();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode === "no_progress");
+	expect(f.port.closes).toHaveLength(1);
+});
+
 test("a failed close records no stop, and the next run of repeats closes the session", async () => {
 	const f = await fixture();
 	const result = await started(f, "a", origin);

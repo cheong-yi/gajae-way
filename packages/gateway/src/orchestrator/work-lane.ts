@@ -3949,7 +3949,9 @@ export class WorkLaneManager {
 	 * the attempt never settles while its session still runs. The close holds the lane's
 	 * session lock, the same lock settlement and every start take, so it can only close the
 	 * session of this still-open attempt, never a successor's turn. A failed close records
-	 * nothing, and the next full run of repeats tries again.
+	 * nothing, and the next full run of repeats tries again. A failure before the close
+	 * started re-arms the same retry; one after it cannot re-close, so recovery settles
+	 * the attempt from the closed host.
 	 */
 	/** The turn's own end was seen, recorded or not yet persisted; its outcome is the result. */
 	#turnEnded(observer: Observer, runtime: WorkAttemptRuntime): boolean {
@@ -3965,33 +3967,50 @@ export class WorkLaneManager {
 			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
 			return binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch ? runtime : undefined;
 		};
-		const first = open();
-		if (!first) return;
-		const stopped = await this.#port.runExclusive(first.sessionKey, async () => {
-			const before = open();
-			if (!before) return false;
-			try {
-				await this.#port.close({ sessionId: before.sessionId, repo: before.cwd });
-			} catch (error) {
-				console.error(`work_no_progress_close_failed opRef=${opRef} detail=${failureReason(error)}`);
-				observer.noProgressStop = false;
-				observer.repeatedToolCount = 0;
-				return false;
-			}
-			// The lock kept every start out, so the attempt and binding are still this one's
-			// unless the attempt ended on its own while the close ran; then its outcome stands.
-			// A torn-down observer writes nothing; recovery settles the attempt from the closed host.
-			if (!this.#writeCurrent(observer)) return false;
-			const runtime = this.#db.work.workAttemptGet(opRef);
-			if (!runtime || runtime.settledAt !== null || runtime.terminal || this.#turnEnded(observer, runtime))
-				return false;
-			const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
-				terminal: { kind: "local", observedAt: this.#at(), reasonCode: "no_progress" },
+		// Set only once the close has been confirmed: what fails after that point cannot retry it.
+		let closed = false;
+		let stopped: boolean;
+		try {
+			const first = open();
+			if (!first) return;
+			stopped = await this.#port.runExclusive(first.sessionKey, async () => {
+				const before = open();
+				if (!before) return false;
+				try {
+					await this.#port.close({ sessionId: before.sessionId, repo: before.cwd });
+				} catch (error) {
+					console.error(`work_no_progress_close_failed opRef=${opRef} detail=${failureReason(error)}`);
+					observer.noProgressStop = false;
+					observer.repeatedToolCount = 0;
+					return false;
+				}
+				closed = true;
+				// The lock kept every start out, so the attempt and binding are still this one's
+				// unless the attempt ended on its own while the close ran; then its outcome stands.
+				// A torn-down observer writes nothing; recovery settles the attempt from the closed host.
+				if (!this.#writeCurrent(observer)) return false;
+				const runtime = this.#db.work.workAttemptGet(opRef);
+				if (!runtime || runtime.settledAt !== null || runtime.terminal || this.#turnEnded(observer, runtime))
+					return false;
+				const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
+					terminal: { kind: "local", observedAt: this.#at(), reasonCode: "no_progress" },
+				});
+				if (!updated) return false;
+				console.error(`work_no_progress opRef=${opRef} session=${runtime.sessionId} repeats=${REPEATED_TOOL_STOP}`);
+				return true;
 			});
-			if (!updated) return false;
-			console.error(`work_no_progress opRef=${opRef} session=${runtime.sessionId} repeats=${REPEATED_TOOL_STOP}`);
-			return true;
-		});
+		} catch (error) {
+			if (closed) {
+				// The session is closed, so a repeat must not close it again; recovery settles it.
+				console.error(`work_no_progress_record_failed opRef=${opRef} detail=${failureReason(error)}`);
+				return;
+			}
+			// Nothing ended the session yet: the next full run of repeats may try again.
+			console.error(`work_no_progress_stop_failed opRef=${opRef} detail=${failureReason(error)}`);
+			observer.noProgressStop = false;
+			observer.repeatedToolCount = 0;
+			return;
+		}
 		if (stopped) this.#schedule(observer, 0);
 	}
 	/**
