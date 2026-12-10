@@ -27,8 +27,8 @@ import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
-import * as ghChecks from "../src/orchestrator/gh-checks";
 import { readLanePane } from "../src/orchestrator/firstmate-pane";
+import * as ghChecks from "../src/orchestrator/gh-checks";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { WorkLaneManager } from "../src/orchestrator/work-lane";
@@ -320,10 +320,7 @@ test("FirstMate work.retire dispatch holds a steered native report until its par
 			engagement: { mentioned: true, group: true, authorId: assignment.ownerId },
 		});
 		await until(() => port.sends.some((send) => send.text.includes("Unrelated parent turn")));
-		port.complete(
-			port.sends.find((send) => send.text.includes("Unrelated parent turn"))!.opRef,
-			"[SILENT]",
-		);
+		port.complete(port.sends.find((send) => send.text.includes("Unrelated parent turn"))!.opRef, "[SILENT]");
 		// The submission opens the secondmate pane; no lane exists yet.
 		const opened = await request("start", "work.start", { firstmate: assignment });
 		expect(opened).toMatchObject({ started: false, personaOpened: true, name: "closeout" });
@@ -784,9 +781,7 @@ for (const { output, state, unavailable } of [
 			expect(reportWake[0]!.text).toContain("[Internal report from another Gajae session");
 			expect(reportWake[0]!.sessionId).toBe(database.bindings.getSessionRecord(paneKey)!.sessionId);
 			port.complete(reportWake[0]!.opRef, "Secondmate absorbed the report.");
-			await until(
-				() => database.inbox.messageDisposition(paneKey, initialRuntime.reportId)?.message.state === "done",
-			);
+			await until(() => database.inbox.messageDisposition(paneKey, initialRuntime.reportId)?.message.state === "done");
 			await port.runExclusive(paneKey, async () => {});
 			// A checks outcome is also one native persona report; the secondmate absorbs it like any lane_report.
 			let checksWakes = 0;
@@ -819,8 +814,7 @@ for (const { output, state, unavailable } of [
 			const confirmOutcomes = () =>
 				database.transaction((tx) => {
 					for (const row of database.outbox.rows())
-						if (row.origin_key === paneKey && row.state !== "confirmed")
-							database.outbox.confirm(tx, row.delivery_id);
+						if (row.origin_key === paneKey && row.state !== "confirmed") database.outbox.confirm(tx, row.delivery_id);
 				});
 			confirmOutcomes();
 

@@ -1684,7 +1684,12 @@ export interface OpsDeliveriesResult {
 /** Verb catalog: verb name -> { params, result } (documentation-level typing). */
 export interface VerbCatalogV01 {
 	"discord.thread.opened": {
-		params: { readonly requestId: string; readonly threadId?: string; readonly parentChannelId?: string; readonly error?: string };
+		params: {
+			readonly requestId: string;
+			readonly threadId?: string;
+			readonly parentChannelId?: string;
+			readonly error?: string;
+		};
 		result: { readonly received: true };
 	};
 	"gateway.status": { params: undefined; result: GatewayStatusResult };

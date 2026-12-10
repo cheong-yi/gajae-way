@@ -3,7 +3,13 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eventTypeOrigin, monitorSessionOrigin, type OriginRef, originKey, type WorkFirstmateAssignmentParams } from "@gajae-gateway/protocol";
+import {
+	eventTypeOrigin,
+	monitorSessionOrigin,
+	type OriginRef,
+	originKey,
+	type WorkFirstmateAssignmentParams,
+} from "@gajae-gateway/protocol";
 import { maybeCreateThreadOnMention, settleDiscordDelivery, UnnamedThreads } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import type { GatewayConfig } from "../src/config";
@@ -428,7 +434,9 @@ test("settled FirstMate lane reports once through the native lane_report wake; t
 		chatMessages(f).filter((frame) => frame.payload.text.includes(finding) && frame.payload.final !== false),
 	).toHaveLength(0);
 	expect(
-		chatMessages(f).filter((frame) => frame.payload.text.includes(finding)).every((frame) => frame.payload.noChildFallback === true),
+		chatMessages(f)
+			.filter((frame) => frame.payload.text.includes(finding))
+			.every((frame) => frame.payload.noChildFallback === true),
 	).toBe(true);
 	const relay = `Verified finding: ${finding}`;
 	f.port.complete(sends[1]!.opRef, relay);

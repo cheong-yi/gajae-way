@@ -227,9 +227,7 @@ test("work.prewalk is an absent-off restart-required lane policy", async () => {
 		prewalk: false,
 	});
 	for (const invalid of ["true", 1, null])
-		expect(() => parseConfigFile({ schemaVersion: 1, work: { prewalk: invalid } })).toThrow(
-			"work.prewalk",
-		);
+		expect(() => parseConfigFile({ schemaVersion: 1, work: { prewalk: invalid } })).toThrow("work.prewalk");
 	await Bun.write(join(path, "config.json"), JSON.stringify({ schemaVersion: 1, work: { prewalk: false } }));
 	const current = await loadConfig({ home: path });
 	await Bun.write(join(path, "config.json"), JSON.stringify({ schemaVersion: 1, work: { prewalk: true } }));

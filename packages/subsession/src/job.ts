@@ -724,10 +724,7 @@ export function abortJob(input: AbortJobInput): LaneJobRecord {
 		...input.record,
 		state: "aborted",
 		updatedAt: input.at,
-		escalations: Object.freeze([
-			...input.record.escalations,
-			`${input.at} operator abandoned the lane: ${input.note}`,
-		]),
+		escalations: Object.freeze([...input.record.escalations, `${input.at} operator abandoned the lane: ${input.note}`]),
 	});
 }
 export function acknowledgeHold(input: AcknowledgeHoldInput): LaneJobRecord {

@@ -92,7 +92,6 @@ export class Store {
 		});
 	}
 
-
 	inspectBrokerAuthority(): BrokerAuthorityCensus {
 		let populated = false;
 		for (const table of Object.keys(TABLE_OWNER) as OwnedTable[]) {

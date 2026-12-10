@@ -9,7 +9,6 @@ async function home(): Promise<string> {
 	return await mkdtemp(join(tmpdir(), "gajaeway-gjc-install-"));
 }
 
-
 function installRunner(): { runner: GjcInstallRunner; commands: string[][]; cwds: string[] } {
 	const commands: string[][] = [];
 	const cwds: string[] = [];
@@ -161,9 +160,21 @@ test("a lane-switch patch that does not apply cleanly fails", async () => {
 		await mkdir(dirname(destination), { recursive: true });
 		await writeFile(destination, "// tampered source\n");
 		const patchPath = join(directory, "0.22.0-lane-switch.patch");
-		await writeFile(patchPath, await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.22.0-lane-switch.patch")));
+		await writeFile(
+			patchPath,
+			await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.22.0-lane-switch.patch")),
+		);
 		const child = Bun.spawn(
-			["patch", "--batch", "--forward", "--fuzz=0", "--strip=1", "--directory=node_modules/@gajae-code", "--input", patchPath],
+			[
+				"patch",
+				"--batch",
+				"--forward",
+				"--fuzz=0",
+				"--strip=1",
+				"--directory=node_modules/@gajae-code",
+				"--input",
+				patchPath,
+			],
 			{ cwd: directory, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
 		);
 		const [stdout, stderr, exitCode] = await Promise.all([

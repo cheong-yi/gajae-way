@@ -1391,13 +1391,11 @@ describe("FirstMate immutable store attribution", () => {
 			preparedAt: END,
 		};
 		f.raw
-			.query(
-				"INSERT INTO firstmate_attempts (op_ref, task_id, lane_name, ordinal, record_json) VALUES (?, ?, ?, ?, ?)",
-			)
+			.query("INSERT INTO firstmate_attempts (op_ref, task_id, lane_name, ordinal, record_json) VALUES (?, ?, ?, ?, ?)")
 			.run(opRef, f.assignment.taskId, f.assignment.name, 1, JSON.stringify(legacy));
 		expect(f.owner.attempt(opRef)).toEqual(legacy);
 		expect(f.owner.attemptsForTask(f.assignment.taskId).map((attempt) => attempt.opRef)).toContain(opRef);
-});
+	});
 
 	test("a stored assignment carrying the retired checkRetries flag still loads", async () => {
 		const f = await firstmateFixture();
@@ -1423,7 +1421,7 @@ describe("FirstMate immutable store attribution", () => {
 		expect(assignmentJson(loaded!)).not.toContain("checkRetries");
 	});
 
-test("projection wipe and repeated replay preserve attribution bytes and every native identity", async () => {
+	test("projection wipe and repeated replay preserve attribution bytes and every native identity", async () => {
 		const f = await firstmateFixture();
 		prepareFirstmate(f);
 		f.database.transaction((tx) =>
@@ -1532,9 +1530,9 @@ describe("work attempt boot reconciliation", () => {
 				expect(error).toBeInstanceOf(WorkAttemptStateError);
 				expect((error as WorkAttemptStateError).assertion).toBe("attempt.endedAt matches runtime.settledAt");
 			}
-			expect(
-				f.raw.query("SELECT settled_at FROM work_attempt_runtime WHERE op_ref = ?").get(f.runtime.opRef),
-			).toEqual({ settled_at: null });
+			expect(f.raw.query("SELECT settled_at FROM work_attempt_runtime WHERE op_ref = ?").get(f.runtime.opRef)).toEqual({
+				settled_at: null,
+			});
 		} finally {
 			await server.stop("test shutdown");
 		}

@@ -9,7 +9,7 @@ const patchPath = join(import.meta.dir, "../src/patches/gajae-code/0.22.0-lane-s
 
 function extractHunk(patch: string): { count: number; body: string[] } {
 	const lines = patch.split("\n");
-	const start = lines.findIndex(line => line === `+++ b/${modulePath}`);
+	const start = lines.findIndex((line) => line === `+++ b/${modulePath}`);
 	if (start < 0) throw new Error(`patch has no hunk for ${modulePath}`);
 	const header = lines[start + 1] ?? "";
 	const match = /^@@ -0,0 \+1,(\d+) @@$/.exec(header);
@@ -28,12 +28,12 @@ const hunk = extractHunk(patchText);
 /** The added and context lines the patch carries for one file, without the diff markers. */
 function patchedLines(path: string): string[] {
 	const sections = patchText.split(/^diff --git /m);
-	const section = sections.find(candidate => candidate.startsWith(`a/${path} b/${path}`));
+	const section = sections.find((candidate) => candidate.startsWith(`a/${path} b/${path}`));
 	if (!section) throw new Error(`patch has no section for ${path}`);
 	return section
 		.split("\n")
-		.filter(line => (line.startsWith("+") || line.startsWith(" ")) && !line.startsWith("+++"))
-		.map(line => line.slice(1));
+		.filter((line) => (line.startsWith("+") || line.startsWith(" ")) && !line.startsWith("+++"))
+		.map((line) => line.slice(1));
 }
 const source = hunk.body.join("\n");
 const directory = await mkdtemp(join(tmpdir(), "lane-model-switch-"));
@@ -111,7 +111,7 @@ function result(toolName: string, options: { isError?: boolean } = {}): any {
 }
 
 function customTypes(steers: any[]): string[] {
-	return steers.filter(message => message.role === "custom").map(message => message.customType);
+	return steers.filter((message) => message.role === "custom").map((message) => message.customType);
 }
 
 interface HarnessOptions {
@@ -151,7 +151,7 @@ function harness(options: HarnessOptions = {}) {
 		},
 		removeQueuedMessages(predicate: (message: any) => boolean, scope?: string) {
 			if (scope !== "followUp") {
-				const kept = steeringQueue.filter(message => !predicate(message));
+				const kept = steeringQueue.filter((message) => !predicate(message));
 				steeringQueue.length = 0;
 				steeringQueue.push(...kept);
 			}
@@ -184,8 +184,8 @@ function harness(options: HarnessOptions = {}) {
 		currentModel: options.currentModel ?? (() => model),
 		currentThinkingLevel: options.currentThinkingLevel ?? (() => thinkingLevel),
 		activeToolNames: () => options.activeToolNames ?? ["edit", "write", "apply_patch", "ast_edit", "todo_write"],
-		notify: message => notices.push(message),
-		warn: message => warns.push(message),
+		notify: (message) => notices.push(message),
+		warn: (message) => warns.push(message),
 	});
 	const start = (toolResults: any[], liveMessages: any[] = []): Promise<void> => {
 		if (!agent.onCompletedTurn) return Promise.reject(new Error("the lane installed no completed-turn hook"));
@@ -270,11 +270,11 @@ test("an edit before todo_write never switches the model", async () => {
 
 test("one switch after the first edit batch once todo exists, awaited before the next model call", async () => {
 	let releaseCommit!: () => void;
-	const commitGate = new Promise<void>(resolve => {
+	const commitGate = new Promise<void>((resolve) => {
 		releaseCommit = resolve;
 	});
 	let commitStarted!: () => void;
-	const started = new Promise<void>(resolve => {
+	const started = new Promise<void>((resolve) => {
 		commitStarted = resolve;
 	});
 	const laneRun = harness({
@@ -306,21 +306,21 @@ test("one switch after the first edit batch once todo exists, awaited before the
 
 	await laneRun.end([result("edit")]);
 	expect(laneRun.commits).toHaveLength(1);
-	expect(customTypes(laneRun.steers).filter(type => type === "prewalk-checklist")).toHaveLength(1);
+	expect(customTypes(laneRun.steers).filter((type) => type === "prewalk-checklist")).toHaveLength(1);
 });
 
 test("the checklist carries the upstream verification text and is steered once", async () => {
 	const laneRun = harness();
 	await laneRun.end([result("todo_write")]);
 	await laneRun.end([result("write")]);
-	const checklists = laneRun.steers.filter(message => message.customType === "prewalk-checklist");
+	const checklists = laneRun.steers.filter((message) => message.customType === "prewalk-checklist");
 	expect(checklists).toHaveLength(1);
 	expect(checklists[0]?.content).toContain("Before task complete, verify:");
 	expect(checklists[0]?.content).toContain("Do not claim task complete until all three checks done.");
 	expect(checklists[0]?.display).toBe(false);
 
 	for (const toolName of ["write", "edit", "apply_patch", "ast_edit"]) await laneRun.end([result(toolName)]);
-	expect(customTypes(laneRun.steers).filter(type => type === "prewalk-checklist")).toHaveLength(1);
+	expect(customTypes(laneRun.steers).filter((type) => type === "prewalk-checklist")).toHaveLength(1);
 	expect(laneRun.commits).toHaveLength(1);
 });
 
@@ -349,10 +349,10 @@ test("the switch scrubs the plan nudge from context, state, and the steering que
 	await laneRun.end([result("todo_write")]);
 	await laneRun.end([result("edit")], liveMessages);
 
-	expect(liveMessages.map(message => message.customType)).toEqual(["prewalk-continue"]);
-	expect(laneRun.state.messages.map(message => message.customType)).toEqual(["prewalk-continue", undefined]);
-	expect(laneRun.steeringQueue.filter(message => message.customType === "prewalk-plan")).toHaveLength(0);
-	expect(laneRun.steeringQueue.filter(message => message.customType === "prewalk-checklist")).toHaveLength(1);
+	expect(liveMessages.map((message) => message.customType)).toEqual(["prewalk-continue"]);
+	expect(laneRun.state.messages.map((message) => message.customType)).toEqual(["prewalk-continue", undefined]);
+	expect(laneRun.steeringQueue.filter((message) => message.customType === "prewalk-plan")).toHaveLength(0);
+	expect(laneRun.steeringQueue.filter((message) => message.customType === "prewalk-checklist")).toHaveLength(1);
 	expect(laneRun.commits).toHaveLength(1);
 });
 
@@ -366,13 +366,13 @@ test("a same-model switch is skipped with a notice and never retried", async () 
 	await laneRun.end([result("todo_write")]);
 	await laneRun.end([result("edit")]);
 	expect(laneRun.commits).toHaveLength(0);
-	const skips = laneRun.notices.filter(message => message.includes("already matches the active model"));
+	const skips = laneRun.notices.filter((message) => message.includes("already matches the active model"));
 	expect(skips).toHaveLength(1);
 	expect(customTypes(laneRun.steers)).not.toContain("prewalk-checklist");
 
 	await laneRun.end([result("edit")]);
 	expect(laneRun.commits).toHaveLength(0);
-	expect(laneRun.notices.filter(message => message.includes("already matches the active model"))).toHaveLength(1);
+	expect(laneRun.notices.filter((message) => message.includes("already matches the active model"))).toHaveLength(1);
 });
 
 test("a failing commit warns once, keeps the model, and never retries", async () => {
@@ -396,9 +396,7 @@ test("a missing executor warns and commits nothing", async () => {
 	const laneRun = harness({ resolveExecutor: async () => undefined });
 	await laneRun.end([result("todo_write")]);
 	await laneRun.end([result("edit")]);
-	expect(laneRun.warns).toEqual([
-		"lane_model_switch executor assignment is missing; keeping the current model",
-	]);
+	expect(laneRun.warns).toEqual(["lane_model_switch executor assignment is missing; keeping the current model"]);
 	expect(laneRun.commits).toHaveLength(0);
 	expect(customTypes(laneRun.steers)).not.toContain("prewalk-checklist");
 });
@@ -491,5 +489,7 @@ test("the same model at a different configured thinking level still switches to 
 	});
 	await laneRun.end([result("todo_write")]);
 	await laneRun.end([result("edit")]);
-	expect(laneRun.commits.map(commit => [commit.thinkingLevel, commit.marker.thinkingLevel])).toEqual([["high", "high"]]);
+	expect(laneRun.commits.map((commit) => [commit.thinkingLevel, commit.marker.thinkingLevel])).toEqual([
+		["high", "high"],
+	]);
 });

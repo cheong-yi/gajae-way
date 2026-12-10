@@ -644,7 +644,9 @@ test("FirstMate is one migration at schema 44 after upstream schema 43", async (
 			.all();
 		expect(added).toEqual([{ version: 44 }]);
 		const tables = after
-			.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'firstmate_%' ORDER BY name")
+			.query<{ name: string }, []>(
+				"SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'firstmate_%' ORDER BY name",
+			)
 			.all()
 			.map((row) => row.name);
 		after.close();
@@ -680,7 +682,9 @@ test("schema 45 adds images_json when migration 42 was recorded without it", asy
 			.query<{ name: string }, []>("PRAGMA table_info(inbound_messages)")
 			.all()
 			.map((column) => column.name);
-		const added = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 45").all();
+		const added = after
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 45")
+			.all();
 		after.close();
 		expect(columns).toContain("images_json");
 		expect(added).toEqual([{ version: 45 }]);
@@ -714,11 +718,15 @@ test("schema 46 rebuilds broker_operations when recorded schema 43 lacks session
 			DROP TABLE broker_operations;
 			ALTER TABLE broker_operations_old RENAME TO broker_operations;
 		`);
-		const recorded = raw.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 43").get();
+		const recorded = raw
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 43")
+			.get();
 		expect(recorded?.version).toBe(43);
-		expect(String(raw.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'broker_operations'").get()?.sql)).not.toContain(
-			"session.close_if_idle",
-		);
+		expect(
+			String(
+				raw.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'broker_operations'").get()?.sql,
+			),
+		).not.toContain("session.close_if_idle");
 		raw.close();
 
 		const upgraded = await Store.open(path);
@@ -726,7 +734,9 @@ test("schema 46 rebuilds broker_operations when recorded schema 43 lacks session
 		upgraded.close();
 
 		const after = new Database(path, { readonly: true });
-		const sql = String(after.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'broker_operations'").get()?.sql);
+		const sql = String(
+			after.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'broker_operations'").get()?.sql,
+		);
 		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 46").all();
 		after.close();
 		expect(sql).toContain("session.close_if_idle");

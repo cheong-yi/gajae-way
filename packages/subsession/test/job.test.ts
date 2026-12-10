@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+	abortJob,
 	appendAttempt,
 	applyReconciliation,
 	classifyWorkEvidence,
 	closeAttempt,
-	abortJob,
 	createLaneJobRecord,
 	type JobAttempt,
 	LANE_JOB_SCHEMA_VERSION,

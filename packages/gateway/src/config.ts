@@ -639,10 +639,7 @@ function parseWork(value: unknown): WorkLaneConfig {
 			(key) => key !== "maxLanes" && key !== "idleRetireMs" && key !== "allowNested" && key !== "prewalk",
 		)
 	)
-		throw new ConfigError(
-			"config_invalid",
-			"work may only contain maxLanes, idleRetireMs, allowNested, and prewalk",
-		);
+		throw new ConfigError("config_invalid", "work may only contain maxLanes, idleRetireMs, allowNested, and prewalk");
 	if (
 		input.maxLanes !== undefined &&
 		(!Number.isInteger(input.maxLanes) || (input.maxLanes as number) < 1 || (input.maxLanes as number) > 256)

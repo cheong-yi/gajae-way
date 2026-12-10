@@ -1064,23 +1064,21 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	const operationsSql =
-		(
-			host.database
-				.statement<{ sql: string | null }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'broker_operations'")
-				.get()?.sql ?? ""
-		);
+		host.database
+			.statement<{ sql: string | null }>(
+				"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'broker_operations'",
+			)
+			.get()?.sql ?? "";
 	if (current < 46 || (operationsSql !== "" && !operationsSql.includes("session.close_if_idle"))) {
 		// A database that recorded schema 43 before this body rebuilt broker_operations
 		// will not re-run that block. The version row does not prove the constraint.
 		host.withTransaction(() => {
 			const sql =
-				(
-					host.database
-						.statement<{ sql: string | null }>(
-							"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'broker_operations'",
-						)
-						.get()?.sql ?? ""
-				);
+				host.database
+					.statement<{ sql: string | null }>(
+						"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'broker_operations'",
+					)
+					.get()?.sql ?? "";
 			if (sql !== "" && !sql.includes("session.close_if_idle")) {
 				host.database.execute(`
 					CREATE TABLE broker_operations_v43 (

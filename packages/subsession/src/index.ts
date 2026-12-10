@@ -26,8 +26,8 @@ export {
 export {
 	type AwaitingChecks,
 	type AwaitingChecksInput,
-	acknowledgeHold,
 	abortJob,
+	acknowledgeHold,
 	appendAttempt,
 	applyReconciliation,
 	type ChecksSettlement,
