@@ -1,6 +1,7 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
@@ -12,7 +13,7 @@ import {
 	newOpRef,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
-import { LaneGovernor, laneJobIdentity, workSessionKey } from "../src/orchestrator/lane-governor";
+import { dirtyCheckout, LaneGovernor, laneJobIdentity, workSessionKey } from "../src/orchestrator/lane-governor";
 import { BrokerAuthorityError, type FirstmateAssignment, Store } from "../src/store";
 import type { WorkAttemptSettlement, WorkAttemptTerminalEvidence } from "../src/store/groups/work";
 import { initializeTestBrokerAuthority, ScriptedSessionPort } from "./session-port.fake";
@@ -1686,4 +1687,28 @@ test("#778: forceRetire retries after close failure without requiring full idle 
 	const binding2 = database.bindings.getSessionRecord(sessionKey);
 	if (!binding2) throw new Error("binding should still exist");
 	expect(binding2.epoch).toBe(1);
+});
+
+test("a directory that is no longer its own worktree root preserves nothing", async () => {
+	const base = await mkdtemp(join(tmpdir(), "dirty-checkout-"));
+	try {
+		// The repository is gone: a destroyed disposable repo leaves only its worktree directory.
+		const orphan = join(base, "wt-orphan");
+		await mkdir(orphan);
+		expect(await dirtyCheckout(orphan)).toBeUndefined();
+		execFileSync("git", ["init", "-q", base]);
+		const git = (...args: string[]) => execFileSync("git", ["-C", base, ...args]);
+		await writeFile(join(base, "NOTES.md"), "x\n");
+		git("-c", "user.email=a@b", "-c", "user.name=a", "add", "NOTES.md");
+		git("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init");
+		// A plain child of a live repository is not that repository's own worktree root.
+		expect(await dirtyCheckout(orphan)).toBeUndefined();
+		// The root itself still holds tracked changes, and a clean root is not dirty.
+		await writeFile(join(base, "NOTES.md"), "y\n");
+		expect(await dirtyCheckout(base)).toMatch(/^dirty checkout at /);
+		git("checkout", "--", "NOTES.md");
+		expect(await dirtyCheckout(base)).toBeUndefined();
+	} finally {
+		await rm(base, { recursive: true, force: true });
+	}
 });

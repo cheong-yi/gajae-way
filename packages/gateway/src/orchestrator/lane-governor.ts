@@ -1005,6 +1005,29 @@ function gjcSessionRuntimePath(path: string): boolean {
  */
 export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 	if (!existsSync(repo)) return undefined;
+	let root: string;
+	try {
+		root = realpathSync(repo);
+	} catch {
+		return undefined;
+	}
+	// A directory that is no longer its own worktree root preserves nothing git can see: the
+	// repository is gone, as when a destroyed disposable repo leaves its worktree directory
+	// behind. Holding there would keep the lane and its slot forever, because `git status`
+	// fails the same way every sweep.
+	try {
+		const probe = await runGit(["-C", repo, "rev-parse", "--show-toplevel"]);
+		if (probe.exitCode !== 0) return undefined;
+		let toplevel: string | undefined;
+		try {
+			toplevel = realpathSync(probe.stdout.trim());
+		} catch {
+			toplevel = undefined;
+		}
+		if (toplevel !== root) return undefined;
+	} catch (error) {
+		return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(diagnostic(error))}`;
+	}
 	let status: Awaited<ReturnType<typeof runGit>>;
 	try {
 		status = await runGit(["-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"]);
