@@ -150,6 +150,8 @@ export interface FirstmateChecksRed {
 
 const CHECKS_RED_PREFIX = "firstmate-checks-red/";
 const CHECKS_CORRECTION_PREFIX = "firstmate-checks-corrections/";
+/** One key per charged correction attempt, valued by its task, so only that attempt's slot returns. */
+const CHECKS_CORRECTION_CHARGE_PREFIX = "firstmate-checks-charge/";
 /**
  * A correction that prepares a fresh session. Recorded before its bind and updated with the bound
  * session, so a restart between the binding write and the attempt record still recognizes that
@@ -695,8 +697,21 @@ export class FirstmateStore {
 		return count;
 	}
 
-	recordChecksCorrection(taskId: string, count: number): void {
-		this.#core.metaSet(CHECKS_CORRECTION_PREFIX + taskId, String(count));
+	/** Spends one slot for `opRef`, the attempt that spends it; the receipt makes the refund exact. */
+	chargeChecksCorrection(taskId: string, opRef: string): void {
+		const spent = this.checksCorrections(taskId);
+		this.#core.metaSet(CHECKS_CORRECTION_PREFIX + taskId, String(spent + 1));
+		this.#core.metaSet(CHECKS_CORRECTION_CHARGE_PREFIX + opRef, taskId);
+	}
+	/** Returns the slot a refused send never used. A second settle of the same attempt refunds nothing. */
+	refundChecksCorrection(opRef: string): boolean {
+		const key = CHECKS_CORRECTION_CHARGE_PREFIX + opRef;
+		const taskId = this.#core.metaGet(key);
+		if (taskId === undefined) return false;
+		this.#core.metaDelete(key);
+		const spent = this.checksCorrections(taskId);
+		if (spent > 0) this.#core.metaSet(CHECKS_CORRECTION_PREFIX + taskId, String(spent - 1));
+		return true;
 	}
 
 	pendingCorrection(taskId: string): FirstmatePendingCorrection | undefined {
@@ -834,6 +849,12 @@ export class FirstmateStore {
 		return attempt;
 	}
 
+	/** A settled attempt whose terminal proves the send never reached the session. */
+	#neverSubmitted(opRef: string): boolean {
+		const runtime = this.#work.workAttemptGet(opRef);
+		return runtime !== undefined && workAttemptNeverSubmitted(runtime);
+	}
+
 	/** All immutable preparations, including uncertain and superseded attempts. */
 	attemptsForTask(taskId: string): readonly FirstmateAttempt[] {
 		const rows = this.#db
@@ -861,6 +882,8 @@ export class FirstmateStore {
 			.all(taskId) as { op_ref: string }[];
 		let match: FirstmateAttempt | undefined;
 		for (const row of rows) {
+			// A refused send never reached the session: it owns no message identity, so the retry is new.
+			if (this.#neverSubmitted(row.op_ref)) continue;
 			const attempt = this.attempt(row.op_ref)!;
 			const persisted = attempt.cause;
 			if (persisted.kind !== "correction" || persisted.messageId !== cause.messageId) continue;
@@ -992,7 +1015,11 @@ export class FirstmateStore {
 				"assignment_already_attempted",
 			);
 		} else {
-			const prior = record.attempts.at(-2);
+			// A correction whose send was definitively refused reached no session: it owns no lineage,
+			// so the attempt it answers stays the predecessor and the refused one only holds its ordinal.
+			const lineage = record.attempts.slice(0, -1);
+			const anchorIndex = lineage.findLastIndex((attempt) => !this.#neverSubmitted(attempt.opRef));
+			const prior = anchorIndex < 0 ? undefined : lineage[anchorIndex];
 			const previous = this.attempt(cause.priorOpRef);
 			firstmateAssert(assigned && this.initial(assignment.taskId), "initial_attribution_missing");
 			firstmateAssert(
@@ -1000,9 +1027,7 @@ export class FirstmateStore {
 				"retry_lineage_mismatch",
 			);
 			firstmateAssert(
-				previous.jobId === runtime.jobId &&
-					previous.sessionId === prior.sessionId &&
-					previous.ordinal === record.attempts.length - 2,
+				previous.jobId === runtime.jobId && previous.sessionId === prior.sessionId && previous.ordinal === anchorIndex,
 				"retry_attempt_mismatch",
 			);
 			// FirstMate no longer prepares a checks-driven attempt; only a correction continues a task.
@@ -1011,11 +1036,13 @@ export class FirstmateStore {
 				firstmateAssert(!this.correction(assignment.taskId, cause, text), "correction_already_attempted");
 				const nativeJson = this.#work.laneJobJson(runtime.jobId);
 				const native = nativeJson === undefined ? undefined : parseLaneJobRecord(nativeJson);
+				const refused = native === undefined ? 0 : native.attempts.length - anchorIndex - 1;
 				const priorRuntime = this.#work.workAttemptGet(cause.priorOpRef);
 				firstmateAssert(
-					(native?.state === "done" || native?.state === "attempt_ended") &&
+					(native?.state === "done" ||
+						native?.state === "attempt_ended" ||
+						(native?.state === "awaiting_operator" && refused > 0)) &&
 						native.awaitingChecks === undefined &&
-						native.attempts.at(-1)?.opRef === cause.priorOpRef &&
 						native.attempts.every((attempt) => attempt.endedAt !== undefined) &&
 						prior.endState === "completed" &&
 						JSON.stringify(native.attempts) === JSON.stringify(record.attempts.slice(0, -1)) &&
@@ -1061,7 +1088,7 @@ export class FirstmateStore {
 					"correction_predecessor_mismatch",
 				);
 			}
-			ordinal = previous.ordinal + 1;
+			ordinal = record.attempts.length - 1;
 		}
 		if (!assigned) {
 			this.#db
@@ -1391,6 +1418,18 @@ export function workAttemptReportId(instanceId: string, jobId: string, opRef: st
 
 export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 	return runtime.sendPhase === "accepted" || runtime.output.proof !== null || runtime.output.knownSilence !== null;
+}
+
+/**
+ * A definitive refusal or a proven loss: the send never reached the session. Such an attempt
+ * spends no check-driven slot, owns no message identity and blocks no later correction.
+ */
+export function workAttemptNeverSubmitted(runtime: WorkAttemptRuntime): boolean {
+	return (
+		runtime.settledAt !== null &&
+		!workAccepted(runtime) &&
+		(runtime.terminal?.reasonCode === "send_rejected" || runtime.terminal?.reasonCode === "send_undelivered")
+	);
 }
 
 const WORK_REASON_CODES = new Set([
@@ -2091,6 +2130,8 @@ export class WorkGroup {
 		if (!this.#workCas(tx, current, next)) return undefined;
 		this.#journal.record(tx, "attempt", opRef, "attempt_settled");
 		this.#workPutHistory(tx, next, record);
+		// A send that never reached its session returns the check-driven slot it reserved.
+		if (workAttemptNeverSubmitted(next)) this.firstmate.refundChecksCorrection(opRef);
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);
 		if (next.decision === "reported" && admission?.kind === "lane")
 			this.#putLaneReport(tx, admission.report, next.settledAt!);

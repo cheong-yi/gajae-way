@@ -4046,6 +4046,143 @@ test("FirstMate check-driven corrections stop at the hard bound", async () => {
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(2);
 });
 
+/** Red checks on the original attempt, settled and answerable by one check-driven correction. */
+async function redChecksFixture(prNumber: number) {
+	const checks = scriptedChecks({ prNumber, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const original = await startWorker(f);
+	await settleFirstmateSetup(f, original.opRef);
+	checks.set({ prNumber, status: "red", failingChecks: ["parser-test"] });
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	return { f, original, checks };
+}
+
+/** One correction whose send the session definitively refuses as busy, settled. */
+async function refuseCorrectionBusy(
+	f: Awaited<ReturnType<typeof firstmateFixture>>,
+	input: WorkFirstmateCorrectionParams,
+	callerSessionId?: string,
+) {
+	const send = f.port.send;
+	f.port.send = async () => {
+		throw new GjcCliError("refused", 0, "", { code: "busy" });
+	};
+	try {
+		await expect(f.manager.startFirstmateCorrection(input, callerSessionId)).rejects.toMatchObject({
+			detail: { reasonCode: "send_rejected", cause: "busy" },
+		});
+	} finally {
+		f.port.send = send;
+	}
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
+}
+
+test("a correction whose send is refused busy spends no bound and leaves the red cycle correctable", async () => {
+	const { f, original } = await redChecksFixture(616);
+	await refuseCorrectionBusy(f, correctionInput(f, original.opRef, "correction-one"));
+	// The refused attempt stays on record as failed; it was never submitted.
+	expect(f.job().attempts).toHaveLength(2);
+	expect(f.job().attempts[1]?.endState).toBe("failed");
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.checksRed(f.assignment.taskId)?.opRef).toBe(original.opRef);
+	const sends = f.port.sends.length;
+	const retry = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-two"));
+	if (!retry.started) throw new Error("the correction was refused after a busy send");
+	expect(retry.sessionId).toBe(original.sessionId);
+	expect(f.port.sends).toHaveLength(sends + 1);
+	expect(f.owner.attempt(retry.opRef)).toMatchObject({
+		ordinal: 2,
+		cause: { kind: "correction", priorOpRef: original.opRef },
+	});
+	// The accepted correction is the only one charged, and it answers the red cycle.
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
+	const replay = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-two"));
+	expect(replay).toMatchObject({ started: true, opRef: retry.opRef });
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.port.sends).toHaveLength(sends + 1);
+});
+
+test("the pane retries a busy-refused correction with the same red report id", async () => {
+	const checks = scriptedChecks({ prNumber: 617, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const original = await startWorker(f);
+	await settleFirstmateSetup(f, original.opRef);
+	const cycle = f.job().awaitingChecks!;
+	checks.set({ prNumber: 617, status: "red", failingChecks: ["parser-test"] });
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	const reportRef = `firstmate-checks-${createHash("sha256").update(`${f.assignment.taskId}\0${original.opRef}\0${cycle.since}\0${cycle.headSha}`).digest("hex")}`;
+	const reportId = workAttemptReportId(f.db.instanceId, f.job().jobId, reportRef);
+	const pane = paneSessionId(f);
+	const input = { ...correctionInput(f, original.opRef), messageId: reportId };
+	await refuseCorrectionBusy(f, input, pane);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	// The red report is the pane's only authority, so the same request must be admitted again.
+	const retry = await f.manager.startFirstmateCorrection(input, pane);
+	if (!retry.started) throw new Error("the pane's retry was refused after a busy send");
+	expect(f.job().attempts).toHaveLength(3);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
+	// Once accepted, the request is exactly-once again.
+	const replay = await f.manager.startFirstmateCorrection(input, pane);
+	expect(replay).toMatchObject({ started: true, opRef: retry.opRef });
+	expect(f.job().attempts).toHaveLength(3);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+});
+
+test("busy-refused corrections do not widen the hard bound", async () => {
+	const { f, original } = await redChecksFixture(618);
+	await refuseCorrectionBusy(f, correctionInput(f, original.opRef, "refused-one"));
+	await refuseCorrectionBusy(f, correctionInput(f, original.opRef, "refused-two"));
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	const first = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-one"));
+	if (!first.started) throw new Error("unexpected hold");
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	f.port.complete(first.opRef, "fixed once");
+	await until(() => f.job().state === "awaiting_checks");
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	await refuseCorrectionBusy(f, correctionInput(f, first.opRef, "refused-three"));
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	const second = await f.manager.startFirstmateCorrection(correctionInput(f, first.opRef, "correction-two"));
+	if (!second.started) throw new Error("unexpected hold");
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(2);
+	f.port.complete(second.opRef, "fixed twice");
+	await until(() => f.job().state === "awaiting_checks");
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	const sends = f.port.sends.length;
+	await expect(
+		f.manager.startFirstmateCorrection(correctionInput(f, second.opRef, "correction-three")),
+	).rejects.toMatchObject({ detail: { reason: "checks_correction_bound" } });
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(2);
+});
+
+test("a correction whose send acceptance is unproven keeps its slot and is never replayed", async () => {
+	const { f, original } = await redChecksFixture(619);
+	const send = f.port.send;
+	f.port.send = async () => {
+		throw new Error("connection reset");
+	};
+	const input = correctionInput(f, original.opRef, "correction-one");
+	try {
+		await expect(f.manager.startFirstmateCorrection(input)).rejects.toMatchObject({
+			detail: { reasonCode: "send_acceptance_uncertain" },
+		});
+	} finally {
+		f.port.send = send;
+	}
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	const sends = f.port.sends.length;
+	expect(await f.manager.startFirstmateCorrection(input)).toMatchObject({ started: false, held: true });
+	await expect(
+		f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-two")),
+	).rejects.toMatchObject({ detail: { reason: "correction_predecessor_not_settled" } });
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.job().attempts).toHaveLength(2);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+});
+
 test("a correction whose bind never finishes spends no bound", async () => {
 	const checks = scriptedChecks({ prNumber: 614, status: "pending", failingChecks: [] });
 	const f = await firstmateFixture({ checkStatusClient: checks.client });

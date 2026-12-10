@@ -90,6 +90,7 @@ import {
 	workAssert,
 	workAttemptDeliveryId,
 	workAttemptEndState,
+	workAttemptNeverSubmitted,
 	workAttemptReportId,
 } from "../store/groups/work";
 import type { WriteTx } from "../store/tx";
@@ -537,7 +538,7 @@ export class WorkLaneManager {
 			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
 			const bindingMatches = binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch;
 			this.#db.work.workAttemptPrepare(tx, runtime, record, runtime.mode === "historical" || bindingMatches, firstmate);
-			this.#chargeChecksCorrection(firstmate);
+			this.#chargeChecksCorrection(firstmate, runtime.opRef);
 			if (runtime.successorOf) {
 				const source = this.#job(runtime.successorOf.name, true)!;
 				this.#putJob(
@@ -2433,18 +2434,31 @@ export class WorkLaneManager {
 		const red = this.#db.work.firstmate.checksRed(taskId);
 		return red !== undefined && red.opRef === priorOpRef;
 	}
+	/** A settled attempt whose terminal proves the send never reached the session. */
+	#neverSubmitted(opRef: string): boolean {
+		const runtime = this.#db.work.workAttemptGet(opRef);
+		return runtime !== undefined && workAttemptNeverSubmitted(runtime);
+	}
+	/** The trailing attempts a session refused outright: they never reached it. */
+	#refusedTail(job: LaneJobRecord): readonly LaneJobRecord["attempts"][number][] {
+		const attempts = job.attempts;
+		let index = attempts.length;
+		while (index > 0 && this.#neverSubmitted(attempts[index - 1]!.opRef)) index--;
+		return attempts.slice(index);
+	}
 	/**
 	 * Spends the slot in the transaction that durably records the attempt, after its bind. A bind
-	 * or directive-read failure therefore spends nothing, and no reservation needs a refund.
+	 * or directive-read failure therefore spends nothing. A send the session then refuses outright
+	 * never reached it either, so the settle returns this attempt's own charge.
 	 */
-	#chargeChecksCorrection(firstmate: FirstmatePrepare | undefined): void {
+	#chargeChecksCorrection(firstmate: FirstmatePrepare | undefined, opRef: string): void {
 		if (!firstmate || firstmate.cause.kind !== "correction") return;
 		const { taskId } = firstmate.assignment;
 		if (!this.#isChecksCorrection(taskId, firstmate.cause.priorOpRef)) return;
 		const owner = this.#db.work.firstmate;
 		const spent = owner.checksCorrections(taskId);
 		firstmateAssert(spent < AWAITING_CHECKS_RETRY_LIMIT, "checks_correction_bound");
-		owner.recordChecksCorrection(taskId, spent + 1);
+		owner.chargeChecksCorrection(taskId, opRef);
 	}
 	/**
 	 * Every correction admission fact that does not need the broker, checked before any bind.
@@ -2464,19 +2478,25 @@ export class WorkLaneManager {
 		// A recorded release, pending or done, admits no fresh work; refuse it before any bind.
 		firstmateAssert(!this.#db.work.firstmate.releaseRecorded(assignment.taskId), "task_release_pending_or_completed");
 		const job = this.#job(assignment.name);
-		const tail = job?.attempts.at(-1);
+		// A correction the session refused outright never reached it, so it holds its ordinal but no
+		// lineage: the attempt it answers stays the predecessor, and no later correction is closed.
+		const refused = job === undefined ? [] : this.#refusedTail(job);
+		const anchor = job === undefined ? -1 : job.attempts.length - refused.length - 1;
+		const tail = anchor < 0 ? undefined : job!.attempts[anchor];
 		const prior = this.#db.work.firstmate.attempt(cause.priorOpRef);
 		const runtime = this.#db.work.workAttemptGet(cause.priorOpRef);
 		firstmateAssert(
 			job &&
-				(job.state === "done" || job.state === "attempt_ended") &&
+				(job.state === "done" ||
+					job.state === "attempt_ended" ||
+					(job.state === "awaiting_operator" && refused.length > 0)) &&
 				job.awaitingChecks === undefined &&
 				job.attempts.every((attempt) => attempt.endedAt !== undefined) &&
 				tail?.opRef === cause.priorOpRef &&
 				tail.endState === "completed" &&
 				prior?.taskId === assignment.taskId &&
 				prior.jobId === job.jobId &&
-				prior.ordinal === job.attempts.length - 1 &&
+				prior.ordinal === anchor &&
 				runtime &&
 				runtime.jobId === job.jobId &&
 				hasAcceptanceEvidence(runtime) &&
@@ -2507,11 +2527,16 @@ export class WorkLaneManager {
 			pending.epoch > prior.epoch &&
 			(pending.sessionId === "" || pending.sessionId === binding.sessionId);
 		const own = inMemory || durable;
+		// A refused correction may have bound the fresh session it never used; the retry resumes it.
+		const unused = refused.at(-1);
+		const adopted = unused !== undefined && binding?.sessionId === unused.sessionId;
 		firstmateAssert(
 			runtime.sessionKey === sessionKey &&
-				(released || own || (binding?.sessionId === prior.sessionId && binding.epoch === prior.epoch)),
+				(released || own || adopted || (binding?.sessionId === prior.sessionId && binding.epoch === prior.epoch)),
 			"correction_session_changed",
 		);
+		if (adopted && unused !== undefined && binding !== undefined)
+			return { sessionId: unused.sessionId, epoch: binding.epoch };
 		return released || own ? undefined : { sessionId: prior.sessionId, epoch: prior.epoch };
 	}
 	/**
@@ -3045,7 +3070,11 @@ export class WorkLaneManager {
 				reason: "the job was aborted by an operator; it is not resumed",
 			};
 		if (job && (job.state === "awaiting_operator" || job.state === "stalled")) {
-			if (!input.resume)
+			// A correction held only by sends the session refused has nothing to reconcile: the
+			// predecessor it continues is settled, so the retry needs no operator resume.
+			const refused =
+				correction !== undefined && job.state === "awaiting_operator" && this.#refusedTail(job).length > 0;
+			if (!input.resume && !refused)
 				return {
 					started: false,
 					held: true,
@@ -3053,7 +3082,11 @@ export class WorkLaneManager {
 					state: job.state,
 					reason: `the job is ${job.state}; reconcile, then resume explicitly`,
 				};
-			job = acknowledgeHold({ record: job, note: "operator resumed the work lane", at: this.#at() });
+			// Clearing the hold leaves no note here: the refusal already names itself in the trail,
+			// and correction history must equal the settled history it continues.
+			job = refused
+				? Object.freeze({ ...job, state: "attempt_ended" as const })
+				: acknowledgeHold({ record: job, note: "operator resumed the work lane", at: this.#at() });
 		}
 		let createdWorktree: CreatedRepoWorktree | undefined;
 		if (!job) {
