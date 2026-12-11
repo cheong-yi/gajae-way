@@ -990,6 +990,9 @@ export class GlobalGjcClient {
 				const i = this.#queue.indexOf(entry);
 				if (i >= 0) this.#queue.splice(i, 1);
 			}
+			// stop() wakes every waiter. One that requeued here would hold its caller
+			// until the queue deadline on a client that will never free a slot for it.
+			if (this.#stopped) this.#unavailable("client stopped");
 			// Local pool congestion is a per-call failure, never broker evidence:
 			// reporting it as an outage failed every other caller while the broker
 			// itself was healthy (#675).

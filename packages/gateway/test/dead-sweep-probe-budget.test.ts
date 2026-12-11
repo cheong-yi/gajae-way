@@ -210,3 +210,74 @@ test("a command with its own queue budget gets its whole timeout once it holds a
 	expect(executionBudgets).toEqual([10_000]);
 	await Promise.all(commands);
 });
+
+test("a dead lane is retired when the proof after a rejected close waits in a full pool for longer than the probe timeout", async () => {
+	const f = await fixture(async () => session(false));
+	jest.useFakeTimers();
+	let commands: Array<Promise<CliResult>> = [];
+	// The pool fills while the close is in flight, so only the proof after the rejected close queues.
+	let closeRejected = false;
+	f.port.close = async (input) => {
+		f.port.closes.push(input);
+		commands = await f.fill();
+		closeRejected = true;
+		throw new Error("close rejected");
+	};
+	const sweep = f.governor.retireAllDead();
+	while (!closeRejected) await settle();
+	await settle();
+	expect(f.probes()).toBe(2);
+	expect(f.port.closes.map((close) => close.sessionId)).toEqual([SESSION_ID]);
+	jest.advanceTimersByTime(PROBE_TIMEOUT_MS + 1_000);
+	await settle();
+	// Still queued: the third proof has not been asked, and nothing was decided.
+	expect(f.probes()).toBe(2);
+	expect(f.bound()).toBe(SESSION_ID);
+
+	f.release();
+	expect(await sweep).toEqual({ count: 1, names: ["a"] });
+	expect(f.probes()).toBe(3);
+	expect(f.bound()).toBe("");
+	await Promise.all(commands);
+});
+
+test("stop rejects a command waiting for a slot while every slot is still held", async () => {
+	const held: Array<() => void> = [];
+	gjc = new GlobalGjcClient({
+		executable: "/fake/nondefault/bin/gjc",
+		agentDir: "/fake/global/agent",
+		maxPoolSize: POOL_SIZE,
+		command: async () => {
+			await new Promise<void>((resolve) => held.push(resolve));
+			return ok({ sessions: [] });
+		},
+		discovery: async () => undefined,
+		healthProbe: async () => true,
+		log: () => {},
+	});
+	jest.useFakeTimers();
+	const commands = Array.from({ length: POOL_SIZE }, () =>
+		gjc!.cli(["sdk", "session", "list"], { timeoutMs: 10 * 60_000 }),
+	);
+	await settle();
+	expect(held).toHaveLength(POOL_SIZE);
+	let outcome: "pending" | "resolved" | "rejected" = "pending";
+	const waiter = gjc.cli(["sdk", "session", "inspect", SESSION_ID], { timeoutMs: 10_000, queueTimeoutMs: 60_000 });
+	void waiter.then(
+		() => {
+			outcome = "resolved";
+		},
+		() => {
+			outcome = "rejected";
+		},
+	);
+	await settle();
+	await gjc.stop();
+	await settle();
+	// No timer has advanced: the waiter must end on the stop, not on its queue budget.
+	expect<string>(outcome).toBe("rejected");
+	await expect(waiter).rejects.not.toBeInstanceOf(GjcCommandQueueTimeoutError);
+	expect(held).toHaveLength(POOL_SIZE);
+	for (const resolve of held.splice(0)) resolve();
+	await Promise.allSettled(commands);
+});

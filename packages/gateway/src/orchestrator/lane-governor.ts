@@ -548,10 +548,15 @@ export class LaneGovernor {
 			// OR the session must be live but idle with an open attempt (operator abandonment).
 			const liveness = await this.#safeLiveness(lane.sessionId, repo, probeQueueMs);
 			// A dead-session sweep nominated one bound session on a snapshot taken outside this lock.
-			// Re-prove it here: the same session, still not held for its owner.
+			// Re-prove it here: the same session, dead or disowned on this fresh proof, still not held
+			// for its owner. The sweep never takes the operator-abandonment path below.
 			if (nominated) {
 				if (lane.sessionId !== nominated.sessionId)
 					return { retired: false, sessionKey, reason: `lane was rebound to ${lane.sessionId} since it was selected` };
+				if (liveness.live !== false && !liveness.disowned) {
+					this.#log(`lane_force_retire_rejected name=${name} session=${lane.sessionId} reason=session_not_proven_dead`);
+					return { retired: false, sessionKey, reason: "session is not proven dead or disowned" };
+				}
 				if (this.#doneHeld(lane, liveness))
 					return { retired: false, sessionKey, reason: "done lane is held for its owner" };
 			}
@@ -703,7 +708,7 @@ export class LaneGovernor {
 				this.#log(`lane_close_failed name=${name} session=${lane.sessionId} detail=${detail} action=force_close`);
 				// On close failure, do a fresh liveness check before proceeding with rotateEpoch.
 				// Only proceed if we can confirm the host is dead/disowned; otherwise preserve the binding.
-				const closeFailureLiveness = await this.#safeLiveness(lane.sessionId, repo);
+				const closeFailureLiveness = await this.#safeLiveness(lane.sessionId, repo, probeQueueMs);
 				if (closeFailureLiveness.live !== false && !closeFailureLiveness.disowned) {
 					// Host may still be live or liveness is unknown; must not rotate epoch without confirmation it is dead/disowned.
 					return { retired: false, sessionKey, reason: `session close failed: ${detail}` };
@@ -766,7 +771,7 @@ export class LaneGovernor {
 				}
 				repo = process.cwd();
 			}
-			// Both this probe and the proof forceRetire repeats get the sweep's own queue budget.
+			// This probe and each proof forceRetire repeats get the sweep's own queue budget.
 			const liveness = await this.#safeLiveness(lane.sessionId, repo, DEAD_SWEEP_PROBE_QUEUE_MS);
 			if (liveness.live !== false && !liveness.disowned) continue; // Session is still live
 			if (this.#doneHeld(lane, liveness)) continue;
