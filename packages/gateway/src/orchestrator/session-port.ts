@@ -135,7 +135,12 @@ export interface SessionPort {
 	promptRefusal?(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
-	liveness?(input: { sessionId: string; repo: string }): Promise<SessionLiveness>;
+	/**
+	 * `queueTimeoutMs` gives the probe its own wait for a command slot, so its
+	 * timeout starts when it gets the slot. A probe that outlasts either limit
+	 * reads as unknown, never as dead.
+	 */
+	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
 	 * is not flagged `ambiguous` (competing unresolved authority roots), carries a
@@ -1163,7 +1168,7 @@ export class BrokerSessionPort implements SessionPort {
 	 * External probes keep transient failures unknown; resume/readiness use the
 	 * strict helper so broker outages remain retryable.
 	 */
-	async liveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
+	async liveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
 		try {
 			return await this.#readLiveness(input);
 		} catch (error) {
@@ -1173,9 +1178,12 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */
-	async #readLiveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
+	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
 		this.#assertOwned(input);
-		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], { timeoutMs: 10_000 });
+		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], {
+			timeoutMs: 10_000,
+			queueTimeoutMs: input.queueTimeoutMs,
+		});
 		const envelope = JSON.parse(result.stdout) as {
 			ok?: unknown;
 			result?: {

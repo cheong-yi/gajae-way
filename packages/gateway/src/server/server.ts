@@ -188,6 +188,7 @@ import {
 	watchRegistrationId,
 	watchWakeMessageId,
 } from "./handoff";
+import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
 import {
 	applyModelCommand,
@@ -198,7 +199,6 @@ import {
 } from "./model-command";
 import { checkOutboundFile, deterministicFileDeliveryId } from "./outbound-files";
 import { type PanelResponseKind, PermissionPanels } from "./permission-panels";
-import { runReconcileSweeps } from "./reconcile-sweeps";
 import { RestartNotices, restartNoticeText } from "./restart-notice";
 import { composeSpeakerLabel, composeTurnHeader } from "./speaker";
 
@@ -1362,27 +1362,33 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
+	// The persona sweep and the lane sweep are independent: each skips a tick only
+	// while its own previous run is unsettled, so a slow one never holds the other.
+	const personaReconcile = skipWhileInFlight(
+		async () => {
+			await personaSessions.recover();
+			await personaSessions.sweepIdleHosts();
+			await sweepIdleSessions(runtime, options.database);
+		},
+		() => console.error("persona recovery sweep skipped: the previous one is still running"),
+	);
+	const laneReconcile = skipWhileInFlight(
+		async () => {
+			await work.recover();
+			await lanes.sweep();
+			await work.sweepFirstmate();
+			// Also release dead/disowned lanes via reconciliation
+			await lanes.retireAllDead();
+		},
+		() => console.error("lane recovery/sweep skipped: the previous one is still running"),
+	);
 	const reconcileTimer = setInterval(() => {
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
-		void runReconcileSweeps(
-			{
-				persona: async () => {
-					await personaSessions.recover();
-					await personaSessions.sweepIdleHosts();
-					await sweepIdleSessions(runtime, options.database);
-				},
-				lanes: async () => {
-					await work.recover();
-					await lanes.sweep();
-					await work.sweepFirstmate();
-				},
-				// Also release dead/disowned lanes via reconciliation
-				retireDead: async () => await lanes.retireAllDead(),
-				log: (line) => console.error(line),
-			},
-			diagnostic,
+		void personaReconcile().catch((error: unknown) =>
+			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
 		);
+		void laneReconcile().catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
 	}, 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {
