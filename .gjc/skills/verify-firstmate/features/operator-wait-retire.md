@@ -30,7 +30,7 @@ Steps:
 - **Park a lane.** Start one lane in a conversation of the test home and let its attempt end in a park. Record `gajaeway work status <name>` and its `state`.
 - **Sweep.** Leave the lane past the limit, or run the sweep by restarting the test gateway. Read the log for `lane_retired name=<name> … reason=operator_wait_expired`.
 - **Job.** `gajaeway work status <name>` reports `aborted`, and the job JSON shows the escalation `lane retired while awaiting_operator: operator wait expired after the idle limit (60000ms)`.
-- **Report.** The conversation that started the lane receives one message beginning `[lane <name>] retired: operator wait expired after the idle limit (job was awaiting_operator)` with `worktree=`, `branch=` and `head=` lines. A second sweep adds no second report.
+- **Report.** The conversation that started the lane receives one message beginning `[lane <name>] retired: operator wait expired after the idle limit (job was awaiting_operator)` with `worktree=`, `branch=` and `head=` lines. `head=` equals `git -C <worktree> rev-parse HEAD`. A second sweep adds no second report.
 - **Worktree.** The worktree directory and its branch still exist, and no cleanup ran.
 - **Stranded retire.** On a lane whose binding is gone but whose job is still parked, run `gajaeway work retire <name>`. It reports `retired: true` with `sessionId: ""`, the job is `aborted` with `operator retired the lane`, and one report is admitted. A second call answers `no bound lane for that name; its job is already aborted`, not the old bare message.
 - **Evidence.** Save the status output, the gateway log lines and the parent's report. The worker JSONL stays under `$TEST_HOME/broker/agent/sessions/`.
@@ -43,6 +43,10 @@ Build `432b3574e` (gateway sha256 `ebaab40f45fedb39bc9ab772b3160c3320d08c1ee409d
 
 - A FirstMate-mapped lane is never retired by this sweep. Its owner path (abandon or release) still owns it, and `work retire` answers `firstmate_scoped_release_required`. Approval rules are unchanged.
 - An attempt that is still open is never nominated, and a close refused while the session is busy leaves the lane bound for a later sweep. There is no forced fallback.
-- A plain `work retire` of a bound lane still deletes a runtime-created worktree, as before. The report then says `worktree=<path> (removed)`. The sweep keeps it.
+- A plain `work retire` of a bound lane whose job is parked keeps the worktree and branch, the same as the sweep. A plain `work retire` of a bound lane whose job is not parked still deletes a runtime-created worktree, and sends no retirement report.
+- The parent is the one recorded by the latest attempt that named a parent. A lane parked on a continuation or a wake still reports to the conversation or lane that started it.
+- `head=` is the checkout's HEAD read at retirement. When the checkout cannot be read the line is `head=unreadable (last recorded <sha>)`.
+- A parent lane that cannot take the report, with no root conversation behind it, gets none. The job's escalation then ends `parent report undeliverable: work lane <parent>` and the log has `lane_retire_report_undeliverable`.
+- `work start` on the retired name answers `the job was aborted and is not resumed (<the job's last escalation>)`.
 - The retired row keeps `work/task/<name>` unbound. That shape is healthy only because the job is now `aborted`; a crash-left unbound row with a parked job still gates as `stale_session_identity`.
 - A lane stranded by a build older than this rule is not picked up by the sweep, because it has no bound lane. Use `work retire` for it.

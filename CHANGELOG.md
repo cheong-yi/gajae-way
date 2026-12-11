@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Fixes
-- **gateway**: Retiring a lane that sits past `work.idleRetireMs` while parked for its operator (`awaiting_operator` or `stalled`) now ends the job `aborted` with the reason, frees the slot, and sends the parent one report naming the worktree, branch and head. The worktree, branch and assignment are kept. `work retire <name>` finishes a job a lane retirement already left parked, through the same terminal write. FirstMate-mapped lanes keep their owner path.
+- **gateway**: Retiring a lane that sits past `work.idleRetireMs` while parked for its operator (`awaiting_operator` or `stalled`) now ends the job `aborted` with the reason, frees the slot, and sends the parent one report naming the worktree, branch and head. The worktree, branch and assignment are kept. `work retire <name>` finishes a job a lane retirement already left parked, through the same terminal write, and keeps the worktree of a bound parked lane too. The report goes to the parent that started the lane even when the lane parked on a continuation, names the checkout's real HEAD, and records `parent report undeliverable` on the job when a parent lane cannot take it. A FirstMate parent that consumed a child's retirement report can be released. FirstMate-mapped lanes keep their owner path.
 
 ## [0.5.2] - 2026-11-23
 

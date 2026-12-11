@@ -100,6 +100,7 @@ import { paneClosed, paneDeliveryGuard, readChildPane, readLanePane } from "./fi
 import { GIT_COMMAND_TIMEOUT_MS, runGit, stripGitNewline } from "./git-command";
 import {
 	dirtyCheckout,
+	type HeldLaneReporter,
 	type HeldLaneRetireReason,
 	type LaneForceRetireReason,
 	type LaneGovernor,
@@ -483,8 +484,8 @@ export class WorkLaneManager {
 		options.lanes.setForceRetireSettlement((name, opRef, reason, endedAt) =>
 			this.settleForceRetiredAttempt(name, opRef, reason, endedAt),
 		);
-		options.lanes.setHeldLaneReporter((tx, name, job, parkedState, reason, at, worktreeRemoved) =>
-			this.#admitHeldLaneReport(tx, name, job, parkedState, reason, at, worktreeRemoved),
+		options.lanes.setHeldLaneReporter((tx, name, job, parkedState, reason, at, head) =>
+			this.#admitHeldLaneReport(tx, name, job, parkedState, reason, at, head),
 		);
 	}
 	#now(): number {
@@ -738,7 +739,7 @@ export class WorkLaneManager {
 				);
 				// Admission is already durable. Never await another lane's lock from
 				// this synchronous callback under the retiring lane's mutation lock.
-				void this.#dispatchChecksEffects(effects).catch((error: unknown) => {
+				void this.#dispatchParentReport(effects).catch((error: unknown) => {
 					console.error(`checks_report_dispatch_failed jobId=${record.jobId} reason=${failureReason(error)}`);
 				});
 			}
@@ -1699,10 +1700,13 @@ export class WorkLaneManager {
 			else if (runtime.decision === "fallback") delivery(runtime.deliveryId, runtime.opRef, parent.originKey);
 		}
 		for (const report of this.#db.work.laneReportsByParent(assignment.name)) {
-			const child = this.#db.work.workAttemptGet(report.child_op_ref);
+			// An attempt's outcome report names that attempt. A retirement report is a lane event with
+			// its own identity; its source is the attempt that owns the child's reports.
+			const own = this.#db.work.workAttemptGet(report.child_op_ref);
+			const child = own ?? this.#heldRetirementSource(report);
 			if (
 				!child ||
-				child.reportId !== report.report_id ||
+				(own && own.reportId !== report.report_id) ||
 				child.parent?.kind !== "lane" ||
 				child.parent.name !== assignment.name ||
 				child.sessionKey !== workSessionKey(report.child_name)
@@ -1711,7 +1715,11 @@ export class WorkLaneManager {
 				continue;
 			}
 			if (report.state === "fallback" && child.parent.root)
-				delivery(child.deliveryId, child.opRef, child.parent.root.originKey);
+				delivery(
+					own?.deliveryId ?? workAttemptDeliveryId(this.#db.instanceId, child.jobId, report.child_op_ref),
+					report.child_op_ref,
+					child.parent.root.originKey,
+				);
 			else if (report.state !== "consumed") hold(report.report_id, `lane_report_${report.state}`);
 			else if (
 				!report.claim_ref ||
@@ -3075,7 +3083,7 @@ export class WorkLaneManager {
 				held: true,
 				jobId,
 				state: job.state,
-				reason: "the job was aborted by an operator; it is not resumed",
+				reason: `the job was aborted and is not resumed${job.escalations.length > 0 ? ` (${job.escalations.at(-1)})` : ""}`,
 			};
 		if (job && (job.state === "awaiting_operator" || job.state === "stalled")) {
 			// A correction held only by sends the session refused has nothing to reconcile: the
@@ -4804,9 +4812,9 @@ export class WorkLaneManager {
 			return this.#settleChecks(name, job, outcome, facts);
 		});
 		if (!effects) return;
-		await this.#dispatchChecksEffects(effects);
+		await this.#dispatchParentReport(effects);
 	}
-	async #dispatchChecksEffects(effects: ChecksReportEffects): Promise<void> {
+	async #dispatchParentReport(effects: ParentReportEffects): Promise<void> {
 		if (effects.fallback) {
 			try {
 				this.#options.deliverFallback?.(effects.fallback);
@@ -4861,7 +4869,7 @@ export class WorkLaneManager {
 		facts: Awaited<ReturnType<typeof collectRepoFacts>>,
 		at = this.#at(),
 		redChecks?: Extract<ChecksOutcome, { kind: "red" }>,
-	): ChecksReportEffects {
+	): ParentReportEffects {
 		const cycle = job.awaitingChecks!;
 		const settled = settleAwaitingChecks(job, at, outcome);
 		const last = job.attempts.at(-1);
@@ -4889,7 +4897,7 @@ export class WorkLaneManager {
 		// Only a persona parent's inbox copy is a red report a pane can answer.
 		const text = reportText({ reportId, priorOpRef: last?.opRef });
 		const fallbackText = reportText(undefined);
-		const effects = this.#db.transaction((tx): ChecksReportEffects => {
+		const effects = this.#db.transaction((tx): ParentReportEffects => {
 			this.#putJob(name, settled, tx);
 			if (assignment) {
 				if (redChecks) {
@@ -4906,57 +4914,31 @@ export class WorkLaneManager {
 					this.#db.work.firstmate.clearChecksRed(assignment.taskId);
 				}
 			}
-			if (parent?.kind === "persona") {
+			if (!parent) return {};
+			const route = this.#admitParentReport(
+				tx,
+				name,
+				parent,
+				{ reportRef, reportId, deliveryId },
+				text,
+				fallbackText,
+				at,
+			);
+			if (assignment && parent.kind === "persona") {
 				// FirstMate records which native route carried this outcome; it never chooses another one.
-				const record = (route: "persona" | "fallback") => {
-					if (!assignment) return;
-					workAssert(last !== undefined && runtime !== undefined && this.#isWorkerParent(runtime, assignment));
-					const id = route === "persona" ? reportId : deliveryId;
-					this.#db.core.metaSet(
-						checksOutcomePrefix(assignment.taskId) + reportRef,
-						JSON.stringify({ taskId: assignment.taskId, opRef: last.opRef, route, id, turnId: reportRef }),
-					);
-				};
-				const refused =
-					Boolean(this.#options.personaHold?.(parent.originKey)) ||
-					this.#db.bindings.getSessionRecord(parent.originKey) === undefined;
-				if (!refused) {
-					workAssert(
-						this.#db.inbox.enqueue(tx, {
-							messageId: reportId,
-							originKey: parent.originKey,
-							originRefJson: resolveLaneReportOrigin(parent, JSON.stringify(parent.origin)),
-							body: text,
-							receivedAt: at,
-							source: "lane_report",
-						}),
-					);
-					record("persona");
-					return { persona: parent.originKey };
-				}
-				record("fallback");
-				return { fallback: this.#enqueueFallback(tx, reportRef, parent.origin, fallbackText, deliveryId) };
+				workAssert(last !== undefined && runtime !== undefined && this.#isWorkerParent(runtime, assignment));
+				this.#db.core.metaSet(
+					checksOutcomePrefix(assignment.taskId) + reportRef,
+					JSON.stringify({
+						taskId: assignment.taskId,
+						opRef: last.opRef,
+						route: route.persona ? "persona" : "fallback",
+						id: route.persona ? reportId : deliveryId,
+						turnId: reportRef,
+					}),
+				);
 			}
-			if (parent?.kind === "lane") {
-				if (this.#db.work.laneParentAvailable(parent.name)) {
-					this.#db.work.laneReportInsert(
-						tx,
-						{
-							reportId,
-							parentName: parent.name,
-							childName: name,
-							childOpRef: reportRef,
-							body: fallbackText,
-							root: parent.root,
-						},
-						at,
-					);
-					return { laneParent: parent.name };
-				}
-				if (parent.root)
-					return { fallback: this.#enqueueFallback(tx, reportRef, parent.root.origin, fallbackText, deliveryId) };
-			}
-			return {};
+			return route;
 		});
 		console.error(
 			`awaiting_checks_settled jobId=${job.jobId} pr=${cycle.prNumber} outcome=${outcome.kind}${outcome.kind === "passed" ? "" : ` reason=${outcome.reason}`}`,
@@ -4964,9 +4946,79 @@ export class WorkLaneManager {
 		return effects;
 	}
 	/**
+	 * Routes one lane-level report, which is not an attempt's own outcome, to the lane's parent:
+	 * the persona's inbox, the parent lane's report queue, or the fallback delivery of whichever
+	 * conversation stands behind a parent that cannot take it. `text` is the inbox copy.
+	 */
+	#admitParentReport(
+		tx: WriteTx,
+		name: string,
+		parent: WorkParent,
+		ids: { readonly reportRef: string; readonly reportId: string; readonly deliveryId: string },
+		text: string,
+		fallbackText: string,
+		at: string,
+	): ParentReportEffects {
+		if (parent.kind === "persona") {
+			const refused =
+				Boolean(this.#options.personaHold?.(parent.originKey)) ||
+				this.#db.bindings.getSessionRecord(parent.originKey) === undefined;
+			if (refused)
+				return { fallback: this.#enqueueFallback(tx, ids.reportRef, parent.origin, fallbackText, ids.deliveryId) };
+			workAssert(
+				this.#db.inbox.enqueue(tx, {
+					messageId: ids.reportId,
+					originKey: parent.originKey,
+					originRefJson: resolveLaneReportOrigin(parent, JSON.stringify(parent.origin)),
+					body: text,
+					receivedAt: at,
+					source: "lane_report",
+				}),
+			);
+			return { persona: parent.originKey };
+		}
+		if (this.#db.work.laneParentAvailable(parent.name)) {
+			this.#db.work.laneReportInsert(
+				tx,
+				{
+					reportId: ids.reportId,
+					parentName: parent.name,
+					childName: name,
+					childOpRef: ids.reportRef,
+					body: fallbackText,
+					root: parent.root,
+				},
+				at,
+			);
+			return { laneParent: parent.name };
+		}
+		if (parent.root)
+			return { fallback: this.#enqueueFallback(tx, ids.reportRef, parent.root.origin, fallbackText, ids.deliveryId) };
+		return { undeliverable: `work lane ${parent.name}` };
+	}
+	/** The attempt that names the job's parent: the latest one that recorded it. Continuations and wakes record none. */
+	#owningAttempt(job: LaneJobRecord): WorkAttemptRuntime | undefined {
+		for (let index = job.attempts.length - 1; index >= 0; index--) {
+			const runtime = this.#db.work.workAttemptGet(job.attempts[index]!.opRef);
+			if (runtime?.parent) return runtime;
+		}
+		return undefined;
+	}
+	/** The owning attempt of a child whose retirement produced this report, or undefined when it is not one. */
+	#heldRetirementSource(report: LaneReportRow): WorkAttemptRuntime | undefined {
+		const job = this.#job(report.child_name);
+		const owner = job ? this.#owningAttempt(job) : undefined;
+		if (!job || !owner) return undefined;
+		const ours = HELD_RETIRE_REASONS.some((reason) => heldRetirementRef(reason, owner.opRef) === report.child_op_ref);
+		return ours && report.report_id === workAttemptReportId(this.#db.instanceId, job.jobId, report.child_op_ref)
+			? owner
+			: undefined;
+	}
+	/**
 	 * The one report a parked lane's parent gets when its retirement ends the job: why, and
-	 * where the work is. Admission rides the retiring transaction; delivery is dispatched after
-	 * it commits. A second report cannot happen, since a retired job is no longer parked.
+	 * where the work is. The parent is the one the job's owning attempt recorded. Admission rides
+	 * the retiring transaction; delivery is dispatched after it commits. A second report cannot
+	 * happen, since a retired job is no longer parked.
 	 */
 	#admitHeldLaneReport(
 		tx: WriteTx,
@@ -4975,84 +5027,30 @@ export class WorkLaneManager {
 		parkedState: string,
 		reason: HeldLaneRetireReason,
 		at: string,
-		worktreeRemoved: boolean,
-	): (() => void) | undefined {
-		const last = job.attempts.at(-1);
-		const runtime = last ? this.#db.work.workAttemptGet(last.opRef) : undefined;
-		const parent = runtime?.parent ?? null;
-		if (parent === null) return undefined;
-		const head = job.checkpoints.at(-1)?.sha ?? job.baselineSha;
+		head: string | undefined,
+	): ReturnType<HeldLaneReporter> {
+		const owner = this.#owningAttempt(job);
+		const parent = owner?.parent;
+		if (!owner || !parent) return undefined;
+		const recorded = job.checkpoints.at(-1)?.sha ?? job.baselineSha;
 		const why =
 			reason === "operator_wait_expired"
 				? `operator wait expired after the idle limit (job was ${parkedState})`
 				: `operator retired the lane (job was ${parkedState})`;
 		const text = utf8Prefix(
-			`[lane ${name}] retired: ${why}\nworktree=${job.lane.worktreePath}${worktreeRemoved ? " (removed)" : ""}\nbranch=${job.lane.branch}\nhead=${head ?? "unknown"}`,
+			`[lane ${name}] retired: ${why}\nworktree=${job.lane.worktreePath}\nbranch=${job.lane.branch}\nhead=${head ?? `unreadable (last recorded ${recorded ?? "none"})`}`,
 			2048,
 		);
-		const reportRef = `retired-${reason}-${last?.opRef ?? "none"}`;
+		const reportRef = heldRetirementRef(reason, owner.opRef);
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
-		if (parent.kind === "persona") {
-			if (this.#db.inbox.messageExists(reportId)) return undefined;
-			const refused =
-				Boolean(this.#options.personaHold?.(parent.originKey)) ||
-				this.#db.bindings.getSessionRecord(parent.originKey) === undefined;
-			if (refused) {
-				const payload = this.#enqueueFallback(tx, reportRef, parent.origin, text, deliveryId);
-				return () => {
-					try {
-						this.#options.deliverFallback?.(payload);
-					} catch {
-						console.error(`work_fallback_delivery_failed deliveryId=${deliveryId}`);
-					}
-				};
-			}
-			workAssert(
-				this.#db.inbox.enqueue(tx, {
-					messageId: reportId,
-					originKey: parent.originKey,
-					originRefJson: resolveLaneReportOrigin(parent, JSON.stringify(parent.origin)),
-					body: text,
-					receivedAt: at,
-					source: "lane_report",
-				}),
-			);
-			return () => {
-				try {
-					this.#options.notifyPersona?.(parent.originKey);
-				} catch {
-					console.error(`work_persona_nudge_failed origin=${parent.originKey}`);
-				}
-			};
-		}
-		if (this.#db.work.laneParentAvailable(parent.name)) {
-			this.#db.work.laneReportInsert(
-				tx,
-				{
-					reportId,
-					parentName: parent.name,
-					childName: name,
-					childOpRef: reportRef,
-					body: text,
-					root: parent.root,
-				},
-				at,
-			);
-			return () => {
-				void this.#drainLaneReports(parent.name).catch(() => {
-					console.error(`lane_report_drain_failed parent=${parent.name}`);
-				});
-			};
-		}
-		if (!parent.root) return undefined;
-		const payload = this.#enqueueFallback(tx, reportRef, parent.root.origin, text, deliveryId);
+		if (parent.kind === "persona" && this.#db.inbox.messageExists(reportId)) return undefined;
+		const route = this.#admitParentReport(tx, name, parent, { reportRef, reportId, deliveryId }, text, text, at);
+		if (route.undeliverable) return { undeliverable: route.undeliverable };
 		return () => {
-			try {
-				this.#options.deliverFallback?.(payload);
-			} catch {
-				console.error(`work_fallback_delivery_failed deliveryId=${deliveryId}`);
-			}
+			void this.#dispatchParentReport(route).catch(() => {
+				console.error(`lane_retire_report_dispatch_failed name=${name}`);
+			});
 		};
 	}
 	#enqueueFallback(
@@ -6302,10 +6300,22 @@ function checksHeadNotCurrent(
 	return { kind: "wait" };
 }
 
-interface ChecksReportEffects {
+/** Where one lane-level report went. `undeliverable` names a parent that could not take it and had no root behind it. */
+interface ParentReportEffects {
 	readonly fallback?: ChatMessagePayload;
 	readonly persona?: string;
 	readonly laneParent?: string;
+	readonly undeliverable?: string;
+}
+
+const HELD_RETIRE_REASONS = [
+	"operator_wait_expired",
+	"operator_retired",
+] as const satisfies readonly HeldLaneRetireReason[];
+
+/** The identity of a retirement report: bounded whatever the lane name, and distinct from its source attempt's op-ref. */
+function heldRetirementRef(reason: HeldLaneRetireReason, sourceOpRef: string): string {
+	return `retired-${createHash("sha256").update(`${reason}\0${sourceOpRef}`).digest("hex")}`;
 }
 
 /** Evidence for the secondmate when a FirstMate checks cycle ends red; nothing is re-steered. */

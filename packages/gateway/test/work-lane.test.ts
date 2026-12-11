@@ -13613,13 +13613,23 @@ test("a release that waited for the pane is held once an abandonment recorded th
 });
 
 /** A live lane whose attempt ended on a missing receipt: parked for its operator, still bound. */
-async function parkedLaneFixture() {
+async function parkedLaneFixture(shape: { readonly continuation?: boolean; readonly repo?: boolean } = {}) {
 	let now = Date.now();
 	const nudges: string[] = [];
 	const f = await fixture({ now: () => now, ownerTarget: () => origin, notifyPersona: (key) => nudges.push(key) });
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	if (shape.repo) await laneRepo(f.directory, "main", false);
 	const result = await started(f, "a", origin);
-	f.port.complete(result.opRef, "unused");
+	let parkedOpRef = result.opRef;
+	if (shape.continuation) {
+		// The start attempt finishes; a continuation, which records no parent, is the one that parks.
+		f.port.complete(result.opRef, "first done");
+		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+		f.manager.run({ name: "a", text: "continue", cwd: f.directory }, {}).catch(() => {});
+		await until(() => f.port.sends.length === 2);
+		parkedOpRef = f.port.sends[1]!.opRef;
+	}
+	f.port.complete(parkedOpRef, "unused");
 	let reads = 0;
 	f.port.status = async (input) => ({
 		operationRef: input.opRef,
@@ -13653,7 +13663,22 @@ async function parkedLaneFixture() {
 	now += 5000;
 	await until(() => f.db.work.workAttemptOpen().length === 0);
 	if (f.job().state !== "awaiting_operator") throw new Error("the lane did not park for its operator");
-	return { ...f, result };
+	return { ...f, result, parkedOpRef };
+}
+
+/** The moment a parked lane's idle limit has passed. */
+function pastIdleLimit(f: Awaited<ReturnType<typeof fixture>>, name = "a"): number {
+	const stamp = f.db.bindings.sessionClock(workSessionKey(name))?.lastActivityAt;
+	if (!stamp) throw new Error("the lane has no activity stamp");
+	return Math.max(Date.parse(stamp), Date.now()) + f.lanes.idleRetireMs + 1;
+}
+
+/** Parks a settled lane's job for its operator without another turn. */
+function parkJob(f: Awaited<ReturnType<typeof fixture>>, name: string) {
+	const parked = { ...f.job(name), state: "awaiting_operator" as const };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...parked, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(parked) }),
+	);
 }
 
 test("the idle sweep retires a lane parked for its operator and reports the work it kept, once", async () => {
@@ -13717,4 +13742,141 @@ test("work retire finishes a stranded parked lane: the job ends aborted and the 
 		reason: "no bound lane for that name; its job is already aborted",
 	});
 	expect(f.db.inbox.pendingCount(key)).toBe(1);
+});
+
+test("a lane parked on a continuation still reports its retirement to the parent that started it", async () => {
+	const f = await parkedLaneFixture({ continuation: true });
+	const key = originKey(origin);
+	// The continuation recorded no parent; the start attempt owns the job's reports.
+	expect(f.db.work.workAttemptGet(f.parkedOpRef)?.parent).toBeNull();
+	expect(f.db.work.workAttemptGet(f.result.opRef)?.parent).toMatchObject({ kind: "persona", originKey: key });
+	consumeReport(f, f.db.work.workAttemptGet(f.result.opRef)!.reportId);
+	expect(f.db.inbox.pendingCount(key)).toBe(0);
+	expect(await f.lanes.sweep(pastIdleLimit(f))).toBe(1);
+	expect(f.job().state).toBe("aborted");
+	expect(f.db.inbox.pendingCount(key)).toBe(1);
+	expect(f.db.inbox.pendingOldest(key)?.body).toContain(
+		"operator wait expired after the idle limit (job was awaiting_operator)",
+	);
+});
+
+test("the retirement report names the checkout's real HEAD, not the job's recorded baseline", async () => {
+	const f = await parkedLaneFixture({ repo: true });
+	const key = originKey(origin);
+	consumeReport(f, f.db.work.workAttemptGet(f.result.opRef)!.reportId);
+	const job = f.job();
+	const git = (...args: string[]) => {
+		const run = Bun.spawnSync(["git", "-C", job.lane.worktreePath, ...args], {
+			env: {
+				...process.env,
+				GIT_AUTHOR_NAME: "t",
+				GIT_AUTHOR_EMAIL: "t@t",
+				GIT_COMMITTER_NAME: "t",
+				GIT_COMMITTER_EMAIL: "t@t",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+		return run.stdout.toString().trim();
+	};
+	const recorded = job.checkpoints.at(-1)?.sha ?? job.baselineSha;
+	git("commit", "-q", "--allow-empty", "-m", "work after the last recorded point");
+	const head = git("rev-parse", "HEAD");
+	expect(head).not.toBe(recorded);
+	expect(await f.lanes.sweep(pastIdleLimit(f))).toBe(1);
+	const body = f.db.inbox.pendingOldest(key)?.body ?? "";
+	expect(body.split("\n")).toContain(`head=${head}`);
+});
+
+test("a retired lane's start refusal gives the recorded reason, not an operator who never acted", async () => {
+	const f = await parkedLaneFixture();
+	expect(await f.lanes.sweep(pastIdleLimit(f))).toBe(1);
+	const again = await f.manager.start({ name: "a", text: "again", cwd: f.directory });
+	expect(again).toMatchObject({ started: false, held: true, state: "aborted" });
+	if (again.started || !("reason" in again)) throw new Error("an aborted job was started");
+	expect(again.reason).not.toContain("by an operator");
+	expect(again.reason).toContain("operator wait expired after the idle limit");
+});
+
+/** An open parent lane and a nested child whose only attempt completed and was reported to it. */
+async function nestedParkedChild(f: Awaited<ReturnType<typeof fixture>>, parentSessionId: string, child: string) {
+	const start = await f.manager.start({
+		name: child,
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parentSessionId,
+	});
+	if (!start.started) throw new Error("child did not start");
+	const parent = f.db.work.workAttemptGet(start.opRef)?.parent;
+	if (parent?.kind !== "lane") throw new Error("the child has no lane parent");
+	f.port.complete(start.opRef, "child result");
+	await until(() => f.db.work.laneReportsByParent(parent.name)[0]?.state === "consumed");
+	parkJob(f, child);
+	return { start, parentName: parent.name };
+}
+
+test("a 64-character lane name still yields a readable nested retirement report", async () => {
+	const f = await fixture({ allowNested: () => true });
+	f.setOwnerTarget(origin);
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	const child = `c${"x".repeat(63)}`;
+	await nestedParkedChild(f, parent.sessionId, child);
+	expect(await f.lanes.sweep(pastIdleLimit(f, child))).toBe(1);
+	expect(f.job(child).state).toBe("aborted");
+	await until(() => f.db.work.laneReportsByParent("parent").length === 2);
+	const reports = f.db.work.laneReportsByParent("parent");
+	for (const report of reports) expect(report.child_op_ref.length).toBeLessThanOrEqual(128);
+	expect(reports.filter((report) => report.body.includes("operator wait expired"))).toHaveLength(1);
+});
+
+test("a retirement whose named parent cannot be reached records the report as undeliverable", async () => {
+	const f = await fixture({ allowNested: () => true });
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	const { start } = await nestedParkedChild(f, parent.sessionId, "child");
+	expect(f.db.work.workAttemptGet(start.opRef)?.parent).toEqual({ kind: "lane", name: "parent", root: null });
+	// The parent parks with no open attempt: it cannot take a report, and no root conversation stands behind it.
+	f.port.complete(parent.opRef, "parent result");
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	parkJob(f, "parent");
+	expect(f.db.work.laneParentAvailable("parent")).toBe(false);
+	expect((await f.lanes.retire("child", "operator")).retired).toBe(true);
+	const retired = f.job("child");
+	expect(retired.state).toBe("aborted");
+	expect(retired.escalations.at(-1)).toContain("parent report undeliverable: work lane parent");
+	expect(f.db.work.laneReportsByParent("parent")).toHaveLength(1);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("a FirstMate parent that consumed a child's retirement report can still be released", async () => {
+	const f = await firstmateFixture({ allowNested: () => true });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(f.assignment.thread), crypto.randomUUID()));
+	const start = await startWorker(f);
+	await nestedParkedChild(f, start.sessionId, "child");
+	expect(await f.lanes.sweep(pastIdleLimit(f, "child"))).toBe(1);
+	expect(f.job("child").state).toBe("aborted");
+	await until(() => f.db.work.laneReportsByParent("a").filter((report) => report.state === "consumed").length === 2);
+	f.port.complete(start.opRef, "done");
+	await until(() => Boolean(f.db.work.workAttemptGet(start.opRef)?.settledAt));
+	await f.port.runExclusive(start.sessionKey, async () => {});
+	const input = await approvalInput(f, start.opRef);
+	const approved = await f.manager.approveFirstmate(input);
+	if (!approved.recorded) throw new Error(approved.reason);
+	settleReportDelivery(f, start.opRef);
+	const result = await f.manager.retireFirstmate({
+		firstmate: {
+			name: input.name,
+			identity: input.identity,
+			ownerId: input.ownerId,
+			messageId: "release-message",
+			thread: input.thread,
+			mandateId: input.mandateId,
+			scope: input.scope,
+			approvalId: approved.approval.approvalId,
+			action: "release_session_preserve_work",
+		},
+	});
+	expect(result).toMatchObject({ retired: true });
 });

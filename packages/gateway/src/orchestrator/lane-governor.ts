@@ -89,8 +89,10 @@ export type HeldLaneRetireReason = "operator_wait_expired" | "operator_retired";
 /**
  * Installed by the work-lane manager: admits the one parent report for a parked lane whose
  * retirement ends its job. Runs in the retrying transaction; the returned dispatch runs after
- * the commit. The governor writes the terminal job itself, so a missing reporter costs the
- * notice, never the honest state.
+ * the commit. `head` is the checkout's HEAD read before the transaction, undefined when it
+ * could not be read. A named parent that cannot take the report comes back as `undeliverable`
+ * and is recorded on the job. The governor writes the terminal job itself, so a missing
+ * reporter costs the notice, never the honest state.
  */
 export type HeldLaneReporter = (
 	tx: WriteTx,
@@ -99,8 +101,8 @@ export type HeldLaneReporter = (
 	parkedState: string,
 	reason: HeldLaneRetireReason,
 	at: string,
-	worktreeRemoved: boolean,
-) => (() => void) | undefined;
+	head: string | undefined,
+) => (() => void) | { readonly undeliverable: string } | undefined;
 
 /** What a sweep observed when it nominated a lane; re-proven under the lane lock. */
 export interface SweepNomination {
@@ -404,11 +406,11 @@ export class LaneGovernor {
 			if (checks) return checks;
 			// Only a non-forced operator retirement (no sweep nomination) deletes the
 			// runtime-created worktree and branch. Unattended sweep/force retirement keeps
-			// the durable lane path and its unpushed commits resumable, and an owner
-			// decision never discards its task checkout.
+			// the durable lane path and its unpushed commits resumable, an owner decision
+			// never discards its task checkout, and a parked job keeps its work for every
+			// caller: nobody accepted it yet.
 			const repositoryPath = record?.lane.repositoryPath ?? record?.lane.repository;
-			let worktreeRemoved = false;
-			if (!expected && !decision && record?.lane.worktreePath && repositoryPath) {
+			if (!expected && !decision && !parkedJob && record?.lane.worktreePath && repositoryPath) {
 				try {
 					await this.#cleanupWorktree(
 						name,
@@ -422,17 +424,14 @@ export class LaneGovernor {
 					this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
 					return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
 				}
-				worktreeRemoved = true;
 			}
 
+			const head = parkedJob ? await checkoutHead(parkedJob.lane.worktreePath) : undefined;
 			const at = new Date(this.#now()).toISOString();
 			let dispatch: (() => void) | undefined;
 			this.#database.transaction((tx) => {
 				decision?.commit(tx);
-				if (parkedJob) {
-					const retired = this.#retireParkedJob(name, parkedJob, parkedJob.state, heldReason, at, worktreeRemoved, tx);
-					dispatch = retired;
-				}
+				if (parkedJob) dispatch = this.#retireParkedJob(name, parkedJob, heldReason, at, head, tx);
 				this.#database.bindings.rotateEpoch(tx, sessionKey);
 			});
 			dispatch?.();
@@ -879,23 +878,26 @@ export class LaneGovernor {
 	#retireParkedJob(
 		name: string,
 		job: LaneJobRecord,
-		parkedState: string,
 		reason: HeldLaneRetireReason,
 		at: string,
-		worktreeRemoved: boolean,
+		head: string | undefined,
 		tx: WriteTx,
 	): (() => void) | undefined {
-		const retired = retireHeldJob({
-			record: job,
-			at,
-			note: heldRetirementNote(reason, parkedState, this.idleRetireMs),
-		});
+		const note = heldRetirementNote(reason, job.state, this.idleRetireMs);
+		let retired = retireHeldJob({ record: job, at, note });
+		const report = this.#heldLaneReporter?.(tx, name, retired, job.state, reason, at, head);
+		const undeliverable = typeof report === "object" ? report.undeliverable : undefined;
+		if (undeliverable) {
+			// The job's own trail is the durable record of a report nobody could take.
+			retired = retireHeldJob({ record: job, at, note: `${note}; parent report undeliverable: ${undeliverable}` });
+			this.#log(`lane_retire_report_undeliverable name=${name} parent=${undeliverable}`, "error");
+		}
 		this.#database.work.putLaneJob(tx, {
 			...retired,
 			laneKey: laneJobIdentity(name).laneKey,
 			json: JSON.stringify(retired),
 		});
-		return this.#heldLaneReporter?.(tx, name, retired, parkedState, reason, at, worktreeRemoved);
+		return typeof report === "function" ? report : undefined;
 	}
 
 	/**
@@ -903,7 +905,7 @@ export class LaneGovernor {
 	 * operator. Finishing it here is what lets `work retire NAME` reach a row an older
 	 * sweep stranded. Nothing is deleted.
 	 */
-	#retireParkedUnbound(name: string, sessionKey: string, reason: string): LaneRetireOutcome {
+	async #retireParkedUnbound(name: string, sessionKey: string, reason: string): Promise<LaneRetireOutcome> {
 		const job = this.#job(name);
 		if (job === "corrupt")
 			return {
@@ -916,12 +918,13 @@ export class LaneGovernor {
 			return { retired: false, sessionKey, reason: `attempt still open on ${sessionKey}; let it end first` };
 		if (!HELD_JOB_STATES.has(job.state))
 			return { retired: false, sessionKey, reason: `no bound lane for that name; its job is already ${job.state}` };
+		const head = await checkoutHead(job.lane.worktreePath);
 		const at = new Date(this.#now()).toISOString();
 		const heldReason: HeldLaneRetireReason =
 			reason === "operator_wait_expired" ? "operator_wait_expired" : "operator_retired";
 		let dispatch: (() => void) | undefined;
 		this.#database.transaction((tx) => {
-			dispatch = this.#retireParkedJob(name, job, job.state, heldReason, at, false, tx);
+			dispatch = this.#retireParkedJob(name, job, heldReason, at, head, tx);
 			this.#database.bindings.rotateEpoch(tx, sessionKey);
 		});
 		dispatch?.();
@@ -1090,6 +1093,13 @@ function heldRetirementNote(reason: HeldLaneRetireReason, parkedState: string, i
 	return reason === "operator_wait_expired"
 		? `operator wait expired after the idle limit (${idleRetireMs}ms); the job was ${parkedState}`
 		: `operator retired the lane; the job was ${parkedState}`;
+}
+
+/** The checkout's current HEAD, or undefined when the path is gone or is not a readable checkout. */
+async function checkoutHead(worktreePath: string): Promise<string | undefined> {
+	const result = await runGit(["-C", worktreePath, "rev-parse", "HEAD"]).catch(() => undefined);
+	const head = result?.exitCode === 0 ? result.stdout.trim() : "";
+	return /^[0-9a-f]{40,64}$/.test(head) ? head : undefined;
 }
 
 function unsettled(sessionKey: string, lane: ActiveLane): LaneRetireOutcome {

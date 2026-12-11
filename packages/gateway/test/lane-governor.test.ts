@@ -1952,6 +1952,7 @@ function persistParked(
 	state: "awaiting_operator" | "stalled",
 	port: ScriptedSessionPort,
 	worktreePath = "/tmp/worker-repo",
+	repository?: string,
 ): string {
 	const identity = laneJobIdentity(name);
 	const opRef = newOpRef("governor-parked");
@@ -1959,6 +1960,7 @@ function persistParked(
 		jobId: identity.jobId,
 		branch: `work/${name}`,
 		worktreePath,
+		...(repository ? { repository } : {}),
 		now: () => new Date(NOW - 300_000),
 	});
 	record = appendAttempt(record, { opRef, sessionId: SESSION_ID, startedAt: new Date(NOW - 240_000).toISOString() });
@@ -1990,13 +1992,13 @@ test("the idle sweep retires a lane parked for its operator, keeping the worktre
 			readonly name: string;
 			readonly parkedState: string;
 			readonly reason: string;
-			readonly removed: boolean;
+			readonly head: string | undefined;
 			readonly job: LaneJobRecord;
 		}[] = [];
 		let dispatches = 0;
 		const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
-		governor.setHeldLaneReporter((_tx, name, job, parkedState, reason, _at, removed) => {
-			reports.push({ name, parkedState, reason, removed, job });
+		governor.setHeldLaneReporter((_tx, name, job, parkedState, reason, _at, head) => {
+			reports.push({ name, parkedState, reason, head, job });
 			return () => {
 				dispatches++;
 			};
@@ -2018,7 +2020,8 @@ test("the idle sweep retires a lane parked for its operator, keeping the worktre
 			name: "a",
 			parkedState: "awaiting_operator",
 			reason: "operator_wait_expired",
-			removed: false,
+			// A plain directory is not a checkout: the reporter is told the HEAD could not be read.
+			head: undefined,
 		});
 		expect(reports[0]!.job.state).toBe("aborted");
 		expect(reports[0]!.job.lane.branch).toBe("work/a");
@@ -2120,4 +2123,55 @@ test("a mapped FirstMate lane past the limit keeps its owner path instead of the
 	expect(port.closes).toEqual([]);
 	expect(reports).toBe(0);
 	expect(parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!).state).toBe("awaiting_operator");
+});
+
+test("an operator retire of a bound parked lane keeps its worktree and branch", async () => {
+	const root = await mkdtemp(join(tmpdir(), "governor-parked-manual-"));
+	try {
+		const repo = join(root, "repo");
+		const git = (cwd: string, ...args: string[]) => {
+			const result = Bun.spawnSync(["git", "-C", cwd, ...args], {
+				env: {
+					...process.env,
+					GIT_AUTHOR_NAME: "t",
+					GIT_AUTHOR_EMAIL: "t@t",
+					GIT_COMMITTER_NAME: "t",
+					GIT_COMMITTER_EMAIL: "t@t",
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			return result.stdout.toString().trim();
+		};
+		Bun.spawnSync(["git", "init", "-q", repo]);
+		git(repo, "commit", "-q", "--allow-empty", "-m", "initial");
+		const worktreePath = join(root, "a");
+		git(repo, "worktree", "add", "-q", "-b", "work/a", worktreePath);
+		git(worktreePath, "commit", "-q", "--allow-empty", "-m", "unpushed work");
+		const head = git(worktreePath, "rev-parse", "HEAD");
+		database = await Store.open(":memory:");
+		bind("a", NOW - 30_000, SESSION_ID);
+		const port = new ScriptedSessionPort();
+		persistParked("a", "awaiting_operator", port, worktreePath, repo);
+		const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
+		const heads: (string | undefined)[] = [];
+		governor.setHeldLaneReporter((_tx, _name, _job, _parkedState, _reason, _at, reported) => {
+			heads.push(reported);
+			return undefined;
+		});
+		// Under the idle limit: this is the operator's own retire, not the sweep's.
+		expect(await governor.sweep()).toBe(0);
+		expect(await governor.retire("a", "operator")).toMatchObject({ retired: true, sessionId: SESSION_ID });
+		const job = parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!);
+		expect(job.state).toBe("aborted");
+		expect(job.escalations.at(-1)).toContain("operator retired the lane");
+		// The parked work is kept for both callers: the directory, the branch and its unpushed commit.
+		expect(existsSync(worktreePath)).toBe(true);
+		expect(git(repo, "rev-parse", "--verify", "refs/heads/work/a")).toBe(head);
+		// The reporter is handed the checkout's real HEAD, the unpushed commit.
+		expect(heads).toEqual([head]);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
 });
