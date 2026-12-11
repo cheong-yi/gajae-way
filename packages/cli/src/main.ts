@@ -1076,7 +1076,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "work": {
 				const [command, ...args] = parsed.rest;
 				const usage =
-					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|start --firstmate ASSIGNMENT_JSON_FILE|start --firstmate-correction CORRECTION_JSON_FILE|approve --firstmate APPROVAL_JSON_FILE|inspect NAME --task TASK_ID --op OP_REF [--native]|status <name>|steer <name> <text>|retire <name>|retire --firstmate CLOSEOUT_JSON_FILE|jobs|directive add "<text>"|directive list|directive remove <id>';
+					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|start --firstmate ASSIGNMENT_JSON_FILE|start --firstmate-correction CORRECTION_JSON_FILE|approve --firstmate APPROVAL_JSON_FILE|inspect NAME --task TASK_ID --op OP_REF [--native]|status <name>|steer <name> <text>|retire <name> [--force]|retire --all-dead|retire --firstmate CLOSEOUT_JSON_FILE|jobs|directive add "<text>"|directive list|directive remove <id>';
 				if (command === "directive") {
 					const [action, ...rest] = args;
 					const text = rest.join(" ").trim();

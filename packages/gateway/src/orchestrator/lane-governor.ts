@@ -683,6 +683,9 @@ export class LaneGovernor {
 			// branch so its commits and the stored worktree path remain resumable.
 			// Close the session and rebind the epoch.
 			let closed = false;
+			// The liveness that proves the session gone: the one read before the close, or the
+			// fresh one a failed close required.
+			let gone = liveness;
 			try {
 				await this.#port.close({ sessionId: lane.sessionId, repo });
 				closed = true;
@@ -697,6 +700,7 @@ export class LaneGovernor {
 					return { retired: false, sessionKey, reason: `session close failed: ${detail}` };
 				}
 				// For dead/disowned sessions confirmed by fresh liveness check, proceed with rotation.
+				gone = closeFailureLiveness;
 			}
 			// The session is closed or proven gone. A job still parked for its operator ends
 			// here, in the transaction that frees the slot, as it does for the sweep and for
@@ -711,9 +715,9 @@ export class LaneGovernor {
 				!this.#mapped(name)
 					? settledJob
 					: undefined;
-			const heldReason: HeldLaneRetireReason = liveness.disowned
+			const heldReason: HeldLaneRetireReason = gone.disowned
 				? "session_disowned"
-				: liveness.live === false
+				: gone.live === false
 					? "session_dead"
 					: "operator_force";
 			const head = parkedJob ? await checkoutHead(parkedJob.lane.worktreePath) : undefined;

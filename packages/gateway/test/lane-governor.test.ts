@@ -2279,3 +2279,25 @@ test("a forced retire of a mapped FirstMate parked lane leaves its job to the ow
 	expect(f.job().state).toBe("awaiting_operator");
 	expect(f.reports).toEqual([]);
 });
+
+test("a parked job ended after a failed close records the cause the fresh liveness proved", async () => {
+	database = await Store.open(":memory:");
+	bind("a", NOW - 30_000, SESSION_ID);
+	const port = new ScriptedSessionPort();
+	persistParked("a", "awaiting_operator", port);
+	// Dead at nomination; the close fails and the fresh probe finds the broker no longer owns the session.
+	let probes = 0;
+	port.liveness = async () => (probes++ === 0 ? { live: false, disowned: false } : { live: undefined, disowned: true });
+	port.close = async () => {
+		throw new Error("close refused");
+	};
+	const reasons: string[] = [];
+	const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
+	governor.setHeldLaneReporter((_tx, _name, _job, _parkedState, reason) => {
+		reasons.push(reason);
+		return undefined;
+	});
+	expect(await governor.forceRetire("a")).toMatchObject({ retired: true, closed: false });
+	expect(parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!).state).toBe("aborted");
+	expect(reasons).toEqual(["session_disowned"]);
+});
