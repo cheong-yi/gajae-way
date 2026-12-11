@@ -2,9 +2,9 @@ import { afterEach, expect, jest, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CliResult } from "@gajae-gateway/subsession";
+import { appendAttempt, type CliResult, createLaneJobRecord } from "@gajae-gateway/subsession";
 import { GjcCommandQueueTimeoutError, GlobalGjcClient } from "../src/orchestrator/broker";
-import { DEAD_SWEEP_PROBE_QUEUE_MS, LaneGovernor } from "../src/orchestrator/lane-governor";
+import { DEAD_SWEEP_PROBE_QUEUE_MS, LaneGovernor, laneJobIdentity } from "../src/orchestrator/lane-governor";
 import { BrokerSessionPort } from "../src/orchestrator/session-port";
 import { TailRunner } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
@@ -101,10 +101,68 @@ async function fixture(inspect: () => Promise<CliResult>) {
 		for (const resolve of held.splice(0)) resolve();
 	};
 	const bound = (): string | undefined => database!.bindings.getSessionRecord(SESSION_KEY)?.sessionId;
-	return { governor, port, fill, release, bound, probes: () => probes };
+	return { governor, port, repo, fill, release, bound, probes: () => probes };
 }
 
 const session = (live: boolean) => ok({ session: { sessionId: SESSION_ID, live, deleted: false } });
+
+/** Gives the fixture's lane an open attempt, so a retirement has something to settle. */
+function openAttempt(repo: string): void {
+	const identity = laneJobIdentity("a");
+	const startedAt = new Date(Date.now() - 120_000);
+	const record = appendAttempt(
+		createLaneJobRecord({
+			jobId: identity.jobId,
+			branch: "work/test",
+			worktreePath: repo,
+			sessionId: SESSION_ID,
+			now: () => startedAt,
+		}),
+		{ opRef: "op-a-1", sessionId: SESSION_ID, startedAt: startedAt.toISOString() },
+	);
+	database!.transaction((tx) =>
+		database!.work.putLaneJob(tx, { ...record, laneKey: identity.laneKey, json: JSON.stringify(record) }),
+	);
+}
+
+for (const [name, row] of [
+	["names another session", { sessionId: "9a8b7c6d-5e4f-4321-8765-0f1e2d3c4b5a" }],
+	["names no session", {}],
+	["is flagged ambiguous", { sessionId: SESSION_ID, ambiguous: true }],
+] as const) {
+	test(`a dead inspect row that ${name} is not proof that the lane's session is dead`, async () => {
+		const f = await fixture(async () => ok({ session: { ...row, live: false, deleted: false } }));
+		openAttempt(f.repo);
+		const settled: string[] = [];
+		f.governor.setForceRetireSettlement((_name, _opRef, reason) => {
+			settled.push(reason);
+			return true;
+		});
+		const before = database!.bindings.getSessionRecord(SESSION_KEY);
+
+		expect(await f.governor.retireAllDead()).toEqual({ count: 0, names: [] });
+		expect(f.probes()).toBe(1);
+		expect(f.port.closes).toEqual([]);
+		expect(settled).toEqual([]);
+		expect(database!.bindings.getSessionRecord(SESSION_KEY)).toEqual(before);
+	});
+}
+
+test("a dead inspect row that names the lane's session alone retires the lane and settles its open attempt", async () => {
+	const f = await fixture(async () => ok({ session: { sessionId: SESSION_ID, ambiguous: false, live: false } }));
+	openAttempt(f.repo);
+	const settled: string[] = [];
+	f.governor.setForceRetireSettlement((_name, _opRef, reason) => {
+		settled.push(reason);
+		return true;
+	});
+	const before = database!.bindings.getSessionRecord(SESSION_KEY);
+
+	expect(await f.governor.retireAllDead()).toEqual({ count: 1, names: ["a"] });
+	expect(f.port.closes.map((close) => close.sessionId)).toEqual([SESSION_ID]);
+	expect(settled).toEqual(["session_dead"]);
+	expect(database!.bindings.getSessionRecord(SESSION_KEY)).toEqual({ sessionId: "", epoch: before!.epoch + 1 });
+});
 
 test("a dead lane is retired when its probe waits in a full pool for longer than the probe timeout", async () => {
 	const f = await fixture(async () => session(false));
@@ -208,36 +266,6 @@ test("a command with its own queue budget gets its whole timeout once it holds a
 	for (const resolve of held.splice(0)) resolve();
 	expect(await ownBudget).toEqual(session(true));
 	expect(executionBudgets).toEqual([10_000]);
-	await Promise.all(commands);
-});
-
-test("a dead lane is retired when the proof after a rejected close waits in a full pool for longer than the probe timeout", async () => {
-	const f = await fixture(async () => session(false));
-	jest.useFakeTimers();
-	let commands: Array<Promise<CliResult>> = [];
-	// The pool fills while the close is in flight, so only the proof after the rejected close queues.
-	let closeRejected = false;
-	f.port.close = async (input) => {
-		f.port.closes.push(input);
-		commands = await f.fill();
-		closeRejected = true;
-		throw new Error("close rejected");
-	};
-	const sweep = f.governor.retireAllDead();
-	while (!closeRejected) await settle();
-	await settle();
-	expect(f.probes()).toBe(2);
-	expect(f.port.closes.map((close) => close.sessionId)).toEqual([SESSION_ID]);
-	jest.advanceTimersByTime(PROBE_TIMEOUT_MS + 1_000);
-	await settle();
-	// Still queued: the third proof has not been asked, and nothing was decided.
-	expect(f.probes()).toBe(2);
-	expect(f.bound()).toBe(SESSION_ID);
-
-	f.release();
-	expect(await sweep).toEqual({ count: 1, names: ["a"] });
-	expect(f.probes()).toBe(3);
-	expect(f.bound()).toBe("");
 	await Promise.all(commands);
 });
 

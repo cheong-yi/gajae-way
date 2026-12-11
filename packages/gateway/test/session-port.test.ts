@@ -1683,7 +1683,7 @@ test("liveness carries the host's activity {state, at} from session inspect, and
 	expect(await port.liveness(target)).toEqual({ live: true, disowned: false });
 	session = { live: true };
 	expect(await port.liveness(target)).toEqual({ live: true, disowned: false });
-	session = { live: false };
+	session = { sessionId: "owned", live: false };
 	exitCode = 1;
 	expect(await port.liveness(target)).toEqual({ live: undefined, disowned: false });
 	exitCode = 0;

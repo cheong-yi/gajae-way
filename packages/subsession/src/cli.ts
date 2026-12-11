@@ -23,11 +23,7 @@ export type CliRunner = (
 	options?: {
 		readonly timeoutMs?: number;
 		readonly priority?: "interactive" | "background";
-		/**
-		 * Longest wait for a slot in the runner's command pool. When set, `timeoutMs`
-		 * covers execution only and starts when the command gets its slot. When
-		 * unset, `timeoutMs` covers the wait and the execution together.
-		 */
+		/** Longest wait for a pool slot. When set, `timeoutMs` starts once the command holds its slot. */
 		readonly queueTimeoutMs?: number;
 	},
 ) => Promise<CliResult>;

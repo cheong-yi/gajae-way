@@ -135,11 +135,7 @@ export interface SessionPort {
 	promptRefusal?(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
-	/**
-	 * `queueTimeoutMs` gives the probe its own wait for a command slot, so its
-	 * timeout starts when it gets the slot. A probe that outlasts either limit
-	 * reads as unknown, never as dead.
-	 */
+	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
 	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
@@ -1188,6 +1184,8 @@ export class BrokerSessionPort implements SessionPort {
 			ok?: unknown;
 			result?: {
 				session?: {
+					sessionId?: unknown;
+					ambiguous?: unknown;
 					live?: unknown;
 					deleted?: unknown;
 					locator?: { cwd?: unknown };
@@ -1208,7 +1206,9 @@ export class BrokerSessionPort implements SessionPort {
 		if (result.exitCode !== 0 || envelope.ok !== true)
 			throw new GjcCliUnavailableError("session inspect did not provide a successful envelope");
 		const session = envelope.result?.session;
-		const live = session?.live;
+		// A dead row is proof only when it is exclusive to this session, as in #inspectHost.
+		const exclusive = session?.sessionId === input.sessionId && session.ambiguous !== true;
+		const live = session?.live === false && !exclusive ? undefined : session?.live;
 		const state = session?.activity?.state;
 		const at = session?.activity?.at;
 		const workspace = session?.locator?.cwd;

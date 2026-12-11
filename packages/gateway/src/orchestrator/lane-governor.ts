@@ -28,10 +28,7 @@ const HELD_JOB_STATES = new Set(["awaiting_operator", "stalled"]);
  */
 /**
  * How long a dead-session sweep probe may wait for a slot in the shared gjc
- * command pool. The probe's own 10s timeout starts once it has the slot, so a
- * busy pool delays the sweep instead of making every probe read as unanswered.
- * The limit is one reconcile period: a probe that cannot get a slot in that
- * time reads as unknown, the lane stays, and the next sweep asks again.
+ * command pool: one reconcile period. Its 10s timeout starts once it has the slot.
  */
 export const DEAD_SWEEP_PROBE_QUEUE_MS = 60_000;
 const UNPROVEN_END_STATES = new Set(["attempt_ended", "terminal_uncertain", "terminal_missing_receipt", "failed"]);
@@ -483,10 +480,10 @@ export class LaneGovernor {
 	 * Force-retire a lane whose session is provably dead or disowned by the broker.
 	 * Unlike normal retire, this skips attempt-state checks and requires liveness
 	 * proof that the session is gone. If successful, closes as host_lost and rebinds
-	 * the epoch with reason operator_force. `probeQueueMs` gives the liveness proof
-	 * its own wait for a command slot; the dead-session sweep passes it.
+	 * the epoch with reason operator_force. A dead-session sweep nomination also gives
+	 * each liveness proof the sweep's own wait for a command slot.
 	 */
-	forceRetire(name: string, nominated?: DeadSessionNomination, probeQueueMs?: number): Promise<LaneRetireOutcome> {
+	forceRetire(name: string, nominated?: DeadSessionNomination): Promise<LaneRetireOutcome> {
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({
 				retired: false,
@@ -500,7 +497,7 @@ export class LaneGovernor {
 				await this.#recoveryGate?.();
 				if (this.#stopped)
 					return { retired: false as const, sessionKey: workSessionKey(name), reason: "gateway is stopping" };
-				return await this.#forceRetire(name, nominated, probeQueueMs);
+				return await this.#forceRetire(name, nominated);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
 				this.#log(`lane_force_retire_failed name=${name} reason=${detail}`);
@@ -515,8 +512,9 @@ export class LaneGovernor {
 		return task;
 	}
 
-	#forceRetire(name: string, nominated?: DeadSessionNomination, probeQueueMs?: number): Promise<LaneRetireOutcome> {
+	#forceRetire(name: string, nominated?: DeadSessionNomination): Promise<LaneRetireOutcome> {
 		const sessionKey = workSessionKey(name);
+		const probeQueueMs = nominated ? DEAD_SWEEP_PROBE_QUEUE_MS : undefined;
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({ retired: false, sessionKey, reason: "broker_authority_quarantined" });
 		// Unlike normal retire, we check the lane exists but do NOT check if an attempt is open.
@@ -771,17 +769,12 @@ export class LaneGovernor {
 				}
 				repo = process.cwd();
 			}
-			// This probe and each proof forceRetire repeats get the sweep's own queue budget.
 			const liveness = await this.#safeLiveness(lane.sessionId, repo, DEAD_SWEEP_PROBE_QUEUE_MS);
 			if (liveness.live !== false && !liveness.disowned) continue; // Session is still live
 			if (this.#doneHeld(lane, liveness)) continue;
 			try {
 				// forceRetire re-proves this nomination and the hold under the lane lock.
-				const outcome = await this.forceRetire(
-					lane.name,
-					{ sessionId: lane.sessionId, now },
-					DEAD_SWEEP_PROBE_QUEUE_MS,
-				);
+				const outcome = await this.forceRetire(lane.name, { sessionId: lane.sessionId, now });
 				if (outcome.retired) retired.push(lane.name);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
@@ -868,9 +861,7 @@ export class LaneGovernor {
 		// A retried release can arrive after its binding was already cleared.
 		if (sessionId === "") return { live: false, disowned: true };
 		if (!this.#port.liveness) return { live: undefined, disowned: false };
-		return await this.#port.liveness(
-			queueTimeoutMs === undefined ? { sessionId, repo } : { sessionId, repo, queueTimeoutMs },
-		);
+		return await this.#port.liveness({ sessionId, repo, queueTimeoutMs });
 	}
 
 	/**

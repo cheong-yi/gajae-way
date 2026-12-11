@@ -962,11 +962,8 @@ export class GlobalGjcClient {
 	): Promise<CliResult> {
 		this.#assertAgentDirIdentity(true);
 		const timeout = integer(requestedTimeout, COMMAND_TIMEOUT_MS, 1);
-		// Without a queue budget the wait for a slot and the execution share `timeout`.
-		// With one, the wait has its own limit and the execution gets all of `timeout`
-		// from the moment it holds a slot.
-		const ownQueueBudget = requestedQueueTimeout !== undefined;
-		const queueTimeout = ownQueueBudget ? integer(requestedQueueTimeout, timeout, 1) : timeout;
+		// With its own queue budget a command gets all of `timeout` once it holds a slot.
+		const queueTimeout = integer(requestedQueueTimeout, timeout, 1);
 		const queueDeadline = Date.now() + queueTimeout;
 		// Interactive callers may use the whole pool; background commands at most half of it.
 		const maxBackground = Math.ceil(this.#maxPoolSize / 2);
@@ -990,8 +987,7 @@ export class GlobalGjcClient {
 				const i = this.#queue.indexOf(entry);
 				if (i >= 0) this.#queue.splice(i, 1);
 			}
-			// stop() wakes every waiter. One that requeued here would hold its caller
-			// until the queue deadline on a client that will never free a slot for it.
+			// stop() wakes every waiter; one that requeued would wait out its queue deadline.
 			if (this.#stopped) this.#unavailable("client stopped");
 			// Local pool congestion is a per-call failure, never broker evidence:
 			// reporting it as an outage failed every other caller while the broker
@@ -1003,7 +999,7 @@ export class GlobalGjcClient {
 		this.#inflight++;
 		if (priority === "background") this.#backgroundInFlight++;
 		try {
-			const remaining = ownQueueBudget ? timeout : Math.max(1, queueDeadline - Date.now());
+			const remaining = requestedQueueTimeout === undefined ? Math.max(1, queueDeadline - Date.now()) : timeout;
 			const result = await this.#executeCommand(args, remaining, priority);
 			return this.#checkUnavailable(result);
 		} finally {
