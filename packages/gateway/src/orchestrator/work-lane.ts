@@ -1499,6 +1499,8 @@ export class WorkLaneManager {
 			const sessionKey = workSessionKey(request.name);
 			const check = () => {
 				this.#live();
+				// An abandonment can commit while the release waits outside the lane lock.
+				firstmateAssert(!owner.abandoned(request.name), "release_abandoned");
 				firstmateAssert(
 					isDeepStrictEqual(owner.assignment(request.name), assignment) &&
 						isDeepStrictEqual(owner.approval(request.approvalId), approval) &&

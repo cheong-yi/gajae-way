@@ -13559,3 +13559,54 @@ test("#604: a conversation's directive binds only the lanes that conversation st
 		detail: { reasonCode: "unknown_directive" },
 	});
 });
+
+// Statechart/TLA+ pass finding F1 (specs/firstmate/LaneRelease.tla, invariant OneTerminalDecision).
+// An abandonment that commits while the release waits outside the lane lock keeps a landed job
+// `done`, leaves an empty binding and a current approval. The locked `check()` re-proves
+// "not abandoned" so the release is held.
+test("a release that waited for the pane is held once an abandonment recorded the same done lane", async () => {
+	let abandon: (() => Promise<unknown>) | undefined;
+	const checks = scriptedChecks({ prNumber: 611, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({
+		checkStatusClient: checks.client,
+		awaitPaneIdle: async () => {
+			await abandon?.();
+		},
+	});
+	const start = await startWorker(f);
+	if (!start.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, start.opRef);
+	checks.set({ prNumber: 611, status: "green", failingChecks: [] });
+	await pollUntil(f, () => f.job().state === "done");
+	const input = await approvalInput(f, start.opRef);
+	const approved = await f.manager.approveFirstmate(input);
+	if (!approved.recorded) throw new Error(approved.reason);
+	settleReportDelivery(f, start.opRef);
+	const prefix = `firstmate-outcome/checks/${createHash("sha256").update(f.assignment.taskId).digest("hex")}/`;
+	const key = f.db.core.metaKeysInRange(prefix, `${prefix}\uffff`)[0];
+	if (key === undefined) throw new Error("the green checks report left no outcome record");
+	const raw = f.db.core.metaGet(key);
+	if (raw === undefined) throw new Error("the checks outcome record has no body");
+	consumeReport(f, (JSON.parse(raw) as { id: string }).id);
+	abandon = () => f.manager.abandonFirstmate(f.assignment.name);
+	const result = await f.manager.retireFirstmate({
+		firstmate: {
+			name: input.name,
+			identity: input.identity,
+			ownerId: input.ownerId,
+			messageId: "release-message",
+			thread: input.thread,
+			mandateId: input.mandateId,
+			scope: input.scope,
+			approvalId: approved.approval.approvalId,
+			action: "release_session_preserve_work",
+		},
+	});
+	// The abandonment won the race while the release waited outside the lane lock.
+	expect(f.owner.abandoned(f.assignment.name)).toBe(true);
+	expect(f.job().state).toBe("done");
+	// One terminal decision per task: the release is held and records neither intent nor receipt.
+	expect(result).toMatchObject({ retired: false, held: true });
+	expect(f.owner.releaseForAttempt(start.opRef)).toBeUndefined();
+	expect(f.owner.released(f.assignment.name)).toBe(false);
+});
