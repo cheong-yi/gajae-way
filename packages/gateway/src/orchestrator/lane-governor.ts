@@ -84,7 +84,12 @@ export type LaneRetireOutcome =
 export type SweepReason = "idle" | "operator_wait_expired" | "job_done" | "job_aborted";
 
 /** Why a parked lane's job ended with its retirement. */
-export type HeldLaneRetireReason = "operator_wait_expired" | "operator_retired";
+export type HeldLaneRetireReason =
+	| "operator_wait_expired"
+	| "operator_retired"
+	| "session_dead"
+	| "session_disowned"
+	| "operator_force";
 
 /**
  * Installed by the work-lane manager: admits the one parent report for a parked lane whose
@@ -693,9 +698,36 @@ export class LaneGovernor {
 				}
 				// For dead/disowned sessions confirmed by fresh liveness check, proceed with rotation.
 			}
-			this.#database.transaction((tx) => this.#database.bindings.rotateEpoch(tx, sessionKey));
+			// The session is closed or proven gone. A job still parked for its operator ends
+			// here, in the transaction that frees the slot, as it does for the sweep and for
+			// `work retire`: an unbound row must not keep a job nothing can finish. A mapped
+			// FirstMate lane's job is ended by its owner's abandon or release, never here.
+			const settledJob = this.#job(name);
+			const parkedJob =
+				settledJob !== undefined &&
+				settledJob !== "corrupt" &&
+				HELD_JOB_STATES.has(settledJob.state) &&
+				settledJob.attempts.every((attempt) => attempt.endedAt !== undefined) &&
+				!this.#mapped(name)
+					? settledJob
+					: undefined;
+			const heldReason: HeldLaneRetireReason = liveness.disowned
+				? "session_disowned"
+				: liveness.live === false
+					? "session_dead"
+					: "operator_force";
+			const head = parkedJob ? await checkoutHead(parkedJob.lane.worktreePath) : undefined;
+			const at = new Date(this.#now()).toISOString();
+			let dispatch: (() => void) | undefined;
+			this.#database.transaction((tx) => {
+				if (parkedJob) dispatch = this.#retireParkedJob(name, parkedJob, heldReason, at, head, tx);
+				this.#database.bindings.rotateEpoch(tx, sessionKey);
+			});
+			dispatch?.();
 			const logReason = canRetireAsAbandonment ? "operator_abandoned" : "operator_force";
-			this.#log(`lane_retired name=${name} session=${lane.sessionId} reason=${logReason} closed=${closed}`);
+			this.#log(
+				`lane_retired name=${name} session=${lane.sessionId} reason=${logReason} closed=${closed}${parkedJob ? ` job=aborted cause=${heldReason}` : ""}`,
+			);
 			return { retired: true, sessionKey, sessionId: lane.sessionId, closed, forced: true };
 		});
 	}
@@ -872,8 +904,8 @@ export class LaneGovernor {
 
 	/**
 	 * Writes the terminal job of a retired parked lane in the retiring transaction and admits
-	 * its one parent report. Shared by the sweep and by `work retire`, so both end a park the
-	 * same way; only the reason differs.
+	 * its one parent report. Shared by the sweep, `work retire`, the forced retire and the
+	 * dead-session sweep, so all of them end a park the same way; only the reason differs.
 	 */
 	#retireParkedJob(
 		name: string,
@@ -1090,9 +1122,24 @@ function positiveInteger(value: number | undefined, fallback: number, name: stri
 
 /** The operator-facing reason a parked lane's job ended, kept in one place for both callers. */
 function heldRetirementNote(reason: HeldLaneRetireReason, parkedState: string, idleRetireMs: number): string {
-	return reason === "operator_wait_expired"
-		? `operator wait expired after the idle limit (${idleRetireMs}ms); the job was ${parkedState}`
-		: `operator retired the lane; the job was ${parkedState}`;
+	const limit = reason === "operator_wait_expired" ? ` (${idleRetireMs}ms)` : "";
+	return `${heldRetirementCause(reason)}${limit}; the job was ${parkedState}`;
+}
+
+/** What ended a parked lane's job, in the words its trail and its parent report both use. */
+export function heldRetirementCause(reason: HeldLaneRetireReason): string {
+	switch (reason) {
+		case "operator_wait_expired":
+			return "operator wait expired after the idle limit";
+		case "operator_retired":
+			return "operator retired the lane";
+		case "session_dead":
+			return "the lane was retired because its session was dead";
+		case "session_disowned":
+			return "the lane was retired because the broker no longer owned its session";
+		case "operator_force":
+			return "operator force-retired the lane";
+	}
 }
 
 /** The checkout's current HEAD, or undefined when the path is gone or is not a readable checkout. */

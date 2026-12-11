@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixes
+- **gateway**: `work retire NAME --force` and the dead-session sweep now end the job of a lane parked for its operator (`awaiting_operator` or `stalled`) on the first retirement, in the transaction that frees the slot. The job ends `aborted` with the cause (dead session, disowned session, or operator force), the parent gets one report after the commit, and the worktree stays. A lane mapped to a FirstMate task still leaves its job to its owner.
 - **gateway**: Retiring a lane that sits past `work.idleRetireMs` while parked for its operator (`awaiting_operator` or `stalled`) now ends the job `aborted` with the reason, frees the slot, and sends the parent one report naming the worktree, branch and head. The worktree, branch and assignment are kept. `work retire <name>` finishes a job a lane retirement already left parked, through the same terminal write, and keeps the worktree of a bound parked lane too. The report goes to the parent that started the lane even when the lane parked on a continuation, names the checkout's real HEAD, and records `parent report undeliverable` on the job when a parent lane cannot take it. A FirstMate parent that consumed a child's retirement report can be released. FirstMate-mapped lanes keep their owner path.
 
 ## [0.5.2] - 2026-11-23

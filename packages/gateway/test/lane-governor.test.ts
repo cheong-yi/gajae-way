@@ -2175,3 +2175,107 @@ test("an operator retire of a bound parked lane keeps its worktree and branch", 
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+/** A parked lane's forced or dead-session retirement, with the reporter calls it made. */
+async function forceParked(
+	state: "awaiting_operator" | "stalled",
+	liveness: { live: boolean } | "disowned",
+	via: "force" | "dead_sweep",
+	worktreePath = "/tmp/worker-repo",
+) {
+	bind("a", NOW - 30_000, SESSION_ID);
+	const port = new ScriptedSessionPort();
+	persistParked("a", state, port, worktreePath);
+	if (liveness === "disowned") port.liveness = async () => ({ live: undefined, disowned: true });
+	else port.setSessionState(SESSION_ID, { live: liveness.live, repo: worktreePath });
+	const events: string[] = [];
+	const reports: { readonly parkedState: string; readonly reason: string; readonly jobState: string }[] = [];
+	const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
+	governor.setHeldLaneReporter((_tx, _name, job, parkedState, reason) => {
+		reports.push({ parkedState, reason, jobState: job.state });
+		// Still inside the retiring transaction: the binding has not rotated yet.
+		events.push(`admit bound=${database.bindings.getSessionRecord("work/task/a")?.sessionId !== ""}`);
+		return () => {
+			events.push(`dispatch bound=${database.bindings.getSessionRecord("work/task/a")?.sessionId !== ""}`);
+		};
+	});
+	const retired =
+		via === "force" ? (await governor.forceRetire("a")).retired : (await governor.retireAllDead()).count === 1;
+	const job = () => parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!);
+	return { governor, port, retired, reports, events, job };
+}
+
+test.each([
+	["awaiting_operator", { live: false }, "force", "session_dead"],
+	["stalled", { live: false }, "force", "session_dead"],
+	["awaiting_operator", "disowned", "force", "session_disowned"],
+	["awaiting_operator", { live: false }, "dead_sweep", "session_dead"],
+	["stalled", "disowned", "dead_sweep", "session_disowned"],
+] as const)("a %s lane with liveness %j retired by %s ends its job once as %s", async (state, liveness, via, cause) => {
+	const root = await mkdtemp(join(tmpdir(), "governor-parked-force-"));
+	try {
+		database = await Store.open(":memory:");
+		const worktreePath = join(root, "a");
+		await mkdir(worktreePath, { recursive: true });
+		const f = await forceParked(state, liveness, via, worktreePath);
+		expect(f.retired).toBe(true);
+		expect(database.bindings.getSessionRecord("work/task/a")?.sessionId).toBe("");
+		// The first retirement ends the job: no second plain retire is needed.
+		expect(f.job().state).toBe("aborted");
+		expect(f.job().escalations.at(-1)).toContain(`lane retired while ${state}`);
+		expect(f.reports).toEqual([{ parkedState: state, reason: cause, jobState: "aborted" }]);
+		// Admission rides the retiring transaction; dispatch follows its commit.
+		expect(f.events).toEqual(["admit bound=true", "dispatch bound=false"]);
+		expect(existsSync(worktreePath)).toBe(true);
+		// Nothing is left for a second retirement, and no second report is made.
+		expect(await f.governor.retire("a", "operator")).toEqual({
+			retired: false,
+			sessionKey: "work/task/a",
+			reason: "no bound lane for that name; its job is already aborted",
+		});
+		expect(f.reports).toHaveLength(1);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("a forced retire of a live parked lane is refused and leaves the park untouched", async () => {
+	database = await Store.open(":memory:");
+	const f = await forceParked("awaiting_operator", { live: true }, "force");
+	expect(f.retired).toBe(false);
+	expect(database.bindings.getSessionRecord("work/task/a")?.sessionId).toBe(SESSION_ID);
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(f.reports).toEqual([]);
+});
+
+test("a forced retire whose close fails on a session not proven gone ends no parked job", async () => {
+	database = await Store.open(":memory:");
+	bind("a", NOW - 30_000, SESSION_ID);
+	const port = new ScriptedSessionPort();
+	persistParked("a", "awaiting_operator", port);
+	// Dead at nomination, unknown again after the failed close: the proof is gone.
+	let probes = 0;
+	port.liveness = async () => (probes++ === 0 ? { live: false, disowned: false } : { live: true, disowned: false });
+	port.close = async () => {
+		throw new Error("close refused");
+	};
+	let reports = 0;
+	const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
+	governor.setHeldLaneReporter(() => {
+		reports++;
+		return undefined;
+	});
+	expect((await governor.forceRetire("a")).retired).toBe(false);
+	expect(database.bindings.getSessionRecord("work/task/a")?.sessionId).toBe(SESSION_ID);
+	expect(parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!).state).toBe("awaiting_operator");
+	expect(reports).toBe(0);
+});
+
+test("a forced retire of a mapped FirstMate parked lane leaves its job to the owner", async () => {
+	database = await Store.open(":memory:");
+	mapLanes("a");
+	const f = await forceParked("awaiting_operator", { live: false }, "force");
+	// The owner's abandon or release writes this job's end; the forced path never does.
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(f.reports).toEqual([]);
+});

@@ -102,6 +102,7 @@ import {
 	dirtyCheckout,
 	type HeldLaneReporter,
 	type HeldLaneRetireReason,
+	heldRetirementCause,
 	type LaneForceRetireReason,
 	type LaneGovernor,
 	laneJobIdentity,
@@ -5033,10 +5034,7 @@ export class WorkLaneManager {
 		const parent = owner?.parent;
 		if (!owner || !parent) return undefined;
 		const recorded = job.checkpoints.at(-1)?.sha ?? job.baselineSha;
-		const why =
-			reason === "operator_wait_expired"
-				? `operator wait expired after the idle limit (job was ${parkedState})`
-				: `operator retired the lane (job was ${parkedState})`;
+		const why = `${heldRetirementCause(reason)} (job was ${parkedState})`;
 		const text = utf8Prefix(
 			`[lane ${name}] retired: ${why}\nworktree=${job.lane.worktreePath}\nbranch=${job.lane.branch}\nhead=${head ?? `unreadable (last recorded ${recorded ?? "none"})`}`,
 			2048,
