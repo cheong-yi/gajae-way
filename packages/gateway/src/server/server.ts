@@ -198,6 +198,7 @@ import {
 } from "./model-command";
 import { checkOutboundFile, deterministicFileDeliveryId } from "./outbound-files";
 import { type PanelResponseKind, PermissionPanels } from "./permission-panels";
+import { runReconcileSweeps } from "./reconcile-sweeps";
 import { RestartNotices, restartNoticeText } from "./restart-notice";
 import { composeSpeakerLabel, composeTurnHeader } from "./speaker";
 
@@ -1364,22 +1365,24 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const reconcileTimer = setInterval(() => {
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
-		void personaSessions
-			.recover()
-			.then(async () => {
-				await personaSessions.sweepIdleHosts();
-				await sweepIdleSessions(runtime, options.database);
-			})
-			.catch((error: unknown) => console.error(`persona recovery sweep failed: ${diagnostic(error)}`));
-		void work
-			.recover()
-			.then(async () => {
-				await lanes.sweep();
-				await work.sweepFirstmate();
+		void runReconcileSweeps(
+			{
+				persona: async () => {
+					await personaSessions.recover();
+					await personaSessions.sweepIdleHosts();
+					await sweepIdleSessions(runtime, options.database);
+				},
+				lanes: async () => {
+					await work.recover();
+					await lanes.sweep();
+					await work.sweepFirstmate();
+				},
 				// Also release dead/disowned lanes via reconciliation
-				await lanes.retireAllDead();
-			})
-			.catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
+				retireDead: async () => await lanes.retireAllDead(),
+				log: (line) => console.error(line),
+			},
+			diagnostic,
+		);
 	}, 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {
