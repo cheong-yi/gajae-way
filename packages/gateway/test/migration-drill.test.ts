@@ -600,7 +600,7 @@ test("FirstMate is one migration at schema 44 after upstream schema 43", async (
 	const source = await Bun.file(new URL("../src/store/migrations.ts", import.meta.url)).text();
 	const marker = "if (current " + String.fromCharCode(60) + " 44)";
 	const start = source.indexOf(marker);
-	expect(LATEST_SCHEMA_VERSION).toBe(46);
+	expect(LATEST_SCHEMA_VERSION).toBe(47);
 	expect(source.slice(0, start)).toContain("session.close_if_idle");
 	expect(start).toBeGreaterThan(0);
 	const nextMarker = "if (current " + String.fromCharCode(60);
@@ -741,6 +741,59 @@ test("schema 46 rebuilds broker_operations when recorded schema 43 lacks session
 		after.close();
 		expect(sql).toContain("session.close_if_idle");
 		expect(heal).toEqual([{ version: 46 }]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema 47 adds source_op_ref to a recorded schema 46 and fills it only for an attempt's own report", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-report-source-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const current = await Store.open(path);
+		current.close();
+		const raw = new Database(path);
+		raw.exec("ALTER TABLE lane_reports DROP COLUMN source_op_ref; DELETE FROM schema_migrations WHERE version = 47");
+		const report = (id: string, ref: string) =>
+			raw.run(
+				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_seq, created_at, updated_at) VALUES (?, 'parent', 'child', ?, 'body', NULL, 'pending', 0, ?, ?)",
+				[id, ref, "2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z"],
+			);
+		// One report is an attempt's own outcome; the other is a lane event whose ref names no attempt.
+		raw.exec("PRAGMA foreign_keys = OFF");
+		const columns = raw
+			.query<{ name: string; notnull: number; dflt_value: string | null }, []>(
+				"PRAGMA table_info(work_attempt_runtime)",
+			)
+			.all();
+		const names = columns.map((column) => column.name);
+		raw.run(
+			`INSERT INTO work_attempt_runtime (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`,
+			columns.map((column) =>
+				column.name === "op_ref" ? "gw-own-attempt" : column.notnull && column.dflt_value === null ? "{}" : null,
+			),
+		);
+		report(`lane-report-${"a".repeat(64)}`, "gw-own-attempt");
+		report(`lane-report-${"b".repeat(64)}`, "checks-child-event");
+		raw.close();
+
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		upgraded.close();
+
+		const after = new Database(path, { readonly: true });
+		const rows = after
+			.query<{ child_op_ref: string; source_op_ref: string | null }, []>(
+				"SELECT child_op_ref, source_op_ref FROM lane_reports ORDER BY report_id",
+			)
+			.all();
+		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 47").all();
+		after.close();
+		expect(rows).toEqual([
+			{ child_op_ref: "gw-own-attempt", source_op_ref: "gw-own-attempt" },
+			{ child_op_ref: "checks-child-event", source_op_ref: null },
+		]);
+		expect(heal).toEqual([{ version: 47 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

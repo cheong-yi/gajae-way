@@ -1619,6 +1619,7 @@ function prepareRootlessChild(f: Awaited<ReturnType<typeof fixture>>) {
 			parentName: "a",
 			childName: name,
 			childOpRef: opRef,
+			sourceOpRef: opRef,
 			body: "child result",
 			root: null,
 		},

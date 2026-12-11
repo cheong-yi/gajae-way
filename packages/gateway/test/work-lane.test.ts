@@ -13880,3 +13880,98 @@ test("a FirstMate parent that consumed a child's retirement report can still be 
 	});
 	expect(result).toMatchObject({ retired: true });
 });
+
+/** Completes, approves and releases the FirstMate parent `a` after its children reported. */
+async function releaseApprovedParent(
+	f: Awaited<ReturnType<typeof firstmateFixture>>,
+	start: Extract<WorkStartResult, { started: true }>,
+) {
+	f.port.complete(start.opRef, "done");
+	await until(() => Boolean(f.db.work.workAttemptGet(start.opRef)?.settledAt));
+	await f.port.runExclusive(start.sessionKey, async () => {});
+	const input = await approvalInput(f, start.opRef);
+	const approved = await f.manager.approveFirstmate(input);
+	if (!approved.recorded) throw new Error(approved.reason);
+	settleReportDelivery(f, start.opRef);
+	return f.manager.retireFirstmate({
+		firstmate: {
+			name: input.name,
+			identity: input.identity,
+			ownerId: input.ownerId,
+			messageId: "release-message",
+			thread: input.thread,
+			mandateId: input.mandateId,
+			scope: input.scope,
+			approvalId: approved.approval.approvalId,
+			action: "release_session_preserve_work",
+		},
+	});
+}
+
+/** A FirstMate parent `a` whose nested child's forced retirement concluded its checks cycle with a second report. */
+async function nestedChecksConclusion() {
+	const checks = scriptedChecks({ prNumber: 598, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ allowNested: () => true, checkStatusClient: checks.client });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(f.assignment.thread), crypto.randomUUID()));
+	f.git("push", "-q", "origin", "main");
+	const start = await startWorker(f);
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: start.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	f.port.complete(child.opRef, "child result");
+	await until(
+		() => f.job("child").state === "awaiting_checks" && f.db.work.laneReportsByParent("a")[0]?.state === "consumed",
+	);
+	f.port.setSessionState(child.sessionId, { live: false });
+	expect(await f.lanes.forceRetire("child")).toMatchObject({ retired: true });
+	await until(() => f.db.work.laneReportsByParent("a").filter((row) => row.state === "consumed").length === 2);
+	// The parent's own attempt opens no checks cycle.
+	checks.set(null);
+	const conclusion = f.db.work.laneReportsByParent("a").find((row) => row.child_op_ref !== child.opRef)!;
+	return { f, start, child, conclusion };
+}
+
+test("a FirstMate parent that consumed a child's checks conclusion can still be released", async () => {
+	const { f, start, child, conclusion } = await nestedChecksConclusion();
+	// The report keeps its own event identity and separately names the attempt it came from.
+	expect(conclusion.child_op_ref).not.toBe(child.opRef);
+	expect(conclusion.source_op_ref).toBe(child.opRef);
+	expect(f.db.work.workAttemptGet(conclusion.child_op_ref)).toBeUndefined();
+	expect(await releaseApprovedParent(f, start)).toMatchObject({ retired: true });
+});
+
+test("a child's own outcome report and its retirement report both name the attempt they came from", async () => {
+	const f = await firstmateFixture({ allowNested: () => true });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(f.assignment.thread), crypto.randomUUID()));
+	const start = await startWorker(f);
+	const { start: child } = await nestedParkedChild(f, start.sessionId, "child");
+	expect(await f.lanes.sweep(pastIdleLimit(f, "child"))).toBe(1);
+	await until(() => f.db.work.laneReportsByParent("a").length === 2);
+	const reports = f.db.work.laneReportsByParent("a");
+	expect(reports.map((report) => report.source_op_ref)).toEqual([child.opRef, child.opRef]);
+	expect(reports.filter((report) => report.child_op_ref === child.opRef)).toHaveLength(1);
+});
+
+for (const [label, source] of [
+	["no source attempt", null],
+	["another lane's attempt", "parent"],
+] as const)
+	test(`a consumed lane report recording ${label} holds the FirstMate release`, async () => {
+		const { f, start, conclusion } = await nestedChecksConclusion();
+		// A report is attributed by the source it recorded, never by the shape of its event ref.
+		const raw = new Database(join(f.directory, "gateway.db"));
+		raw.run("UPDATE lane_reports SET source_op_ref = ? WHERE report_id = ?", [
+			source === "parent" ? start.opRef : null,
+			conclusion.report_id,
+		]);
+		raw.close();
+		expect(await releaseApprovedParent(f, start)).toMatchObject({
+			retired: false,
+			reason: "release_obligations_unsettled",
+			obligations: [{ id: conclusion.report_id, reason: "lane_report_attribution_unavailable" }],
+		});
+	});

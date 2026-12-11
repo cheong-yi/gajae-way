@@ -837,6 +837,7 @@ export class WorkLaneManager {
 						parentName: runtime.parent.name,
 						childName: name,
 						childOpRef: runtime.opRef,
+						sourceOpRef: runtime.opRef,
 						body: text,
 						root,
 					},
@@ -1701,13 +1702,15 @@ export class WorkLaneManager {
 			else if (runtime.decision === "fallback") delivery(runtime.deliveryId, runtime.opRef, parent.originKey);
 		}
 		for (const report of this.#db.work.laneReportsByParent(assignment.name)) {
-			// An attempt's outcome report names that attempt. A retirement report is a lane event with
-			// its own identity; its source is the attempt that owns the child's reports.
-			const own = this.#db.work.workAttemptGet(report.child_op_ref);
-			const child = own ?? this.#heldRetirementSource(report);
+			// Every report recorded the child attempt it came from. An attempt's own outcome carries
+			// that attempt's op-ref as its event identity too; a lane event (a checks conclusion, a
+			// retirement) has its own, and its report id must still be the one its child's job derives.
+			const child = report.source_op_ref === null ? undefined : this.#db.work.workAttemptGet(report.source_op_ref);
+			const own = child?.opRef === report.child_op_ref ? child : undefined;
 			if (
 				!child ||
-				(own && own.reportId !== report.report_id) ||
+				report.report_id !==
+					(own?.reportId ?? workAttemptReportId(this.#db.instanceId, child.jobId, report.child_op_ref)) ||
 				child.parent?.kind !== "lane" ||
 				child.parent.name !== assignment.name ||
 				child.sessionKey !== workSessionKey(report.child_name)
@@ -4635,6 +4638,7 @@ export class WorkLaneManager {
 							parentName: runtime.parent.name,
 							childName: name,
 							childOpRef: runtime.opRef,
+							sourceOpRef: runtime.opRef,
 							body: text,
 							root,
 						},
@@ -4915,12 +4919,12 @@ export class WorkLaneManager {
 					this.#db.work.firstmate.clearChecksRed(assignment.taskId);
 				}
 			}
-			if (!parent) return {};
+			if (!parent || !last) return {};
 			const route = this.#admitParentReport(
 				tx,
 				name,
 				parent,
-				{ reportRef, reportId, deliveryId },
+				{ reportRef, sourceOpRef: last.opRef, reportId, deliveryId },
 				text,
 				fallbackText,
 				at,
@@ -4955,7 +4959,12 @@ export class WorkLaneManager {
 		tx: WriteTx,
 		name: string,
 		parent: WorkParent,
-		ids: { readonly reportRef: string; readonly reportId: string; readonly deliveryId: string },
+		ids: {
+			readonly reportRef: string;
+			readonly sourceOpRef: string;
+			readonly reportId: string;
+			readonly deliveryId: string;
+		},
 		text: string,
 		fallbackText: string,
 		at: string,
@@ -4986,6 +4995,7 @@ export class WorkLaneManager {
 					parentName: parent.name,
 					childName: name,
 					childOpRef: ids.reportRef,
+					sourceOpRef: ids.sourceOpRef,
 					body: fallbackText,
 					root: parent.root,
 				},
@@ -5004,16 +5014,6 @@ export class WorkLaneManager {
 			if (runtime?.parent) return runtime;
 		}
 		return undefined;
-	}
-	/** The owning attempt of a child whose retirement produced this report, or undefined when it is not one. */
-	#heldRetirementSource(report: LaneReportRow): WorkAttemptRuntime | undefined {
-		const job = this.#job(report.child_name);
-		const owner = job ? this.#owningAttempt(job) : undefined;
-		if (!job || !owner) return undefined;
-		const ours = HELD_RETIRE_REASONS.some((reason) => heldRetirementRef(reason, owner.opRef) === report.child_op_ref);
-		return ours && report.report_id === workAttemptReportId(this.#db.instanceId, job.jobId, report.child_op_ref)
-			? owner
-			: undefined;
 	}
 	/**
 	 * The one report a parked lane's parent gets when its retirement ends the job: why, and
@@ -5043,7 +5043,15 @@ export class WorkLaneManager {
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
 		if (parent.kind === "persona" && this.#db.inbox.messageExists(reportId)) return undefined;
-		const route = this.#admitParentReport(tx, name, parent, { reportRef, reportId, deliveryId }, text, text, at);
+		const route = this.#admitParentReport(
+			tx,
+			name,
+			parent,
+			{ reportRef, sourceOpRef: owner.opRef, reportId, deliveryId },
+			text,
+			text,
+			at,
+		);
 		if (route.undeliverable) return { undeliverable: route.undeliverable };
 		return () => {
 			void this.#dispatchParentReport(route).catch(() => {
@@ -6305,11 +6313,6 @@ interface ParentReportEffects {
 	readonly laneParent?: string;
 	readonly undeliverable?: string;
 }
-
-const HELD_RETIRE_REASONS = [
-	"operator_wait_expired",
-	"operator_retired",
-] as const satisfies readonly HeldLaneRetireReason[];
 
 /** The identity of a retirement report: bounded whatever the lane name, and distinct from its source attempt's op-ref. */
 function heldRetirementRef(reason: HeldLaneRetireReason, sourceOpRef: string): string {

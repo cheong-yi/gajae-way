@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 46;
+export const LATEST_SCHEMA_VERSION = 47;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1108,6 +1108,36 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				host.database
 					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 					.run(46, new Date().toISOString());
+		});
+	}
+	const sourceColumnMissing = !host.database
+		.statement<{ name: string }>("PRAGMA table_info(lane_reports)")
+		.all()
+		.some((row) => row.name === "source_op_ref");
+	if (current < 47 || sourceColumnMissing) {
+		// A lane report names the child attempt it came from apart from its event identity
+		// (child_op_ref). An attempt's own outcome report carries that attempt in both, so those
+		// rows are filled here. A lane event recorded before this column named no attempt and stays NULL.
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(lane_reports)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("source_op_ref"))
+				host.database.execute(`
+					ALTER TABLE lane_reports ADD COLUMN source_op_ref TEXT;
+					UPDATE lane_reports SET source_op_ref = child_op_ref
+						WHERE child_op_ref IN (SELECT op_ref FROM work_attempt_runtime);
+				`);
+			const recorded = host.database
+				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
+				.get(47);
+			if (recorded === null)
+				host.database
+					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+					.run(47, new Date().toISOString());
 		});
 	}
 }

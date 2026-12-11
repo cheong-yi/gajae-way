@@ -1354,7 +1354,10 @@ export interface WorkAttemptAdmissionLane {
 		readonly reportId: string;
 		readonly parentName: string;
 		readonly childName: string;
+		/** The report's event identity: its turn and delivery are keyed by it. */
 		readonly childOpRef: string;
+		/** The child attempt the report came from. An attempt's own outcome names itself in both. */
+		readonly sourceOpRef: string;
 		readonly body: string;
 		readonly root: WorkReportRoot | null;
 	};
@@ -1381,6 +1384,8 @@ export interface LaneReportRow {
 	readonly parent_name: string;
 	readonly child_name: string;
 	readonly child_op_ref: string;
+	/** The child attempt this report came from; null only on a row older than schema 47 that named none. */
+	readonly source_op_ref: string | null;
 	readonly body: string;
 	readonly root_json: string | null;
 	readonly state: LaneReportState;
@@ -1738,6 +1743,7 @@ function validateLaneReportRow(row: LaneReportRow): void {
 	workAssert(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(row.parent_name));
 	workAssert(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(row.child_name));
 	assertValidOpRef(row.child_op_ref);
+	if (row.source_op_ref !== null) assertValidOpRef(row.source_op_ref);
 	workAssert(typeof row.body === "string" && Buffer.byteLength(row.body, "utf8") <= 2048);
 	workAssert(["pending", "claimed", "consumed", "fallback", "held", "undeliverable"].includes(row.state));
 	workAssert(row.claim_kind === null || ["steer", "wake"].includes(row.claim_kind));
@@ -2112,6 +2118,7 @@ export class WorkGroup {
 						report.reportId === draft.reportId &&
 							report.parentName === draft.parent.name &&
 							report.childOpRef === opRef &&
+							report.sourceOpRef === opRef &&
 							report.childName === draft.sessionKey.slice("work/task/".length) &&
 							Buffer.byteLength(report.body, "utf8") <= 2048 &&
 							JSON.stringify(report.root) === JSON.stringify(draft.parent.root),
@@ -2578,7 +2585,7 @@ export class WorkGroup {
 		if (this.#assertLaneReportMatches(report)) return;
 		this.#db
 			.prepare(
-				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
+				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, source_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
 			)
 			.run(
 				tx,
@@ -2586,6 +2593,7 @@ export class WorkGroup {
 				report.parentName,
 				report.childName,
 				report.childOpRef,
+				report.sourceOpRef,
 				report.body,
 				report.root === null ? null : JSON.stringify(report.root),
 				createdAt,
@@ -2601,6 +2609,7 @@ export class WorkGroup {
 			existing.parent_name === report.parentName &&
 				existing.child_name === report.childName &&
 				existing.child_op_ref === report.childOpRef &&
+				existing.source_op_ref === report.sourceOpRef &&
 				(root === null ? report.root === null : report.root !== null && root.originKey === report.root.originKey),
 		);
 		return true;
