@@ -727,6 +727,14 @@ export const WORK_REFUSAL_CODES: ReadonlySet<string> = new Set([
 	"session_not_found",
 ]);
 
+/**
+ * The codes above that also prove the session admitted nothing under the op it answered.
+ * `client_ref_conflict` names an op the session already holds, so it is left out.
+ */
+export const WORK_REFUSAL_NEVER_ADMITTED: ReadonlySet<string> = new Set(
+	[...WORK_REFUSAL_CODES].filter((code) => code !== "client_ref_conflict"),
+);
+
 /** Safe diagnostics include the redacted fallback, which is not itself proof of refusal. */
 export function isWorkRefusalCause(value: unknown): value is string {
 	return typeof value === "string" && (value === "sdk_refused" || WORK_REFUSAL_CODES.has(value));

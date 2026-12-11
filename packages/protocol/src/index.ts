@@ -98,6 +98,7 @@ export {
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
 	WORK_REFUSAL_CODES,
+	WORK_REFUSAL_NEVER_ADMITTED,
 	type WorkApproveDecisionParams,
 	type WorkApproveParams,
 	type WorkApproveResult,

@@ -2055,7 +2055,7 @@ test("an unsettled assignment is not abandoned by the mapped deadline", async ()
 
 test("FirstMate abandonment records nothing until the idle-fenced worker close lands, and a later sweep retries it", async () => {
 	const f = await approvalFixture();
-	const busy = () => new GjcCliError("refused", 0, "", { code: "busy" });
+	const busy = () => new GjcCliError("refused", 0, "", { code: "busy", refused: true });
 	f.port.closeOutcomes.set(f.start.sessionId, [busy()]);
 	const binding = f.db.bindings.getSessionRecord(f.start.sessionKey);
 	expect(await f.manager.abandonFirstmate(f.assignment.name)).toEqual({ abandoned: false, reason: "session_busy" });
@@ -2132,7 +2132,7 @@ test("FirstMate release holds while the secondmate pane is busy, records no inte
 
 test("a recorded release intent whose worker close was refused is never overtaken by the mapped deadline", async () => {
 	const f = await releaseFixture();
-	f.port.closeOutcomes.set(f.start.sessionId, [new GjcCliError("refused", 0, "", { code: "busy" })]);
+	f.port.closeOutcomes.set(f.start.sessionId, [new GjcCliError("refused", 0, "", { code: "busy", refused: true })]);
 	expect(await f.manager.retireFirstmate(f.request)).toMatchObject({ retired: false, reason: "session_busy" });
 	// The intent is durable and the worker is still bound.
 	expect(f.owner.releaseForAttempt(f.start.opRef)).toBeDefined();
@@ -4065,7 +4065,7 @@ async function refuseCorrectionBusy(
 ) {
 	const send = f.port.send;
 	f.port.send = async () => {
-		throw new GjcCliError("refused", 0, "", { code: "busy" });
+		throw new GjcCliError("refused", 0, "", { code: "busy", refused: true });
 	};
 	try {
 		await expect(f.manager.startFirstmateCorrection(input, callerSessionId)).rejects.toMatchObject({
@@ -4213,12 +4213,12 @@ test("a correction refused client_ref_conflict keeps its slot and is never sent 
 	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
 });
 
-for (const code of ["steer_refused", "invalid_params", "not_running", "no_active_turn", "session_not_found"]) {
+for (const code of ["busy", "steer_refused", "invalid_params", "not_running", "no_active_turn", "session_not_found"]) {
 	test(`a correction refused ${code} spends no bound and blocks no later correction`, async () => {
 		const { f, original } = await redChecksFixture(623);
 		const send = f.port.send;
 		f.port.send = async () => {
-			throw new GjcCliError("refused", 0, "", { code });
+			throw new GjcCliError("refused", 0, "", { code, refused: true });
 		};
 		try {
 			await expect(
@@ -5425,7 +5425,7 @@ test("steer distinguishes structured refusal from transport uncertainty without 
 	const f = await fixture();
 	await started(f);
 	f.port.steer = async () => {
-		throw new GjcCliError("secret token", 0, "", { code: "busy" });
+		throw new GjcCliError("secret token", 0, "", { code: "busy", refused: true });
 	};
 	expect(await f.manager.steer({ name: "a", text: "change" })).toEqual({
 		steered: false,
@@ -9225,7 +9225,7 @@ test("torn send accepts only same-op status evidence; unknown remains open with 
 test("definitive send rejection atomically holds and enqueues one safe start-only notice", async () => {
 	const f = await fixture();
 	f.port.send = async () => {
-		throw new GjcCliError("secret", 0, "", { code: "busy" });
+		throw new GjcCliError("secret", 0, "", { code: "busy", refused: true });
 	};
 	f.setOwnerTarget(origin);
 	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toMatchObject({
@@ -9884,7 +9884,7 @@ test("rejected nested wake settles wake_unaccepted and falls back the child exac
 	f.port.send = async (input) => {
 		if (input.opRef.includes("-lr-")) {
 			wakeSendAttempts++;
-			throw new GjcCliError("refused", 0, "", { code: "busy" });
+			throw new GjcCliError("refused", 0, "", { code: "busy", refused: true });
 		}
 		return send(input);
 	};
@@ -9915,6 +9915,7 @@ test("rejected nested wake settles wake_unaccepted and falls back the child exac
 });
 
 for (const [code, expected] of [
+	["busy", "fallback"],
 	["steer_refused", "fallback"],
 	["invalid_params", "fallback"],
 	["not_running", "fallback"],
@@ -9937,7 +9938,7 @@ for (const [code, expected] of [
 			if (input.opRef.includes("-lr-")) {
 				wakeSendAttempts++;
 				if (code === "client_ref_conflict") throw new OpRefRejectedError(input.opRef, code, { code });
-				throw new GjcCliError("refused", 0, "", { code });
+				throw new GjcCliError("refused", 0, "", { code, refused: true });
 			}
 			return send(input);
 		};
@@ -9962,6 +9963,72 @@ for (const [code, expected] of [
 		expect(wakeSendAttempts).toBe(1);
 	});
 }
+
+test("a wake send answered with an unmarked code proves nothing and falls back nothing", async () => {
+	const f = await fixture({ allowNested: () => true });
+	f.setOwnerTarget(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent first result");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	f.notices.length = 0;
+	let wakeSendAttempts = 0;
+	const send = f.port.send.bind(f.port);
+	f.port.send = async (input) => {
+		if (input.opRef.includes("-lr-")) {
+			wakeSendAttempts++;
+			// The port marks a refusal only when the session answered the op itself. A code from a
+			// status read keeps the same spelling and proves nothing, so the wake stays uncertain.
+			throw new GjcCliError("refused", 0, "", { code: "session_not_found" });
+		}
+		return send(input);
+	};
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	f.port.complete(child.opRef, "child result");
+	await until(() => {
+		const [row] = f.db.work.laneReportsByParent("parent");
+		return row !== undefined && row.state !== "pending";
+	});
+	const report = f.db.work.laneReportsByParent("parent")[0]!;
+	const wake = f.db.work.workAttemptGet(report.claim_ref!)!;
+	expect(report.state).toBe("claimed");
+	expect(wake.terminal).toBeNull();
+	expect(wake.settledAt).toBeNull();
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+	await f.manager.recover();
+	expect(f.db.work.laneReportsByParent("parent")[0]?.state).toBe("claimed");
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(wakeSendAttempts).toBe(1);
+});
+
+test("a correction answered with an unmarked code stays open and spends no bound", async () => {
+	const { f, original } = await redChecksFixture(623);
+	const send = f.port.send;
+	f.port.send = async () => {
+		throw new GjcCliError("refused", 0, "", { code: "session_not_found" });
+	};
+	try {
+		await expect(
+			f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-one")),
+		).rejects.toMatchObject({ detail: { reasonCode: "send_acceptance_uncertain" } });
+	} finally {
+		f.port.send = send;
+	}
+	await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
+	const open = f.db.work.workAttemptOpen();
+	expect(open).toHaveLength(1);
+	expect(open[0]?.terminal).toBeNull();
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.checksRed(f.assignment.taskId)?.opRef).toBe(original.opRef);
+});
 
 test("uncertain nested wake keeps its claim and consumes after status acceptance without resend", async () => {
 	const f = await fixture({ allowNested: () => true });

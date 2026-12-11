@@ -10,6 +10,7 @@ import {
 	BrokerSessionPort,
 	isPermanentBindFailure,
 	isPermanentRefusal,
+	isRefusedAnswer,
 	MAX_POISONED_CREATE_ROTATIONS,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
@@ -2176,6 +2177,78 @@ for (const fixture of [
 		expect(relay.requests.filter((request) => request.operation === "turn.prompt")).toHaveLength(1);
 	});
 }
+
+test("a coded turn.prompt answer is marked a refusal the session gave", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "refusal-mark",
+		epoch: 0,
+	});
+	const relay = scriptedRelay((request) => {
+		if (request.operation !== "turn.prompt") throw new Error(`unexpected request ${request.operation}`);
+		return { ok: false, error: { code: "session_not_found" } };
+	});
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected CLI call");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo }),
+	});
+	const refusal = await port
+		.send({ sessionId: "sdk-1", repo, text: "prompt", opRef: "gw-p-mark" })
+		.catch((error: unknown) => error);
+	expect(isRefusedAnswer(refusal)).toBe(true);
+	expect((refusal as GjcCliError).details).toMatchObject({ code: "session_not_found", refused: true });
+});
+
+test("a status read that answers session_not_found is not a refusal the session gave", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "refusal-provenance",
+		epoch: 0,
+	});
+	let prompts = 0;
+	const relay = scriptedRelay((request) => {
+		if (request.operation === "turn.prompt") {
+			prompts++;
+			// The first submission is written and the host dies before answering, so the intent
+			// stays pending and the retry reads its status instead of sending again.
+			if (prompts === 1) return new Promise(() => {});
+			throw new Error("a resumed intent must not be sent again");
+		}
+		if (request.operation === "turn.result") return { ok: false, error: { code: "session_not_found" } };
+		throw new Error(`unexpected request ${request.operation}`);
+	});
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected CLI call");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo, requestTimeoutMs: 50 }),
+	});
+	const input = { sessionId: "sdk-1", repo, text: "prompt", opRef: "gw-p-provenance" };
+	await expect(port.send(input)).rejects.toBeInstanceOf(Error);
+	const resumed = await port.send(input).catch((error: unknown) => error);
+	expect(resumed).toBeInstanceOf(GjcCliError);
+	expect(isRefusedAnswer(resumed)).toBe(false);
+	expect((resumed as GjcCliError).details).toMatchObject({ code: "session_not_found" });
+	expect((resumed as GjcCliError).details).not.toHaveProperty("refused");
+	expect(prompts).toBe(1);
+	expect(relay.requests.map((request) => request.operation)).toEqual(["turn.prompt", "turn.result"]);
+});
 
 test("send waits out a `busy` refusal and resends under the same op-ref once the turn is free", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));

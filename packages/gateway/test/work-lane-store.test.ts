@@ -2769,6 +2769,44 @@ describe("work attempt durable transactions", () => {
 		}
 	});
 
+	test("a refused wake that closes a stalled lane falls back the child once, not requeues it", async () => {
+		// The caller classifies a no-progress close as stalled after closeAttempt, so the record a
+		// settle sees can be stalled while its last attempt is a refused, never-admitted wake.
+		const f = await fixture();
+		const root = { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN };
+		const linkedId = seedLinkedWakeReport(f, root);
+		const runtime = { ...f.runtime, parent: null, wakeReportId: linkedId };
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
+		const staged = f.database.transaction((tx) =>
+			updateAttempt(f.database, tx, runtime.opRef, 0, {
+				terminal: { kind: "local", observedAt: END, reasonCode: "send_rejected", refusalCode: "session_not_found" },
+				output: { ...runtime.output, disposition: "unavailable" },
+			}),
+		)!;
+		const closed = {
+			...closeAttempt({
+				record: f.record,
+				opRef: runtime.opRef,
+				endState: "failed",
+				errorCode: "send_rejected",
+				endedAt: END,
+			}),
+			state: "stalled" as const,
+		};
+		const result = f.database.transaction((tx) =>
+			settleAttempt(f.database, tx, staged.opRef, staged.version, closed, {
+				decision: "wake_unaccepted",
+				output: { ...runtime.output, disposition: "unavailable" },
+				settledAt: END,
+			}),
+		);
+		const child = f.database.work.laneReportGet(linkedId)!;
+		expect(child.state).toBe("fallback");
+		expect(result?.requeuedParent).toBeUndefined();
+		expect(result?.childFallback?.turnId).toBe("gw-child-op");
+		expect(f.database.outbox.rows()).toHaveLength(1);
+	});
+
 	test("accepted wake consumes its child and reports normally to its inherited persona", async () => {
 		const f = await fixture();
 		const root = { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN };

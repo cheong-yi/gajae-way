@@ -12,6 +12,7 @@ import {
 	originKey,
 	parseOriginKey,
 	validateOriginRef,
+	WORK_REFUSAL_NEVER_ADMITTED,
 } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
@@ -1429,24 +1430,11 @@ export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 }
 
 /**
- * Refusal codes that prove the prompt was never admitted. Each attempt sends its op once, so a
- * coded answer means the session took nothing under that op. `client_ref_conflict` is left out:
- * it names an op the session already holds. `sdk_refused` is left out: it is the redacted
- * fallback and names no code. A code absent from this set keeps the send spent.
- */
-const NEVER_ADMITTED_REFUSALS: ReadonlySet<string> = new Set([
-	"busy",
-	"steer_refused",
-	"invalid_params",
-	"not_running",
-	"no_active_turn",
-	"session_not_found",
-]);
-
-/**
  * A proven non-admission: the send never reached the session. Such an attempt spends no
  * check-driven slot, owns no message identity and blocks no later correction. Only evidence that
- * proves the session received nothing counts; an unproven send keeps its slot.
+ * proves the session received nothing counts; an unproven send keeps its slot. The refusal code
+ * is written only from an answer the port marked as a refusal, so the set that decides here is
+ * the same one the port uses to mark; `client_ref_conflict` and the redacted fallback are out.
  */
 export function workAttemptNeverSubmitted(runtime: WorkAttemptRuntime): boolean {
 	if (runtime.settledAt === null || workAccepted(runtime)) return false;
@@ -1454,7 +1442,7 @@ export function workAttemptNeverSubmitted(runtime: WorkAttemptRuntime): boolean 
 	if (terminal?.reasonCode === "send_undelivered") return true;
 	if (terminal?.reasonCode !== "send_rejected") return false;
 	// No code: this gateway refused before it called send, which is its own proof.
-	return terminal.refusalCode === undefined || NEVER_ADMITTED_REFUSALS.has(terminal.refusalCode);
+	return terminal.refusalCode === undefined || WORK_REFUSAL_NEVER_ADMITTED.has(terminal.refusalCode);
 }
 
 const WORK_REASON_CODES = new Set([

@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { containsSilenceToken, isSilenceToken, type PromptImage } from "@gajae-gateway/protocol";
+import {
+	containsSilenceToken,
+	isSilenceToken,
+	type PromptImage,
+	WORK_REFUSAL_CODES,
+	WORK_REFUSAL_NEVER_ADMITTED,
+} from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -1601,7 +1607,7 @@ export class BrokerSessionPort implements SessionPort {
 			} catch (error) {
 				// Model selection is preflight: no turn.prompt was issued yet.
 				if (!isBrokerPromptBusyRefusal(intent)) this.#releaseOperation(intent);
-				throw error;
+				throw error instanceof GjcCliError ? refusedAnswer(error) : error;
 			}
 		}
 		// The prompt is submitted on the session's resident relay so that the
@@ -1689,7 +1695,7 @@ export class BrokerSessionPort implements SessionPort {
 			// (bounded) and resend under the same op-ref before giving up.
 			if (!isSessionBusy(error)) {
 				this.#releaseOperation(submission);
-				throw error;
+				throw refusedAnswer(error);
 			}
 			// Preserve the authenticated non-acceptance before deliberately waiting.
 			// A crash here must not look like a possibly accepted submission.
@@ -1705,7 +1711,7 @@ export class BrokerSessionPort implements SessionPort {
 				} else if (sampledAt - progressAt >= stallMs)
 					throw new SessionBusyStalledError(input.sessionId, input.opRef, sampledAt - progressAt, sample);
 			}
-			if (this.#now() >= deadline) throw error;
+			if (this.#now() >= deadline) throw refusedAnswer(error);
 			submission = { ...submission, state: "complete", resultJson: JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL) };
 			if (!waited) {
 				waited = true;
@@ -1774,18 +1780,7 @@ export class BrokerSessionPort implements SessionPort {
 			// Recognized control refusals are decisions; anything else keeps its
 			// uncertain error contract (the steer may or may not have landed).
 			const code = response.error?.code;
-			if (
-				code &&
-				[
-					"busy",
-					"steer_refused",
-					"invalid_params",
-					"not_running",
-					"no_active_turn",
-					"client_ref_conflict",
-					"session_not_found",
-				].includes(code)
-			)
+			if (code && WORK_REFUSAL_CODES.has(code))
 				throw new GjcCliError("gjc sdk turn.steer refused acceptance", 0, "", { code, refused: true });
 			throw relayFailure("turn.steer", response);
 		}
@@ -3000,6 +2995,22 @@ function sanitizeSdkFailure(error: unknown): Error {
 /** Exact `busy` envelope code: the runtime refused the prompt because a turn is still running. */
 export function isSessionBusy(error: unknown): boolean {
 	return error instanceof GjcCliError && envelopeErrorCode(error.details) === SESSION_BUSY_CODE;
+}
+
+/**
+ * Marks the session's own answer to one op as a refusal: it admitted nothing under that op.
+ * Only the call that issued the op marks its answer. A failed read of the op carries the same
+ * codes unmarked, because the op may have been admitted before the session stopped answering.
+ */
+function refusedAnswer(error: GjcCliError): GjcCliError {
+	const code = envelopeErrorCode(error.details);
+	if (!code || !WORK_REFUSAL_NEVER_ADMITTED.has(code)) return error;
+	return new GjcCliError(error.message, error.exitCode, error.stderr, { ...recordOf(error.details), refused: true });
+}
+
+/** The session answered this op itself and admitted nothing under it. */
+export function isRefusedAnswer(error: unknown): boolean {
+	return error instanceof GjcCliError && recordOf(error.details)?.refused === true;
 }
 
 /** A refused relay control/query as the same GjcCliError the CLI transport raised, so callers classify once. */

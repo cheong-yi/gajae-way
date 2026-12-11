@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import type { PromptImage } from "@gajae-gateway/protocol";
+import { type PromptImage, WORK_REFUSAL_CODES } from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -6623,19 +6623,7 @@ function laneSteerText(row: InboundMessageRow, lifecycle?: PersonaTurnLifecycle)
 export function isDefinitiveSteerRejection(error: unknown): boolean {
 	if (!(error instanceof GjcCliError) || error.exitCode !== 0) return false;
 	const details = error.details as { code?: unknown; refused?: unknown } | undefined;
-	return (
-		details?.refused === true &&
-		typeof details.code === "string" &&
-		[
-			"busy",
-			"steer_refused",
-			"invalid_params",
-			"not_running",
-			"no_active_turn",
-			"client_ref_conflict",
-			"session_not_found",
-		].includes(details.code)
-	);
+	return details?.refused === true && typeof details.code === "string" && WORK_REFUSAL_CODES.has(details.code);
 }
 
 /**

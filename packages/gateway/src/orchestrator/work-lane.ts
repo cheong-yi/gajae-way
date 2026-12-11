@@ -111,6 +111,7 @@ import {
 } from "./lane-governor";
 import { sanitizeDiagnostic } from "./rebind";
 import {
+	isRefusedAnswer,
 	isSessionBusy,
 	isSessionUnavailable,
 	type SessionBinding,
@@ -2468,6 +2469,9 @@ export class WorkLaneManager {
 		this.#assertFirstmateAdmission(assignment);
 		// A recorded release, pending or done, admits no fresh work; refuse it before any bind.
 		firstmateAssert(!this.#db.work.firstmate.releaseRecorded(assignment.taskId), "task_release_pending_or_completed");
+		// The durable record still shows the hold a resumed start is about to clear, so a stalled
+		// lane with a refused tail is accepted here. The store re-checks the persisted state after
+		// the resume is written, and refuses a persisted stalled lane.
 		const job = this.#job(assignment.name);
 		// A correction the session refused outright never reached it, so it holds its ordinal but no
 		// lineage: the attempt it answers stays the predecessor, and no later correction is closed.
@@ -3372,7 +3376,8 @@ export class WorkLaneManager {
 			observer.tail?.correlate(opRef, receipt);
 			accepted = receipt.operationRef === opRef && receipt.sessionId === runtime.sessionId;
 		} catch (error) {
-			rejected = definitiveRefusal(error);
+			// The port alone marks a refusal. The same code from a status read is not one.
+			rejected = error instanceof OpRefRejectedError || isRefusedAnswer(error);
 			if (rejected) refusalCode = safeRefusal(error);
 			const code =
 				typeof error === "object" && error !== null && "details" in error
@@ -3678,7 +3683,7 @@ export class WorkLaneManager {
 			try {
 				await this.#port.steer({ sessionId: open.sessionId, repo: current.lane.worktreePath, text, clientRef });
 			} catch (error) {
-				if (definitiveSteerRefusal(error)) return { steered: false, reason: `steer_refused:${safeRefusal(error)}` };
+				if (isRefusedAnswer(error)) return { steered: false, reason: `steer_refused:${safeRefusal(error)}` };
 				throw workError("work steer acceptance uncertain", "steer_acceptance_uncertain", runtime, clientRef);
 			}
 			return { steered: true, clientRef };
@@ -5235,14 +5240,7 @@ export class WorkLaneManager {
 			if (this.#reportMutation((tx) => this.#db.work.laneReportConsume(tx, row.report_id, clientRef)))
 				this.#logLaneReportTransition(row, row.state, "consumed", "steer_accepted");
 		} catch (error) {
-			if (definitiveSteerRefusal(error)) {
-				if (safeRefusal(error) === "session_not_found") {
-					if (
-						this.#reportMutation((tx) => this.#db.work.laneReportHold(tx, row.report_id, "steer_acceptance_uncertain"))
-					)
-						this.#logLaneReportTransition(row, row.state, "held", "steer_acceptance_uncertain");
-					return;
-				}
+			if (isRefusedAnswer(error)) {
 				if (this.#reportMutation((tx) => this.#db.work.laneReportRequeue(tx, row.report_id, clientRef)))
 					this.#logLaneReportTransition(row, row.state, "pending", "steer_refused");
 				return;
@@ -5913,22 +5911,6 @@ function safeRefusal(error: unknown): string {
 				? envelopeErrorCode(error.details)
 				: undefined;
 	return code && refusalCodes.has(code) ? code : "sdk_refused";
-}
-function definitiveRefusal(error: unknown): boolean {
-	return (
-		error instanceof OpRefRejectedError ||
-		(error instanceof GjcCliError && refusalCodes.has(envelopeErrorCode(error.details) ?? ""))
-	);
-}
-function definitiveSteerRefusal(error: unknown): boolean {
-	if (
-		error instanceof GjcCliError &&
-		error.details &&
-		typeof error.details === "object" &&
-		(error.details as { refused?: unknown }).refused === true
-	)
-		return true;
-	return definitiveRefusal(error);
 }
 function safeStatus(status: PromptStatusBody): PromptStatusBody {
 	const result: { -readonly [K in keyof PromptStatusBody]: PromptStatusBody[K] } = { status: status.status };
