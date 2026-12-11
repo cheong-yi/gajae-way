@@ -100,6 +100,7 @@ import { paneClosed, paneDeliveryGuard, readChildPane, readLanePane } from "./fi
 import { GIT_COMMAND_TIMEOUT_MS, runGit, stripGitNewline } from "./git-command";
 import {
 	dirtyCheckout,
+	type HeldLaneRetireReason,
 	type LaneForceRetireReason,
 	type LaneGovernor,
 	laneJobIdentity,
@@ -481,6 +482,9 @@ export class WorkLaneManager {
 		options.lanes.setRecoveryGate(() => this.recover());
 		options.lanes.setForceRetireSettlement((name, opRef, reason, endedAt) =>
 			this.settleForceRetiredAttempt(name, opRef, reason, endedAt),
+		);
+		options.lanes.setHeldLaneReporter((tx, name, job, parkedState, reason, at, worktreeRemoved) =>
+			this.#admitHeldLaneReport(tx, name, job, parkedState, reason, at, worktreeRemoved),
 		);
 	}
 	#now(): number {
@@ -4958,6 +4962,98 @@ export class WorkLaneManager {
 			`awaiting_checks_settled jobId=${job.jobId} pr=${cycle.prNumber} outcome=${outcome.kind}${outcome.kind === "passed" ? "" : ` reason=${outcome.reason}`}`,
 		);
 		return effects;
+	}
+	/**
+	 * The one report a parked lane's parent gets when its retirement ends the job: why, and
+	 * where the work is. Admission rides the retiring transaction; delivery is dispatched after
+	 * it commits. A second report cannot happen, since a retired job is no longer parked.
+	 */
+	#admitHeldLaneReport(
+		tx: WriteTx,
+		name: string,
+		job: LaneJobRecord,
+		parkedState: string,
+		reason: HeldLaneRetireReason,
+		at: string,
+		worktreeRemoved: boolean,
+	): (() => void) | undefined {
+		const last = job.attempts.at(-1);
+		const runtime = last ? this.#db.work.workAttemptGet(last.opRef) : undefined;
+		const parent = runtime?.parent ?? null;
+		if (parent === null) return undefined;
+		const head = job.checkpoints.at(-1)?.sha ?? job.baselineSha;
+		const why =
+			reason === "operator_wait_expired"
+				? `operator wait expired after the idle limit (job was ${parkedState})`
+				: `operator retired the lane (job was ${parkedState})`;
+		const text = utf8Prefix(
+			`[lane ${name}] retired: ${why}\nworktree=${job.lane.worktreePath}${worktreeRemoved ? " (removed)" : ""}\nbranch=${job.lane.branch}\nhead=${head ?? "unknown"}`,
+			2048,
+		);
+		const reportRef = `retired-${reason}-${last?.opRef ?? "none"}`;
+		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
+		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
+		if (parent.kind === "persona") {
+			if (this.#db.inbox.messageExists(reportId)) return undefined;
+			const refused =
+				Boolean(this.#options.personaHold?.(parent.originKey)) ||
+				this.#db.bindings.getSessionRecord(parent.originKey) === undefined;
+			if (refused) {
+				const payload = this.#enqueueFallback(tx, reportRef, parent.origin, text, deliveryId);
+				return () => {
+					try {
+						this.#options.deliverFallback?.(payload);
+					} catch {
+						console.error(`work_fallback_delivery_failed deliveryId=${deliveryId}`);
+					}
+				};
+			}
+			workAssert(
+				this.#db.inbox.enqueue(tx, {
+					messageId: reportId,
+					originKey: parent.originKey,
+					originRefJson: resolveLaneReportOrigin(parent, JSON.stringify(parent.origin)),
+					body: text,
+					receivedAt: at,
+					source: "lane_report",
+				}),
+			);
+			return () => {
+				try {
+					this.#options.notifyPersona?.(parent.originKey);
+				} catch {
+					console.error(`work_persona_nudge_failed origin=${parent.originKey}`);
+				}
+			};
+		}
+		if (this.#db.work.laneParentAvailable(parent.name)) {
+			this.#db.work.laneReportInsert(
+				tx,
+				{
+					reportId,
+					parentName: parent.name,
+					childName: name,
+					childOpRef: reportRef,
+					body: text,
+					root: parent.root,
+				},
+				at,
+			);
+			return () => {
+				void this.#drainLaneReports(parent.name).catch(() => {
+					console.error(`lane_report_drain_failed parent=${parent.name}`);
+				});
+			};
+		}
+		if (!parent.root) return undefined;
+		const payload = this.#enqueueFallback(tx, reportRef, parent.root.origin, text, deliveryId);
+		return () => {
+			try {
+				this.#options.deliverFallback?.(payload);
+			} catch {
+				console.error(`work_fallback_delivery_failed deliveryId=${deliveryId}`);
+			}
+		};
 	}
 	#enqueueFallback(
 		tx: WriteTx,

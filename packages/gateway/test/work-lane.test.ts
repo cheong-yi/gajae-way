@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -1385,7 +1386,7 @@ test("pane transcript and deterministic terminal outcome both stay in the pane t
 });
 
 /** The report started its own persona turn and that turn finished. */
-function consumeReport(f: Awaited<ReturnType<typeof firstmateFixture>>, reportId: string) {
+function consumeReport(f: { readonly directory: string }, reportId: string) {
 	const raw = new Database(join(f.directory, "gateway.db"));
 	try {
 		expect(
@@ -13609,4 +13610,111 @@ test("a release that waited for the pane is held once an abandonment recorded th
 	expect(result).toMatchObject({ retired: false, held: true });
 	expect(f.owner.releaseForAttempt(start.opRef)).toBeUndefined();
 	expect(f.owner.released(f.assignment.name)).toBe(false);
+});
+
+/** A live lane whose attempt ended on a missing receipt: parked for its operator, still bound. */
+async function parkedLaneFixture() {
+	let now = Date.now();
+	const nudges: string[] = [];
+	const f = await fixture({ now: () => now, ownerTarget: () => origin, notifyPersona: (key) => nudges.push(key) });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "unused");
+	let reads = 0;
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "missing", outcome: { reason: "end_turn", kind: "stopped" } },
+		summaryCompleted: true,
+	});
+	f.port.fetchWorkerOutput = async (input) => {
+		reads++;
+		return parseWorkerOutputResponse(
+			input,
+			{
+				exitCode: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: {
+						kind: "prompt",
+						clientRef: input.opRef,
+						status: "terminal_ok",
+						terminalAt: input.notBeforeMs + 1,
+						receiptState: "missing",
+					},
+				}),
+				stderr: "",
+			},
+			Date.now(),
+		);
+	};
+	await until(() => reads === 1);
+	now += 1000;
+	await until(() => reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	if (f.job().state !== "awaiting_operator") throw new Error("the lane did not park for its operator");
+	return { ...f, result };
+}
+
+test("the idle sweep retires a lane parked for its operator and reports the work it kept, once", async () => {
+	const f = await parkedLaneFixture();
+	const key = originKey(origin);
+	const job = f.job();
+	// The attempt's own report is the parent's first notice; consume it so the retirement report stands alone.
+	const runtime = f.db.work.workAttemptGet(f.result.opRef)!;
+	expect(runtime.decision).toBe("reported");
+	consumeReport(f, runtime.reportId);
+	expect(f.db.inbox.pendingCount(key)).toBe(0);
+	const stamp = f.db.bindings.sessionClock(f.result.sessionKey)?.lastActivityAt;
+	if (!stamp) throw new Error("a parked lane has no activity stamp");
+	const later = Date.parse(stamp) + f.lanes.idleRetireMs + 1;
+	expect(await f.lanes.sweep(later)).toBe(1);
+	// The job ends honestly, the slot is free, and nothing was deleted.
+	const retired = f.job();
+	expect(retired.state).toBe("aborted");
+	expect(retired.escalations.at(-1)).toContain("operator wait expired after the idle limit");
+	expect(f.db.bindings.getSessionRecord(f.result.sessionKey)?.sessionId).toBe("");
+	expect(existsSync(retired.lane.worktreePath)).toBe(true);
+	// Exactly one parent report, naming the reason and where the work is.
+	expect(f.db.inbox.pendingCount(key)).toBe(1);
+	const report = f.db.inbox.pendingOldest(key);
+	expect(report?.source).toBe("lane_report");
+	const body = report?.body ?? "";
+	expect(body).toContain("operator wait expired after the idle limit (job was awaiting_operator)");
+	expect(body).toContain(`worktree=${job.lane.worktreePath}`);
+	expect(body).toContain(`branch=${job.lane.branch}`);
+	expect(body).toContain("head=");
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	// A later sweep has nothing to nominate: no second close and no second report.
+	expect(await f.lanes.sweep(later + 2 * f.lanes.idleRetireMs)).toBe(0);
+	expect(f.db.inbox.pendingCount(key)).toBe(1);
+	expect(existsSync(retired.lane.worktreePath)).toBe(true);
+});
+
+test("work retire finishes a stranded parked lane: the job ends aborted and the parent hears it once", async () => {
+	const f = await parkedLaneFixture();
+	const key = originKey(origin);
+	const job = f.job();
+	const runtime = f.db.work.workAttemptGet(f.result.opRef)!;
+	consumeReport(f, runtime.reportId);
+	expect(f.db.inbox.pendingCount(key)).toBe(0);
+	// The stranded shape: the binding is gone, the job is still parked.
+	f.db.transaction((tx) => f.db.bindings.rotateEpoch(tx, f.result.sessionKey));
+	expect(await f.lanes.retire("a", "operator")).toMatchObject({ retired: true, sessionId: "", closed: false });
+	const retired = f.job();
+	expect(retired.state).toBe("aborted");
+	expect(retired.escalations.at(-1)).toContain("operator retired the lane");
+	expect(existsSync(retired.lane.worktreePath)).toBe(true);
+	expect(f.db.inbox.pendingCount(key)).toBe(1);
+	const report = f.db.inbox.pendingOldest(key);
+	expect(report?.source).toBe("lane_report");
+	expect(report?.body).toContain("operator retired the lane (job was awaiting_operator)");
+	expect(report?.body).toContain(`worktree=${job.lane.worktreePath}`);
+	expect(report?.body).toContain(`branch=${job.lane.branch}`);
+	// The second attempt names the real state instead of denying the lane exists.
+	expect(await f.lanes.retire("a", "operator")).toMatchObject({
+		retired: false,
+		reason: "no bound lane for that name; its job is already aborted",
+	});
+	expect(f.db.inbox.pendingCount(key)).toBe(1);
 });

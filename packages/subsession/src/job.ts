@@ -727,6 +727,25 @@ export function abortJob(input: AbortJobInput): LaneJobRecord {
 		escalations: Object.freeze([...input.record.escalations, `${input.at} operator abandoned the lane: ${input.note}`]),
 	});
 }
+
+/**
+ * Ends a sticky hold (`stalled` / `awaiting_operator`) that no operator answered, when
+ * its lane is retired. The job becomes `aborted`, never continuable, and the trail says
+ * who ended it and why. Any other state is returned unchanged.
+ */
+export function retireHeldJob(input: AbortJobInput): LaneJobRecord {
+	if (input.record.state !== "stalled" && input.record.state !== "awaiting_operator") return input.record;
+	return Object.freeze({
+		...input.record,
+		state: "aborted",
+		updatedAt: input.at,
+		escalations: Object.freeze([
+			...input.record.escalations,
+			`${input.at} lane retired while ${input.record.state}: ${input.note}`,
+		]),
+	});
+}
+
 export function acknowledgeHold(input: AcknowledgeHoldInput): LaneJobRecord {
 	if (input.record.state !== "stalled" && input.record.state !== "awaiting_operator") {
 		return input.record;

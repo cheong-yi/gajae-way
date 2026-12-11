@@ -173,9 +173,11 @@ test("attempt, lane-job and delivery transitions are journaled through a held la
 	expect(attempt.at(-1)).toBe("attempt_settled");
 	const job = journalTypes(path, "lane_job", held.runtimes[0].jobId);
 	expect(job[0]).toBe("lane_job_running");
-	expect(job.at(-1)).toBe("lane_job_awaiting_operator");
+	// Retiring a held lane ends the job: the journal's last lane-job state is the honest end.
+	expect(job).toContain("lane_job_awaiting_operator");
+	expect(job.at(-1)).toBe("lane_job_aborted");
 	expect(journalTypes(path, "delivery", held.runtimes[0].deliveryId)[0]).toBe("delivery_queued");
 
 	const final = await assertReplayRebuildsLive(f);
-	expect(final.laneJobs[0]?.state).toBe("awaiting_operator");
+	expect(final.laneJobs[0]?.state).toBe("aborted");
 }, 60_000);

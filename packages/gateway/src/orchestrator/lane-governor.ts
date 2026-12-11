@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:f
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { LogLevel } from "@gajae-gateway/log";
 import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol";
-import { type LaneJobRecord, parseLaneJobRecord } from "@gajae-gateway/subsession";
+import { type LaneJobRecord, parseLaneJobRecord, retireHeldJob } from "@gajae-gateway/subsession";
 import { DEFAULT_WORK_IDLE_RETIRE_MS, DEFAULT_WORK_MAX_LANES } from "../config";
 import type { Store } from "../store";
 import type { WriteTx } from "../store/tx";
@@ -14,6 +14,11 @@ export const WORK_LANE_PREFIX = "work/task/";
 
 /** Lane-job states after which a bound session is dead weight and may be retired by the sweep. */
 const TERMINAL_JOB_STATES = new Set(["done", "aborted"]);
+/**
+ * States that park the lane for its operator. They are not terminal, so retiring one must
+ * end the job honestly instead of leaving an unbound row that nothing can finish.
+ */
+const HELD_JOB_STATES = new Set(["awaiting_operator", "stalled"]);
 /**
  * Attempt end states the gateway recorded WITHOUT broker proof that the
  * operation stopped: a reaped wait (`attempt_ended`), a crash-left attempt
@@ -76,7 +81,26 @@ export type LaneRetireOutcome =
 	  }
 	| { readonly retired: false; readonly sessionKey: string; readonly reason: string };
 
-export type SweepReason = "idle" | "job_done" | "job_aborted";
+export type SweepReason = "idle" | "operator_wait_expired" | "job_done" | "job_aborted";
+
+/** Why a parked lane's job ended with its retirement. */
+export type HeldLaneRetireReason = "operator_wait_expired" | "operator_retired";
+
+/**
+ * Installed by the work-lane manager: admits the one parent report for a parked lane whose
+ * retirement ends its job. Runs in the retrying transaction; the returned dispatch runs after
+ * the commit. The governor writes the terminal job itself, so a missing reporter costs the
+ * notice, never the honest state.
+ */
+export type HeldLaneReporter = (
+	tx: WriteTx,
+	name: string,
+	job: LaneJobRecord,
+	parkedState: string,
+	reason: HeldLaneRetireReason,
+	at: string,
+	worktreeRemoved: boolean,
+) => (() => void) | undefined;
 
 /** What a sweep observed when it nominated a lane; re-proven under the lane lock. */
 export interface SweepNomination {
@@ -142,6 +166,7 @@ export class LaneGovernor {
 	readonly #now: () => number;
 	readonly #log: (line: string, level?: LogLevel) => void;
 	#recoveryGate?: () => Promise<void>;
+	#heldLaneReporter?: HeldLaneReporter;
 	#forceRetireSettlement?: ForceRetireSettlement;
 	#stopped = false;
 	readonly #mutations = new Set<Promise<unknown>>();
@@ -165,6 +190,11 @@ export class LaneGovernor {
 	/** Installed by the attempt owner so forced retirement settles history and runtime atomically. */
 	setForceRetireSettlement(settle: ForceRetireSettlement): void {
 		this.#forceRetireSettlement = settle;
+	}
+
+	/** Installed by the attempt owner so a parked lane's retirement reaches its parent once. */
+	setHeldLaneReporter(reporter: HeldLaneReporter): void {
+		this.#heldLaneReporter = reporter;
 	}
 
 	#mapped(name: string): boolean {
@@ -317,7 +347,9 @@ export class LaneGovernor {
 			if (!lane && expected && expected.sessionId !== "")
 				return { retired: false, sessionKey, reason: "lane is no longer bound since it was selected" };
 			if (!lane && decision) return this.#retireUnbound(name, decision);
-			if (!lane) return { retired: false, sessionKey, reason: "no bound lane for that name" };
+			// A lane whose binding is already gone but whose job is still parked for an
+			// operator is finished by the same terminal write the sweep uses.
+			if (!lane) return this.#retireParkedUnbound(name, sessionKey, reason);
 			if (expected && lane.sessionId !== expected.sessionId)
 				return { retired: false, sessionKey, reason: `lane was rebound to ${lane.sessionId} since it was selected` };
 			if (lane.attemptOpen) return unsettled(sessionKey, lane);
@@ -349,6 +381,13 @@ export class LaneGovernor {
 			// or a crash-left attempt may still be running.
 			const runtime = await this.#runtimeSettled(record, lane.sessionId, repo);
 			if (!runtime.settled) return { retired: false, sessionKey, reason: runtime.reason };
+			// A park for the operator is not a terminal job. Ending the lane must end the
+			// job too, in the transaction that frees the slot, or the unbound row keeps a
+			// job nothing can finish. A FirstMate owner decision writes its own end.
+			const parkedJob =
+				decision === undefined && record !== undefined && HELD_JOB_STATES.has(record.state) ? record : undefined;
+			const heldReason: HeldLaneRetireReason =
+				expected?.reason === "operator_wait_expired" ? "operator_wait_expired" : "operator_retired";
 			if (decision) {
 				const held = await decision.prepare();
 				if (held) return { retired: false, sessionKey, reason: held };
@@ -368,6 +407,7 @@ export class LaneGovernor {
 			// the durable lane path and its unpushed commits resumable, and an owner
 			// decision never discards its task checkout.
 			const repositoryPath = record?.lane.repositoryPath ?? record?.lane.repository;
+			let worktreeRemoved = false;
 			if (!expected && !decision && record?.lane.worktreePath && repositoryPath) {
 				try {
 					await this.#cleanupWorktree(
@@ -382,12 +422,20 @@ export class LaneGovernor {
 					this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
 					return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
 				}
+				worktreeRemoved = true;
 			}
 
+			const at = new Date(this.#now()).toISOString();
+			let dispatch: (() => void) | undefined;
 			this.#database.transaction((tx) => {
 				decision?.commit(tx);
+				if (parkedJob) {
+					const retired = this.#retireParkedJob(name, parkedJob, parkedJob.state, heldReason, at, worktreeRemoved, tx);
+					dispatch = retired;
+				}
 				this.#database.bindings.rotateEpoch(tx, sessionKey);
 			});
+			dispatch?.();
 			this.#log(`lane_retired name=${name} session=${lane.sessionId} reason=${reason} closed=${closed}`, "info");
 			return { retired: true, sessionKey, sessionId: lane.sessionId, closed };
 		});
@@ -707,7 +755,10 @@ export class LaneGovernor {
 	#sweepReason(lane: ActiveLane): SweepReason | undefined {
 		if (lane.attemptOpen) return undefined;
 		if (TERMINAL_JOB_STATES.has(lane.state)) return `job_${lane.state}` as SweepReason;
-		return lane.idleMs >= this.idleRetireMs ? "idle" : undefined;
+		if (lane.idleMs < this.idleRetireMs) return undefined;
+		// A lane parked for its operator past the limit is retired with an honest terminal job,
+		// not unbound while still parked.
+		return HELD_JOB_STATES.has(lane.state) ? "operator_wait_expired" : "idle";
 	}
 
 	/** The ordinary sweep predicate for one bound lane. Undefined when it is not bound or must stay. */
@@ -817,6 +868,64 @@ export class LaneGovernor {
 		if (checks) return checks;
 		this.#database.transaction((tx) => decision.commit(tx));
 		this.#log(`lane_retired name=${name} session=none reason=owner_decision closed=false`, "info");
+		return { retired: true, sessionKey, sessionId: "", closed: false };
+	}
+
+	/**
+	 * Writes the terminal job of a retired parked lane in the retiring transaction and admits
+	 * its one parent report. Shared by the sweep and by `work retire`, so both end a park the
+	 * same way; only the reason differs.
+	 */
+	#retireParkedJob(
+		name: string,
+		job: LaneJobRecord,
+		parkedState: string,
+		reason: HeldLaneRetireReason,
+		at: string,
+		worktreeRemoved: boolean,
+		tx: WriteTx,
+	): (() => void) | undefined {
+		const retired = retireHeldJob({
+			record: job,
+			at,
+			note: heldRetirementNote(reason, parkedState, this.idleRetireMs),
+		});
+		this.#database.work.putLaneJob(tx, {
+			...retired,
+			laneKey: laneJobIdentity(name).laneKey,
+			json: JSON.stringify(retired),
+		});
+		return this.#heldLaneReporter?.(tx, name, retired, parkedState, reason, at, worktreeRemoved);
+	}
+
+	/**
+	 * An already-stranded lane: its binding is gone, but its job is still parked for an
+	 * operator. Finishing it here is what lets `work retire NAME` reach a row an older
+	 * sweep stranded. Nothing is deleted.
+	 */
+	#retireParkedUnbound(name: string, sessionKey: string, reason: string): LaneRetireOutcome {
+		const job = this.#job(name);
+		if (job === "corrupt")
+			return {
+				retired: false,
+				sessionKey,
+				reason: `lane job record for ${sessionKey} is corrupt; reconcile it before retiring`,
+			};
+		if (!job) return { retired: false, sessionKey, reason: "no bound lane for that name" };
+		if (job.attempts.some((attempt) => attempt.endedAt === undefined))
+			return { retired: false, sessionKey, reason: `attempt still open on ${sessionKey}; let it end first` };
+		if (!HELD_JOB_STATES.has(job.state))
+			return { retired: false, sessionKey, reason: `no bound lane for that name; its job is already ${job.state}` };
+		const at = new Date(this.#now()).toISOString();
+		const heldReason: HeldLaneRetireReason =
+			reason === "operator_wait_expired" ? "operator_wait_expired" : "operator_retired";
+		let dispatch: (() => void) | undefined;
+		this.#database.transaction((tx) => {
+			dispatch = this.#retireParkedJob(name, job, job.state, heldReason, at, false, tx);
+			this.#database.bindings.rotateEpoch(tx, sessionKey);
+		});
+		dispatch?.();
+		this.#log(`lane_retired name=${name} session=none reason=${reason} closed=false job=aborted`, "info");
 		return { retired: true, sessionKey, sessionId: "", closed: false };
 	}
 
@@ -974,6 +1083,13 @@ function positiveInteger(value: number | undefined, fallback: number, name: stri
 	if (value === undefined) return fallback;
 	if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
 	return value;
+}
+
+/** The operator-facing reason a parked lane's job ended, kept in one place for both callers. */
+function heldRetirementNote(reason: HeldLaneRetireReason, parkedState: string, idleRetireMs: number): string {
+	return reason === "operator_wait_expired"
+		? `operator wait expired after the idle limit (${idleRetireMs}ms); the job was ${parkedState}`
+		: `operator retired the lane; the job was ${parkedState}`;
 }
 
 function unsettled(sessionKey: string, lane: ActiveLane): LaneRetireOutcome {

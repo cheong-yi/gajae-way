@@ -52,6 +52,7 @@ export {
 	type RepositoryFacts,
 	recordChecksRetry,
 	reopenCompletedJob,
+	retireHeldJob,
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "./job";

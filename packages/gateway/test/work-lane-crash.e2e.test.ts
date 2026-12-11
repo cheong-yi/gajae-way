@@ -159,8 +159,9 @@ for (const [live, reason] of [
 		const retired = await client.request("work.retire", { name: "crash" });
 		expect(retired.result.retired).toBe(true);
 		const status = await client.request("work.status", { name: "crash" });
+		// Retiring a held lane ends the job: the row reports the honest end, not the old park.
 		expect(status.result).toMatchObject({
-			state: "awaiting_operator",
+			state: "aborted",
 			sessionId: "",
 			attempt: { endState: "terminal_uncertain" },
 		});

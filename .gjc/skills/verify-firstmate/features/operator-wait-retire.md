@@ -1,0 +1,44 @@
+# Operator wait retire
+
+A lane parked for its operator past `work.idleRetireMs` is retired by the idle sweep. Its job ends terminal with the reason, the conversation that started it gets one report naming the worktree, branch and head, and the worktree is kept. `work retire NAME` finishes a job an earlier retirement left parked.
+
+The operator wait is a job in `awaiting_operator` or `stalled`. It is not terminal, so a retirement that only closes the session and rotates the epoch leaves an unbound row with a live park: `ops.cycle` gates it as `stale_session_identity` and `work retire` answers "no bound lane for that name".
+
+## Sub-features
+
+- `sweep-retires-parked` retires the bound lane through the ordinary retire path once the idle limit passes.
+- `terminal-job-with-reason` leaves the job `aborted` with an escalation naming the expired operator wait, and closes the session.
+- `one-parent-report` admits exactly one report to the parent naming the worktree, branch and head.
+- `worktree-kept` keeps the worktree, branch and assignment; nothing is deleted.
+- `manual-stranded-retire` makes `work retire NAME` finish an unbound job that is still parked, and answer with the job's real state on a repeat.
+
+## How to get to it (user POV)
+
+- A conversation starts a lane and its attempt ends while the lane waits for the operator's answer. Left alone past `work.idleRetireMs`, the sweep retires it and the conversation is told where the work is.
+- An operator who finds a lane whose job is still parked and whose session binding is already gone runs `gajaeway work retire <name>`.
+
+## Driving it with verify-firstmate
+
+Preconditions:
+
+- `GAJAEWAY_HOME` is the test home. Do not drive `/home/cheongnet/gajaeway/state`.
+- Lower `work.idleRetireMs` in the test home's `config.json` to `60000` (the config minimum) for this run only. Record the value that was there before and restore it afterwards, then restart the test gateway.
+- A disposable repository and a new `SINCE` stamp. Release any FirstMate lane before destroying its repository.
+
+Steps:
+
+- **Park a lane.** Start one lane in a conversation of the test home and let its attempt end in a park. Record `gajaeway work status <name>` and its `state`.
+- **Sweep.** Leave the lane past the limit, or run the sweep by restarting the test gateway. Read the log for `lane_retired name=<name> … reason=operator_wait_expired`.
+- **Job.** `gajaeway work status <name>` reports `aborted`, and the job JSON shows the escalation `lane retired while awaiting_operator: operator wait expired after the idle limit (60000ms)`.
+- **Report.** The conversation that started the lane receives one message beginning `[lane <name>] retired: operator wait expired after the idle limit (job was awaiting_operator)` with `worktree=`, `branch=` and `head=` lines. A second sweep adds no second report.
+- **Worktree.** The worktree directory and its branch still exist, and no cleanup ran.
+- **Stranded retire.** On a lane whose binding is gone but whose job is still parked, run `gajaeway work retire <name>`. It reports `retired: true` with `sessionId: ""`, the job is `aborted` with `operator retired the lane`, and one report is admitted. A second call answers `no bound lane for that name; its job is already aborted`, not the old bare message.
+- **Evidence.** Save the status output, the gateway log lines and the parent's report. The worker JSONL stays under `$TEST_HOME/broker/agent/sessions/`.
+
+## Gotchas
+
+- A FirstMate-mapped lane is never retired by this sweep. Its owner path (abandon or release) still owns it, and `work retire` answers `firstmate_scoped_release_required`. Approval rules are unchanged.
+- An attempt that is still open is never nominated, and a close refused while the session is busy leaves the lane bound for a later sweep. There is no forced fallback.
+- A plain `work retire` of a bound lane still deletes a runtime-created worktree, as before. The report then says `worktree=<path> (removed)`. The sweep keeps it.
+- The retired row keeps `work/task/<name>` unbound. That shape is healthy only because the job is now `aborted`; a crash-left unbound row with a parked job still gates as `stale_session_identity`.
+- A lane stranded by a build older than this rule is not picked up by the sweep, because it has no bound lane. Use `work retire` for it.
