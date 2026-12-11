@@ -35,6 +35,10 @@ Steps:
 - **Stranded retire.** On a lane whose binding is gone but whose job is still parked, run `gajaeway work retire <name>`. It reports `retired: true` with `sessionId: ""`, the job is `aborted` with `operator retired the lane`, and one report is admitted. A second call answers `no bound lane for that name; its job is already aborted`, not the old bare message.
 - **Evidence.** Save the status output, the gateway log lines and the parent's report. The worker JSONL stays under `$TEST_HOME/broker/agent/sessions/`.
 
+## Run record
+
+Build `432b3574e` (gateway sha256 `ebaab40f45fedb39bc9ab772b3160c3320d08c1ee409d08b4256dec14e6d343a`, both `gajaeway-test-broker` and `gajaeway-test-gateway` running it), test home with `work.idleRetireMs` `60000`, run `operator-wait-20261211T055931Z`, 2026-12-11: not verified live for the two retirement halves. The test home had no bound lane in `awaiting_operator` or `stalled`, and the shapes this run could produce settled `completed` or `attempt_ended`; stopping the broker mid-turn made the caller time out and the dead-session sweep retire the lane `reason=operator_force`, leaving `attempt_ended`. A parked job with a live session needs the receipt-missing incident. What did pass live on that build is the new answer for an unbound terminal job, `no bound lane for that name; its job is already attempt_ended`, and two plain retires. The sweep, the terminal job, the parent report and the stranded retire are covered by `packages/gateway/test/lane-governor.test.ts` and `packages/gateway/test/work-lane.test.ts` only.
+
 ## Gotchas
 
 - A FirstMate-mapped lane is never retired by this sweep. Its owner path (abandon or release) still owns it, and `work retire` answers `firstmate_scoped_release_required`. Approval rules are unchanged.
