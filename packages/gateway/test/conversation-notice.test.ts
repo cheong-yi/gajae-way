@@ -64,6 +64,11 @@ test("every conversation is told to stay responsive: no foreground waits, answer
 	expect(notice).toContain('gajaeway work start <name> --cwd "$PWD" "<task>"');
 	expect(notice).toContain("--repo <path-or-url>");
 	expect(notice).toContain("internal report, not a chat post");
+	// Owner attention scan 2026-12-11: "Say what you started" drew announce-the-work openers ahead of the answer.
+	expect(notice).toContain(
+		"Give the answer first. If you started a background job or lane, name it in one line after the answer, then end the turn without waiting for it.",
+	);
+	expect(notice).not.toContain("Say what you started");
 	expect(notice).toContain("FirstMate must not use that ordinary start for an assignment");
 	expect(notice).toContain("The secondmate starts the lane");
 	// Owner decision 2026-11-27: a same-task follow-up is a correction into the settled bound lane; unrelated work gets a new secondmate.
