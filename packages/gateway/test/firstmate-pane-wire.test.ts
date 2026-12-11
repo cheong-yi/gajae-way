@@ -297,7 +297,9 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		expect(firstmatePreamble).toContain("Below deck: progress, retries, timings, commands, mechanics. Never news.");
 		expect(firstmatePreamble).toContain('Say "nothing needs you" only when the work is done and checked.');
 		// Owner attention scan 2026-12-11: a status question gets the state first, matching SOUL.md's State-only rule.
-		expect(firstmatePreamble).toContain("When the captain asks for status, the first line is the overall state instead, and it names what remains unchecked.");
+		expect(firstmatePreamble).toContain(
+			"When the captain asks for status, the first line is the overall state instead, and it names what remains unchecked.",
+		);
 		expect(firstmatePreamble).toContain("names the decision, risk, or finding itself");
 		expect(firstmatePreamble).not.toContain("not a status");
 		expect(firstmatePreamble).toContain('"If you say nothing:" what happens and when');
