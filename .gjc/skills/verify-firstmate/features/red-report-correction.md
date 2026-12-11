@@ -9,6 +9,7 @@ After a FirstMate lane's pushed branch has an open pull request and its checks g
 - `correction-id-in-pane-only` puts the `messageId` instruction in the pane's inbox copy only. The chat fallback and lane-parent copies carry the evidence without it.
 - `check-driven-admit` admits the pane's correction when its `messageId` is the report's, and refuses one whose `messageId` is not that report (`correction_conflict`).
 - `bound-spent-on-start` spends the hard checks bound only once the correction attempt starts, and refuses the next with `checks_correction_bound` after two.
+- `refused-send-refund` returns the slot when the session refused the correction's send and that refusal proves the send never arrived. The pane can retry under the same report id. A `client_ref_conflict` or an answer the session did not give proves nothing, and the slot stays spent. Unit tests only.
 - `red-green-done` lets a correction that fixes the failing check settle native `done` on the new head.
 
 ## How to get to it (user POV)
@@ -81,6 +82,7 @@ The stub's failing check asks for `red: <run>` instead, so the correction has on
 - A missing `origin` never reaches this path: with no remote the gateway enters `awaiting_checks` with no pull request and this file's precondition is unmet. Use `--local-origin`.
 - `attempt_ended` with `checks=red` is the report's state, not a pass and not approval. Do not report `awaiting-checks` as passed from this run.
 - An ordinary lane re-steers on red up to `AWAITING_CHECKS_RETRY_LIMIT`. A FirstMate lane never does; only the pane's correction spends the bound.
+- `refused-send-refund` is not driven live. The session must refuse a send while busy, and the test home cannot time that. `packages/gateway/test/work-lane.test.ts` covers it in `a correction whose send is refused busy spends no bound and leaves the red cycle correctable`, `the pane retries a busy-refused correction with the same red report id`, `a correction refused client_ref_conflict keeps its slot and is never sent again` and `a correction answered with an unmarked code stays open and spends no bound`. `packages/gateway/test/session-port.test.ts` covers the provenance in `a coded turn.prompt answer is marked a refusal the session gave` and `a status read that answers session_not_found is not a refusal the session gave`.
 - Only the pane's inbox row authorizes the correction. A `messageId` from the chat fallback copy or the lane-parent copy is refused with `correction_conflict`.
 - A correction while the job is `awaiting_checks` is still refused with `correction_predecessor_not_settled`, as in `awaiting-checks`. Answer the red cycle only after its report, when the attempt ended.
 - The red head is the first head the stub answers for. A lane that commits after its first red settlement but before the correction moves the head, and the new head is answered green; that settles `done` without a correction and proves nothing about this file.

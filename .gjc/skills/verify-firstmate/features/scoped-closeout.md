@@ -6,6 +6,9 @@ A FirstMate lane is retired with a closeout file. A plain retire is refused.
 
 - `plain-retire-refused` refuses `work retire <name>` for a FirstMate lane.
 - `scoped-retire` retires only through `work retire --firstmate <closeout-file>`.
+- `dirty-check-ignores-runtime-state` releases a checkout whose only untracked files are gjc runtime state under `.gjc/_session-<id>/` and `.gjc/state/sdk/`.
+- `release-held-by-abandonment` holds a release once an abandonment recorded the lane.
+- `release-after-child-report` releases a parent that consumed a nested child's report, validating the child attempt the report recorded.
 
 ## How to get to it (user POV)
 
@@ -15,15 +18,19 @@ A FirstMate lane is retired with a closeout file. A plain retire is refused.
 
 Preconditions:
 
-- The lane name and a real closeout file are known. Do not invent the closeout.
-- This file has no passing evidence.
+- The lane name and a real closeout file are known. Do not invent the closeout. `scripts/release-lane.py` writes the real one for a settled lane.
+- `scoped-retire` and `dirty-check-ignores-runtime-state` have live evidence only through the Release step of `secondmate-correction`, `red-report-correction` and `pane-parent-channel`. The last runs are on the build of `4dde264f0`. The other sub-features have unit tests only.
 
 - **Plain retire.** Run `work retire <name>` on the test socket. The result says `firstmate_scoped_release_required`.
 - **Scoped retire.** Run `work retire --firstmate <closeout-file>` only when that file is the lane's real closeout. The status then shows the lane retired.
 - **Evidence.** Keep the session JSONL. Retire does not delete it.
+- **Unit tests for what is not driven.** In `packages/gateway/test/`: `lane-governor.test.ts` has `a mapped FirstMate lane past the limit keeps its owner path instead of the sweep's terminal write` for the plain-retire refusal, and `a worktree whose repository is gone is released when only gjc runtime state is left` with `a worktree whose repository is gone is held over anything in .gjc that is not runtime state` for the dirty check. `work-lane.test.ts` has `a release that waited for the pane is held once an abandonment recorded the same done lane`, `a FirstMate parent that consumed a child's checks conclusion can still be released`, `a FirstMate parent that consumed a child's retirement report can still be released`, and `a consumed lane report recording no source attempt holds the FirstMate release`.
 
 ## Gotchas
 
 - An `operator_force` log line is not this closeout.
 - A scoped retire holds with `dirty checkout` while the worktree has a tracked change or an untracked file. Untracked gjc session runtime state under `.gjc/_session-<id>/` and `.gjc/state/sdk/` does not count; the rest of `.gjc/` does. `secondmate-correction` drives this release live.
-- Not driven. `reason=operator_force` in the gateway log is also what `forceRetire` prints for a dead-session sweep. It is not this closeout. Plain retire was not rerun.
+- `reason=operator_force` in the gateway log is also what `forceRetire` prints for a dead-session sweep. It is not this closeout.
+- The abandonment hold is a race: the abandonment must land while the release waits for the pane. The test home cannot time that, so it is not driven live.
+- A release after a child report needs a FirstMate worker that starts a nested child. No recipe drives that. `operator-wait-retire` drives only the stored `source_op_ref` under a plain parent lane.
+- A plain retire of a FirstMate lane was not rerun live.
