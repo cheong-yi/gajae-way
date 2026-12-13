@@ -562,17 +562,25 @@ An update-triggered restart stops the broker, runs journaled `broker-agent provi
 
 ## Swapping a release and rolling it back
 
-A production swap runs out of turn from a transient unit and an artifact directory, `state/artifacts/prod-swap-<commit>/`. `swap.sh` takes a quiesced copy of `gateway.db` with `VACUUM INTO`, installs the staged binaries, restarts the gateway and broker, and runs health checks. When a check fails, `swap.sh` runs `rollback.sh` in the same artifact.
+`scripts/prod-swap.sh` is the single swap path for production and the test home:
 
-`scripts/prod-swap-rollback.sh` is the rollback those swaps call:
+```sh
+scripts/prod-swap.sh --release DIR --previous LABEL --artifact DIR
+```
+
+`--release` is a staged tree with `bin/` and `SHA256SUMS` over the installed names. `--previous` labels the backups of the files the swap replaces. `--artifact` is the workspace, `state/artifacts/prod-swap-<commit>` in production, which receives `backup/gateway.db.preswap-<stamp>`, `BACKUP_TS` and `swap.manifest`. `--home`, `--state`, `--units` and `--wait` cover the test home.
+
+The swap stops every unit, verifies each one is not active, and only then takes the `VACUUM INTO` snapshot. The units stay stopped through the install, then start, then the health checks run. A snapshot taken over a live writer is not a rollback point.
+
+When a check fails the swap runs `scripts/prod-swap-rollback.sh` with the same artifact:
 
 ```sh
 scripts/prod-swap-rollback.sh --artifact DIR --previous LABEL
 ```
 
-It stops the units, restores `bin/*.prev-<LABEL>-<BACKUP_TS>`, restores the newest `backup/gateway.db.preswap-*` snapshot over the migrated database, starts the units, and fails unless the gateway reports ready. The migrated database moves to `backup/failed-db-<stamp>`, never deleted. `--home`, `--state`, `--units`, `--wait` and `--gjc-restore` cover deployments that do not use the production paths, including the test home.
+The helper changes nothing until the newest snapshot opens (`PRAGMA quick_check`) and every file the swap replaced has a `bin/<name>.prev-<LABEL>-<BACKUP_TS>` backup; a missing snapshot or backup aborts before the first stop, and every abort reports `RESULT ABORTED reason=<stage>`. It then stops and verifies the units, moves the migrated `gateway.db`, `-wal` and `-shm` to `backup/failed-db-<stamp>`, restores the snapshot, restores the backups, and starts the units. A failure before the start leaves the units stopped and the evidence in place. The swap logs `RESULT ROLLED_BACK` only when that helper exits 0; otherwise it logs `RESULT ROLLBACK_FAILED` and exits 3.
 
-The database restore is not optional. A swap migrates the schema (46 to 50 for this release), and the previous binary refuses a newer schema with "database schema 50 is newer than supported schema 47", so restoring the binaries alone leaves a gateway that cannot open its database.
+The database restore is not optional. A swap migrates the schema (46 to 50 for this release), and the previous binary refuses a newer schema with "database schema 50 is newer than supported schema 47", so restoring the files alone leaves a gateway that cannot open its database.
 
 A restore loses every row written after the snapshot. Reconcile by hand: list the lanes, FirstMate assignments, deliveries and approvals created after `BACKUP_TS`, re-drive the ones that still matter, and re-check the panes and threads they named. The migrated copy under `backup/failed-db-<stamp>` holds those rows for inspection.
 
