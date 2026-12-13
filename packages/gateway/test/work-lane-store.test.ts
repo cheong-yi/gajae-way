@@ -3300,3 +3300,19 @@ test("#778: settles and validates force-retired attempt with operator_abandoned 
 		// validateWorkRuntime is called internally when retrieving, so if we got here, validation passed
 	}
 });
+
+test("deleting a lane job drops that lane's saved prewalk choice in the same step", async () => {
+	const f = await fixture();
+	const record = f.record;
+	f.database.transaction((tx) =>
+		f.database.work.putLaneJob(tx, { ...record, laneKey: f.runtime.laneKey, json: JSON.stringify(record) }),
+	);
+	const saved = "work/task/a";
+	f.database.work.setLanePrewalk(saved, false);
+	f.database.work.setLanePrewalk("work/task/other", true);
+	f.raw.exec("DELETE FROM work_journal WHERE entity = 'lane_job'");
+	expect(f.database.replayJournal().laneJobs).toBe(1);
+	expect(f.database.work.laneJobRows(true)).toHaveLength(0);
+	expect(f.database.work.lanePrewalk(saved)).toBeUndefined();
+	expect(f.database.work.lanePrewalk("work/task/other")).toBe(true);
+});

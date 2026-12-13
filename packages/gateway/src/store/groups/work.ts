@@ -169,6 +169,13 @@ const PENDING_CORRECTION_PREFIX = "firstmate-pending-correction/";
 /** A lane's prewalk choice, kept in `meta`: a previous binary rewrites the lane record from known fields. */
 const LANE_PREWALK_PREFIX = "work-lane-prewalk/";
 
+/** A lane job stores `work-<name>`; its prewalk choice is stored under the lane's session key. */
+function lanePrewalkKeyForJob(laneKey: string): string {
+	if (laneKey.startsWith("work/task/")) return LANE_PREWALK_PREFIX + laneKey;
+	const name = laneKey.startsWith("work-") ? laneKey.slice("work-".length) : laneKey;
+	return `${LANE_PREWALK_PREFIX}work/task/${name}`;
+}
+
 /** Immutable policy/evidence stays under the existing work table owner, outside journal replay. */
 export class FirstmateStore {
 	readonly #db: GroupDb;
@@ -2425,7 +2432,14 @@ export class WorkGroup {
 		const staleJobs = staleJournalKeys("lane_job", current.laneJobs, laneJobs);
 		for (const opRef of staleAttempts)
 			this.#db.prepare("DELETE FROM work_attempt_runtime WHERE op_ref = ?").run(tx, opRef);
-		for (const jobId of staleJobs) this.#db.prepare("DELETE FROM lane_jobs WHERE job_id = ?").run(tx, jobId);
+		for (const jobId of staleJobs) {
+			// A deleted job takes its lane's saved prewalk choice with it, in the same transaction.
+			const row = this.#db.prepare("SELECT lane_key FROM lane_jobs WHERE job_id = ?").get(jobId) as {
+				readonly lane_key: string;
+			} | null;
+			if (row) this.#core.metaDelete(lanePrewalkKeyForJob(row.lane_key));
+			this.#db.prepare("DELETE FROM lane_jobs WHERE job_id = ?").run(tx, jobId);
+		}
 		for (const jobId of staleJobs) {
 			const row = laneJobs.get(jobId);
 			if (row)
