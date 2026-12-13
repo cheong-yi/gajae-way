@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Features
-- **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored on the lane, so resumes, `--firstmate-correction`, restarts and config edits keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, and the hidden continue nudge is sent at most once per session.
+- **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored on the lane and in a durable key that a rolled-back binary cannot erase, so resumes, `--firstmate-correction`, restarts, config edits and a rollback/reinstall keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, a post-commit checklist failure is reported without claiming the switch was kept, and the hidden continue nudge is sent at most once per session.
 
 ### Fixes
 - **gateway**: `work retire NAME --force` and the dead-session sweep now end the job of a lane parked for its operator (`awaiting_operator` or `stalled`) on the first retirement, in the transaction that frees the slot. The job ends `aborted` with the cause (dead session, disowned session, or operator force), the parent gets one report after the commit, and the worktree stays. A lane mapped to a FirstMate task still leaves its job to its owner.

@@ -1972,6 +1972,7 @@ describe("work operator commands", () => {
 			expect(output.connections).toBe(0);
 			expect(output.requests).toEqual([]);
 			expect(output.errors[0]).toContain("usage: gajaeway work");
+			expect(output.exitCode).toBe(USAGE_EXIT_CODE);
 		});
 	}
 

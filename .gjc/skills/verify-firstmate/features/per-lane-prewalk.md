@@ -2,29 +2,30 @@
 
 ## What it is (user POV)
 
-`gajaeway work start --prewalk` or `--no-prewalk` chooses prewalk for that one lane and overrides `work.prewalk`. A lane started with neither follows the config. The choice is stored with the lane, so a resume, a `--firstmate-correction`, a gateway restart and a later config edit keep it. `work jobs` prints `prewalk=on`, `prewalk=off`, or `prewalk=-` for a record written before the choice was stored, and `work status` returns `prewalk`.
+`gajaeway work start --prewalk` or `--no-prewalk` chooses prewalk for that one lane and overrides `work.prewalk`. A lane started with neither follows the config for that start. The choice is fixed when the lane is created, stored in a durable key and projected into the lane record, so a resume, a `--firstmate-correction`, a gateway restart, a later config edit, and a binary rollback followed by this release all keep it. `work jobs` prints `prewalk=on`, `prewalk=off`, or `prewalk=-` for a lane that predates the choice, and `work status` returns `prewalk`.
 
 ## How to get to it (user POV)
 
-- Start two lanes on disposable repositories: one with `--no-prewalk`, one with no flag while `work.prewalk` is true.
+- Start three lanes on disposable repositories: one with `--no-prewalk`, one with no flag while `work.prewalk` is true, and one whose startup model equals the executor model and level.
 
 ## Driving it with verify-firstmate
 
 Preconditions:
 
 - `doctor-test-home.sh` exits 0 with `work.prewalk=true`.
-- The lane start needs a model whose providers have credentials on the test home. On 2026-12-13 the anthropic OAuth credential was disabled there (`oauth refresh failed`), so the default profile `gajaeway` could not create a session; pass `--model <provider/model[:level]>` and note it.
+- The lane start needs a model whose providers have credentials on the test home. On 2026-12-13 the anthropic OAuth credential was expired there (`oauth refresh failed`), so the default profile `gajaeway` could not create a session; pass `--model <provider/model[:level]>` and note it.
 
 Steps:
 
-- **Off lane.** `work start NAME --cwd REPO --no-prewalk "<text>"`. The session JSONL must contain zero `prewalk-plan`, `prewalk-continue` and `prewalk-checklist` messages, zero `lane_model_switch` markers and zero `lane_model_switch_skip` entries, and no `GAJAEWAY_LANE_SWITCH`. `work status` must return `"prewalk": false` and `work jobs` must print `prewalk=off`.
-- **On lane.** Start with no prewalk flag and a planning model that differs from the executor. The session JSONL must show one `prewalk-plan`, and the first edit after a successful `todo_write` lands on the executor model with one `model_change` whose reason is `lane_model_switch <provider>/<id>:<level>`. `work status` returns `"prewalk": true`, `work jobs` prints `prewalk=on`.
+- **Off lane.** `work start NAME --cwd REPO --no-prewalk "<text>"`. The session JSONL must contain zero `prewalk-plan`, `prewalk-continue` and `prewalk-checklist` messages, zero `lane_model_switch` markers and zero `lane_model_switch_skip` entries, and no `GAJAEWAY_LANE_SWITCH`. `work status` must return `"prewalk": false`, and the lane's own row in `work jobs` must print `prewalk=off` (search the listing for the lane name; the newest row is usually another lane).
+- **On lane.** Start with no prewalk flag and a planning model that differs from the executor. The session JSONL must show one `prewalk-plan` and one `model_change` whose reason is `lane_model_switch <provider>/<id>:<level>`. The transcript's first edit after a successful `todo_write` stays on the planning model; the switch is recorded after that edit, so a lane that stops there has no executor edit at all. `work status` returns `"prewalk": true` and the lane's row prints `prewalk=on`.
 - **Skip record.** Start a lane whose startup model equals the executor model and level (`--model <executor>:<level>`). The first edit after a successful `todo_write` writes one custom entry `{"customType":"lane_model_switch_skip","data":{"reason":"same_model_and_level",...}}` and no `model_change`.
 - **Evidence.** `live-evidence.sh --since SINCE` checks the switch shape for the on lane. It exits 4 when the lane was started with `--cwd` instead of `--repo`, because it expects a `wt-` public end, and the four-part NUDGES order needs a continue nudge the model may never need. Read those two lines by hand.
 
 ## Observed on the build of `bed828101` (2026-12-13)
 
-- Off lane `nopw-nopw-20261213T051624Z`, run `nopw-20261213T051624Z`: zero nudges, zero switch markers, zero skip entries, `prewalk: false`, jobs line `prewalk=off`.
-- On lane `pw2-pw2-20261213T052752Z`, run `pw2-20261213T052752Z`: one `prewalk-plan`, one `model_change` reason `lane_model_switch opencode-go/deepseek-v4.1-flash:high` with `thinkingLevel "high"`. `live-evidence.sh` printed PASS model_change, PASS thinking level, PASS first edit on the planning model, then exit 4 on the public end only.
+- Off lane `nopw-nopw-20261213T051624Z`, run `nopw-20261213T051624Z`: zero nudges, zero switch markers, zero skip entries, `prewalk: false`.
+- On lane `pw2-pw2-20261213T052752Z`, run `pw2-20261213T052752Z`: one `prewalk-plan`, one `model_change` reason `lane_model_switch opencode-go/deepseek-v4.1-flash:high` with `thinkingLevel "high"`. `live-evidence.sh` printed PASS model_change, PASS thinking level, PASS first edit on the planning model (zero edits on the executor afterwards), then exit 4 on the public end only.
 - Skip lane `skip2-skip2-20261213T052252Z`, run `skip2-20261213T052252Z`: `lane_model_switch_skip` with reason `same_model_and_level`, detail `opencode-go/deepseek-v4.1-flash:high`, no checklist and no `model_change`.
 - The earlier off-lane attempt at 05:10 UTC (`nopw-nopw-20261213T051033Z`) never admitted: `session.create` failed with `Model profile "gajaeway" requires credentials for: anthropic`, so it proves nothing about prewalk.
+- The off lane's own `work jobs` row was not captured in that pass; the re-drive on the next build records it.

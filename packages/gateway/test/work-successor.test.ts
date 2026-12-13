@@ -1027,6 +1027,23 @@ for (const changedField of ["text", "model", "omitted model"] as const) {
 	});
 }
 
+test("an isolated successor replay refuses an opposite prewalk choice", async () => {
+	const f = await fixture(8, "M1");
+	const successor = await f.manager.start({ ...f.request(), prewalk: true });
+	if (!successor.started) throw new Error("unexpected hold");
+	expect(f.job("authorized-successor").lane.prewalk).toBe(true);
+	await f.restart();
+	await expect(f.manager.start({ ...f.request(), prewalk: true })).resolves.toMatchObject({
+		started: true,
+		alreadyStarted: true,
+		opRef: successor.opRef,
+	});
+	await expect(f.manager.start({ ...f.request(), prewalk: false })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "successor_request_mismatch" },
+	});
+});
+
 test("response-only work with no captured owner cannot infer authorization from a later target", async () => {
 	const f = await fixture(8, undefined, { runPredecessor: true, noOwner: true });
 	expect(f.runtime.parent).toBeNull();

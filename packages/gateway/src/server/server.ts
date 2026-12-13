@@ -2284,10 +2284,16 @@ async function handleRequest(
 				try {
 					const record = parseLaneJobRecord(options.database.work.laneJobJson(row.job_id) ?? "");
 					const attempt = record.attempts.at(-1);
+					// The durable key outlives a rollback binary's rewrite of the lane record.
+					const prewalk =
+						record.lane.prewalk ??
+						(row.lane_key.startsWith("work-")
+							? options.database.work.lanePrewalk(`work/task/${row.lane_key.slice("work-".length)}`)
+							: undefined);
 					return {
 						...bound,
 						// The job is the primary object; the current attempt is a detail.
-						...(record.lane.prewalk === undefined ? {} : { prewalk: record.lane.prewalk }),
+						...(prewalk === undefined ? {} : { prewalk }),
 						accepted_at: record.createdAt,
 						attempt: attempt
 							? {

@@ -144,6 +144,9 @@ export const CLI_USAGE =
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
 
+/** A bad argument list, as opposed to a runtime failure. */
+class UsageError extends Error {}
+
 /** The usage text when `command` cannot be dispatched, undefined when it can. */
 export function usageFor(command: string | undefined): string | undefined {
 	return command !== undefined && (COMMANDS as readonly string[]).includes(command) ? undefined : CLI_USAGE;
@@ -1424,7 +1427,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					else if (arg === "--prewalk" || arg === "--no-prewalk") {
 						// The choice is fixed at lane creation, so only a start may name it.
 						if (command !== "start" || prewalk !== undefined)
-							throw new Error(
+							throw new UsageError(
 								command === "start"
 									? `${usage}\n--prewalk and --no-prewalk are mutually exclusive`
 									: `${usage}\n--prewalk and --no-prewalk are start only`,
@@ -1580,7 +1583,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			const safeCause = isWorkRefusalCause(cause);
 			console.error(`work send rejected${safeCause ? ` cause=${cause}` : ""}`);
 		} else console.error(error instanceof Error ? error.message : String(error));
-		process.exitCode = 1;
+		process.exitCode = error instanceof UsageError ? USAGE_EXIT_CODE : 1;
 	}
 }
 

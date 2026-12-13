@@ -5757,6 +5757,8 @@ test("work.jobs pages newest-first so a home with many jobs stays under the fram
 			database.work.putLaneJob(tx, { ...record, laneKey: `work-job${index}`, json: JSON.stringify(record) });
 		}
 	});
+	// job2's record lost its choice to a rollback binary's rewrite; the durable key still answers.
+	database.work.setLanePrewalk("work/task/job2", true);
 	const sessionPort = sessionPortFromResponder({
 		bind: async () => ({ sessionId: "unused" }),
 		respond: async () => "",
@@ -5782,6 +5784,14 @@ test("work.jobs pages newest-first so a home with many jobs stays under the fram
 	expect(tail.result.jobs.map((job: { lane_key: string }) => job.lane_key)).toEqual(["work-job1", "work-job0"]);
 	// Each row carries the lane's stored prewalk choice; a record without one omits the field.
 	expect(tail.result.jobs.map((job: { prewalk?: boolean }) => job.prewalk)).toEqual([false, true]);
+	const oldest = await request("oldest", { limit: 3, offset: total - 3 });
+	expect(oldest.result.jobs.map((job: { lane_key: string }) => job.lane_key)).toEqual([
+		"work-job2",
+		"work-job1",
+		"work-job0",
+	]);
+	// job2's record lost its choice to a rollback binary's rewrite; the durable key still answers.
+	expect(oldest.result.jobs.map((job: { prewalk?: boolean }) => job.prewalk)).toEqual([true, false, true]);
 	expect(first.result.jobs.at(-1)?.prewalk).toBeUndefined();
 	expect(tail.result.offset).toBe(total - 2);
 	const seen = new Set<string>();

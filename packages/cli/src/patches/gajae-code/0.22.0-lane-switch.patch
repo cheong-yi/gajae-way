@@ -255,7 +255,7 @@ diff --git a/coding-agent/src/sdk/session.ts b/coding-agent/src/sdk/session.ts
 diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/session/lane-model-switch.ts
 --- a/coding-agent/src/session/lane-model-switch.ts
 +++ b/coding-agent/src/session/lane-model-switch.ts
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,285 @@
 +import type { Agent, AgentMessage, CompletedTurnContext, ThinkingLevel } from "@gajae-code/agent-core";
 +import type { Model, ToolResultMessage } from "@gajae-code/ai/core";
 +
@@ -313,6 +313,7 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +	| "no_executor_model"
 +	| "same_model_and_level"
 +	| "missing_api_key"
++	| "preparation_failed"
 +	| "commit_failed";
 +
 +/**
@@ -448,8 +449,10 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +		// One-way: consume the arm before the attempt, so a same-model skip, a
 +		// failure, or a successful switch all end the lane's planning phase.
 +		armed = false;
-+		// The stage names the reason an unexpected failure is recorded under.
-+		let stage: "resolve" | "commit" = "resolve";
++		// The stage names what an unexpected failure left behind: nothing before the
++		// commit, a possibly half-applied switch during it, and a switched lane after
++		// it. Only the first two are skips; the third keeps its landed switch.
++		let stage: "prepare" | "commit" | "committed" = "prepare";
 +		try {
 +			await options.waitForPersistence();
 +			scrubPlanNudge(turn.messages);
@@ -476,14 +479,27 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +			const marker = laneModelSwitchMarker(target.model, target.thinkingLevel);
 +			stage = "commit";
 +			await options.commit(target.model, target.thinkingLevel, marker);
++			// The session default is the executor's from here on. A failure in the
++			// checklist that follows is reported as such, never as a kept model.
++			stage = "committed";
 +			const guidance = await executorGuidance();
 +			steer(CHECKLIST_MESSAGE_TYPE, guidance ? `${PREWALK_CHECKLIST}\n\n${guidance}` : PREWALK_CHECKLIST);
 +			options.notify(`${marker.reason}: switched after the first ${actionTool} result`);
 +		} catch (error) {
-+			options.warn(`lane_model_switch failed; keeping the current model: ${String(error)}`);
-+			if (error instanceof LaneModelSwitchSkip) await skip(error.reason, error.message);
-+			else if (stage === "commit")
-+				await skip("commit_failed", String(error instanceof Error ? error.message : error).slice(0, 300));
++			const detail = String(error instanceof Error ? error.message : error).slice(0, 300);
++			if (error instanceof LaneModelSwitchSkip) {
++				options.warn(`lane_model_switch skipped; keeping the current model: ${String(error)}`);
++				await skip(error.reason, error.message);
++			} else if (stage === "commit") {
++				options.warn(`lane_model_switch commit failed; keeping the current model: ${String(error)}`);
++				await skip("commit_failed", detail);
++			} else if (stage === "prepare") {
++				options.warn(`lane_model_switch failed before the switch; keeping the current model: ${String(error)}`);
++				await skip("preparation_failed", detail);
++			} else
++				options.warn(
++					`lane_model_switch checklist after the switch failed; the switch stands: ${String(error)}`,
++				);
 +		}
 +	};
 +

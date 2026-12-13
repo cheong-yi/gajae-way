@@ -278,7 +278,77 @@ test("an explicit prewalk choice is refused once the lane exists", async () => {
 		detail: { reasonCode: "lane_prewalk_already_bound" },
 	});
 	expect(f.job("a").lane.prewalk).toBe(true);
+	// Repeating the stored choice is an idempotent retry, not a conflict.
+	const same = await f.manager.start({ name: "a", text: "again", cwd: f.directory, resume: true, prewalk: true });
+	if (!same.started) throw new Error("unexpected hold");
+	f.port.complete(same.opRef, "done");
+	await until(() => f.job("a").attempts.at(-1)?.endedAt !== undefined);
 });
+
+/**
+ * What the previous binary does to a lane record it does not fully understand:
+ * parse into known fields, then write the rebuilt object back.
+ */
+function oldWriterLaneUpdate(f: Awaited<ReturnType<typeof fixture>>, name = "a"): void {
+	const identity = laneJobIdentity(name);
+	const record = JSON.parse(f.db.work.laneJobJson(identity.jobId)!) as Record<string, any>;
+	delete record.lane.prewalk;
+	record.updatedAt = new Date().toISOString();
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...(record as any),
+			laneKey: identity.laneKey,
+			json: JSON.stringify(record),
+		}),
+	);
+}
+
+test("a rolled-back binary's lane rewrite keeps the stored prewalk choice", async () => {
+	const f = await fixture({ prewalk: () => false });
+	const binds = await captureBinds(f);
+	const first = await f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: true });
+	if (!first.started) throw new Error("unexpected hold");
+	expect(f.job("a").lane.prewalk).toBe(true);
+	f.port.complete(first.opRef, "done");
+	await until(() => f.job("a").attempts[0]?.endedAt !== undefined);
+
+	// The rollback binary rebuilds the v3 record from known fields, dropping the choice.
+	oldWriterLaneUpdate(f);
+	expect(f.job("a").lane.prewalk).toBeUndefined();
+
+	// This build is reinstalled with the opposite config default.
+	await f.restart({ prewalk: () => false }, true);
+	const resumed = await f.manager.start({ name: "a", text: "again", cwd: f.directory, resume: true });
+	expect(resumed.started).toBe(true);
+	expect(binds.at(-1)?.prewalk).toBe(true);
+	expect(f.job("a").lane.prewalk).toBe(true);
+	expect((await f.manager.status({ name: "a" })).prewalk).toBe(true);
+});
+
+test("a crash after the stored prewalk choice but before the job keeps it on retry", async () => {
+	const f = await fixture({ prewalk: () => true });
+	const bind = f.port.bind.bind(f.port);
+	f.port.bind = async () => {
+		// The gateway dies after the choice is stored and session.create is journaled.
+		throw new Error("gateway exited during bind");
+	};
+	await expect(
+		f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: false }),
+	).rejects.toMatchObject({ detail: { reasonCode: "bind_failed" } });
+	// A cwd lane persists no job before its bind, so the retry starts from a clean record.
+	expect(f.db.work.laneJobRows()).toHaveLength(0);
+	expect(f.db.work.lanePrewalk("work/task/a")).toBe(false);
+
+	await f.manager.stop();
+	f.port.bind = bind;
+	await f.restart({ prewalk: () => true }, true);
+	const binds = await captureBinds(f);
+	const retried = await f.manager.start({ name: "a", text: "work", cwd: f.directory });
+	expect(retried.started).toBe(true);
+	expect(f.job("a").lane.prewalk).toBe(false);
+	expect(binds.at(-1)?.prewalk).toBe(false);
+});
+
 test("eight identical tool results end the lane and close the session", async () => {
 	const f = await fixture();
 	const result = await started(f, "a", origin);

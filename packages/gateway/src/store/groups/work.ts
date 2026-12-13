@@ -166,6 +166,13 @@ export interface FirstmatePendingCorrection {
 }
 
 const PENDING_CORRECTION_PREFIX = "firstmate-pending-correction/";
+/**
+ * A lane's prewalk choice, kept in `meta` rather than in the lane job record.
+ * A previous binary parses that record into known fields and writes it back, so
+ * an automatic rollback would otherwise drop the choice. `meta` keys it does not
+ * know are left alone.
+ */
+const LANE_PREWALK_PREFIX = "work-lane-prewalk/";
 
 /** Immutable policy/evidence stays under the existing work table owner, outside journal replay. */
 export class FirstmateStore {
@@ -2494,6 +2501,20 @@ export class WorkGroup {
 			state: string;
 			record_json: string;
 		}>;
+	}
+
+	/**
+	 * The lane's stored prewalk choice, read outside the lane job record so an old
+	 * binary's rewrite of that record cannot erase it. `undefined` for a lane that
+	 * predates the key, which follows the current config.
+	 */
+	lanePrewalk(laneKey: string): boolean | undefined {
+		const value = this.#core.metaGet(LANE_PREWALK_PREFIX + laneKey);
+		return value === "true" ? true : value === "false" ? false : undefined;
+	}
+
+	setLanePrewalk(laneKey: string, prewalk: boolean): void {
+		this.#core.metaSet(LANE_PREWALK_PREFIX + laneKey, prewalk ? "true" : "false");
 	}
 
 	laneJobRows(includeQuarantined = false): Array<{

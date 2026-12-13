@@ -131,6 +131,7 @@ interface HarnessOptions {
 	renderExecutorGuidance?: () => Promise<string>;
 	stateMessages?: any[];
 	recordSkip?: (reason: string, detail?: string) => Promise<void>;
+	steerFailFor?: string;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -146,6 +147,8 @@ function harness(options: HarnessOptions = {}) {
 		state,
 		steeringQueue,
 		steer(message: any) {
+			if (options.steerFailFor !== undefined && message.customType === options.steerFailFor)
+				throw new Error("steer refused by the host");
 			steeringQueue.push(message);
 			steers.push(message);
 			events.push(`steer:${message.customType}`);
@@ -464,7 +467,7 @@ test("a failing commit warns once, keeps the model, and never retries", async ()
 	await laneRun.end([result("todo_write")]);
 	await laneRun.end([result("edit")]);
 	expect(laneRun.warns).toHaveLength(1);
-	expect(laneRun.warns[0]?.startsWith("lane_model_switch failed; keeping the current model:")).toBe(true);
+	expect(laneRun.warns[0]?.startsWith("lane_model_switch commit failed; keeping the current model:")).toBe(true);
 	expect(customTypes(laneRun.steers)).not.toContain("prewalk-checklist");
 
 	await laneRun.end([result("edit")]);
@@ -545,6 +548,39 @@ test("a failed skip record is logged and never blocks or retries the switch", as
 
 	await laneRun.end([result("edit")]);
 	expect(laneRun.warns).toHaveLength(2);
+});
+
+test("a preparation failure is recorded as a skip and never retried", async () => {
+	const laneRun = harness({
+		persist: async () => {
+			throw new Error("session log is unavailable");
+		},
+	});
+	await laneRun.end([result("todo_write")]);
+	await expect(laneRun.end([result("edit")])).resolves.toBeUndefined();
+	expect(laneRun.commits).toHaveLength(0);
+	expect(laneRun.skips).toEqual([{ reason: "preparation_failed", detail: "session log is unavailable" }]);
+	expect(laneRun.warns).toEqual([
+		"lane_model_switch failed before the switch; keeping the current model: Error: session log is unavailable",
+	]);
+	await laneRun.end([result("edit")]);
+	expect(laneRun.skips).toHaveLength(1);
+	expect(laneRun.commits).toHaveLength(0);
+});
+
+test("a checklist failure after the commit keeps the switch and records no skip", async () => {
+	const laneRun = harness({ steerFailFor: "prewalk-checklist" });
+	await laneRun.end([result("todo_write")]);
+	await expect(laneRun.end([result("edit")])).resolves.toBeUndefined();
+	expect(laneRun.commits).toHaveLength(1);
+	expect(laneRun.skips).toEqual([]);
+	expect(laneRun.warns).toEqual([
+		"lane_model_switch checklist after the switch failed; the switch stands: Error: steer refused by the host",
+	]);
+	// The switch is not retried, so it is neither undone nor reported as a kept model.
+	await laneRun.end([result("edit")]);
+	expect(laneRun.commits).toHaveLength(1);
+	expect(laneRun.skips).toEqual([]);
 });
 
 test("the continue nudge is sent at most once per session", async () => {
