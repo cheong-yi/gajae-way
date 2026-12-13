@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { open } from "node:fs/promises";
 
 /** A `/prewalk` lane model switch that was skipped, as the session recorded it. */
@@ -18,6 +18,58 @@ const CUSTOM_TYPE = "lane_model_switch_skip";
  * is the store; this only surfaces it, so an absent or unreadable file reads as
  * no skip rather than failing a report.
  */
+/** Parses every line and keeps the last skip. */
+function parseSkip(text: string): LaneSwitchSkip | undefined {
+	let found: LaneSwitchSkip | undefined;
+	for (const line of text.split("\n")) {
+		if (!line.includes(CUSTOM_TYPE)) continue;
+		let row: unknown;
+		try {
+			row = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (row === null || typeof row !== "object") continue;
+		const entry = row as { type?: unknown; customType?: unknown; data?: unknown; timestamp?: unknown };
+		if (entry.type !== "custom" || entry.customType !== CUSTOM_TYPE) continue;
+		if (entry.data === null || typeof entry.data !== "object") continue;
+		const { reason, detail } = entry.data as { reason?: unknown; detail?: unknown };
+		if (typeof reason !== "string" || reason.length === 0) continue;
+		found = {
+			reason,
+			...(typeof detail === "string" && detail.length > 0 ? { detail } : {}),
+			...(typeof entry.timestamp === "string" ? { at: entry.timestamp } : {}),
+		};
+	}
+	return found;
+}
+
+/** Synchronous reader for the report a force-retired attempt builds inside a synchronous callback. */
+export function readLaneSwitchSkipSync(path: string): LaneSwitchSkip | undefined {
+	let fd: number;
+	try {
+		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+	} catch {
+		return undefined;
+	}
+	try {
+		const info = fstatSync(fd);
+		if (!info.isFile() || info.size === 0 || info.size > MAX_BYTES) return undefined;
+		const buffer = Buffer.alloc(info.size + 1);
+		let length = 0;
+		while (length < buffer.length) {
+			const read = readSync(fd, buffer, length, buffer.length - length, length);
+			if (!read) break;
+			length += read;
+		}
+		return parseSkip(buffer.subarray(0, length).toString("utf8"));
+	} catch {
+		return undefined;
+	} finally {
+		closeSync(fd);
+	}
+}
+
 export async function readLaneSwitchSkip(path: string): Promise<LaneSwitchSkip | undefined> {
 	let handle: Awaited<ReturnType<typeof open>>;
 	try {
@@ -35,28 +87,7 @@ export async function readLaneSwitchSkip(path: string): Promise<LaneSwitchSkip |
 			if (!read.bytesRead) break;
 			length += read.bytesRead;
 		}
-		let found: LaneSwitchSkip | undefined;
-		for (const line of buffer.subarray(0, length).toString("utf8").split("\n")) {
-			if (!line.includes(CUSTOM_TYPE)) continue;
-			let row: unknown;
-			try {
-				row = JSON.parse(line);
-			} catch {
-				continue;
-			}
-			if (row === null || typeof row !== "object") continue;
-			const entry = row as { type?: unknown; customType?: unknown; data?: unknown; timestamp?: unknown };
-			if (entry.type !== "custom" || entry.customType !== CUSTOM_TYPE) continue;
-			if (entry.data === null || typeof entry.data !== "object") continue;
-			const { reason, detail } = entry.data as { reason?: unknown; detail?: unknown };
-			if (typeof reason !== "string" || reason.length === 0) continue;
-			found = {
-				reason,
-				...(typeof detail === "string" && detail.length > 0 ? { detail } : {}),
-				...(typeof entry.timestamp === "string" ? { at: entry.timestamp } : {}),
-			};
-		}
-		return found;
+		return parseSkip(buffer.subarray(0, length).toString("utf8"));
 	} catch {
 		return undefined;
 	} finally {

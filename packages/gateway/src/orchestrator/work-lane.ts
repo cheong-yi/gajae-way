@@ -823,6 +823,7 @@ export class WorkLaneManager {
 			terminal.status,
 			pendingOutput,
 			terminal.refusalCode,
+			runtime.sessionId ? this.#port.laneSwitchSkipSync?.({ sessionId: runtime.sessionId }) : undefined,
 		);
 		// Note: settleForceRetiredAttempt is synchronous, so we don't have repo facts here
 		let decision: "report" | "suppressed" | "no_target" | "wake_unaccepted";

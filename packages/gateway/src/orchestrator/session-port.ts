@@ -49,12 +49,13 @@ import {
 	type FailedTurnEvidence,
 	type FailedTurnEvidenceInput,
 	locateSavedTranscript,
+	locateSavedTranscriptSync,
 	readFailedTransportCause,
 	readFailedTurnEvidence,
 	searchSavedTranscript,
 } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
-import { type LaneSwitchSkip, readLaneSwitchSkip } from "./lane-switch-skip";
+import { type LaneSwitchSkip, readLaneSwitchSkip, readLaneSwitchSkipSync } from "./lane-switch-skip";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
 import {
 	isRelayTransportFailure,
@@ -194,6 +195,8 @@ export interface SessionPort {
 	failedTransportCause?(input: FailedTurnEvidenceInput): Promise<FailedTransportCause | undefined>;
 	/** The session's last skipped `/prewalk` switch, read from its saved transcript. */
 	laneSwitchSkip?(input: { sessionId: string }): Promise<LaneSwitchSkip | undefined>;
+	/** The same read for a synchronous report; undefined when the transcript cannot be located. */
+	laneSwitchSkipSync?(input: { sessionId: string }): LaneSwitchSkip | undefined;
 	/** Restores a saved, non-deleted session through `session.resume`; it never creates a replacement. */
 	resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding>;
 	send(input: SessionSendInput): Promise<SendReceipt>;
@@ -742,6 +745,11 @@ export class BrokerSessionPort implements SessionPort {
 	async laneSwitchSkip(input: { sessionId: string }): Promise<LaneSwitchSkip | undefined> {
 		const path = await locateSavedTranscript(this.#authority.canonicalAgentDir, input.sessionId);
 		return path === undefined ? undefined : readLaneSwitchSkip(path);
+	}
+
+	laneSwitchSkipSync(input: { sessionId: string }): LaneSwitchSkip | undefined {
+		const path = locateSavedTranscriptSync(this.#authority.canonicalAgentDir, input.sessionId);
+		return path === undefined ? undefined : readLaneSwitchSkipSync(path);
 	}
 
 	async #safe<T>(work: () => Promise<T>): Promise<T> {

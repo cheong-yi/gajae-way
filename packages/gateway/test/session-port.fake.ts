@@ -137,6 +137,7 @@ export function steerRefused(message = "no running turn"): GjcCliError {
 export class ScriptedSessionPort implements SessionPort {
 	/** The skip `work.status` surfaces; undefined means the session saved none. */
 	laneSwitchSkip?: (input: { sessionId: string }) => Promise<LaneSwitchSkip | undefined>;
+	laneSwitchSkipSync?: (input: { sessionId: string }) => LaneSwitchSkip | undefined;
 	readonly sends: SessionSendInput[] = [];
 	readonly sendAttempts: SessionSendInput[] = [];
 	readonly steers: SessionSteerInput[] = [];

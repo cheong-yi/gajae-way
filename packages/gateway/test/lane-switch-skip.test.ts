@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readLaneSwitchSkip } from "../src/orchestrator/lane-switch-skip";
+import { locateSavedTranscriptSync } from "../src/orchestrator/failed-turn-evidence";
+import { readLaneSwitchSkip, readLaneSwitchSkipSync } from "../src/orchestrator/lane-switch-skip";
 import { reportText } from "../src/orchestrator/work-lane";
 
 const entry = (customType: string, data: unknown) =>
@@ -20,11 +21,13 @@ describe("lane model switch skip", () => {
 					entry("lane_model_switch", { landed: true }) +
 					entry("lane_model_switch_skip", { reason: "same_model_and_level", detail: "opencode-go/x:high" }),
 			);
-			expect(await readLaneSwitchSkip(transcript)).toEqual({
+			const skip = {
 				reason: "same_model_and_level",
 				detail: "opencode-go/x:high",
 				at: "2026-12-13T08:35:23.001Z",
-			});
+			};
+			expect(await readLaneSwitchSkip(transcript)).toEqual(skip);
+			expect(readLaneSwitchSkipSync(transcript)).toEqual(skip);
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}
@@ -36,12 +39,32 @@ describe("lane model switch skip", () => {
 			const transcript = join(directory, "session.jsonl");
 			await writeFile(transcript, entry("lane_model_switch", { landed: true }));
 			expect(await readLaneSwitchSkip(transcript)).toBeUndefined();
+			expect(readLaneSwitchSkipSync(transcript)).toBeUndefined();
 			await writeFile(transcript, `${entry("lane_model_switch_skip", { reason: "commit_failed" })}not-json\n`);
 			expect(await readLaneSwitchSkip(transcript)).toEqual({
 				reason: "commit_failed",
 				at: "2026-12-13T08:35:23.001Z",
 			});
 			expect(await readLaneSwitchSkip(join(directory, "missing.jsonl"))).toBeUndefined();
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("the synchronous locator finds one plain transcript and refuses an ambiguous match", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "lane-skip-"));
+		try {
+			const sessionId = "45733672-a0cc-4534-8e88-84f705b2475d";
+			const bucket = join(directory, "sessions", "bucket");
+			const other = join(directory, "sessions", "other");
+			await mkdir(bucket, { recursive: true });
+			await mkdir(other, { recursive: true });
+			const transcript = join(bucket, `2026-12-13T08-34-36-078Z_${sessionId}.jsonl`);
+			await writeFile(transcript, entry("lane_model_switch_skip", { reason: "commit_failed" }));
+			expect(locateSavedTranscriptSync(directory, sessionId)).toBe(transcript);
+			await writeFile(join(other, `2026-12-13T09-34-36-078Z_${sessionId}.jsonl`), "");
+			expect(locateSavedTranscriptSync(directory, sessionId)).toBeUndefined();
+			expect(locateSavedTranscriptSync(directory, "../escape")).toBeUndefined();
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}
