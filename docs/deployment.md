@@ -560,6 +560,22 @@ An update-triggered restart stops the broker, runs journaled `broker-agent provi
 
 `ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 50; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
 
+## Swapping a release and rolling it back
+
+A production swap runs out of turn from a transient unit and an artifact directory, `state/artifacts/prod-swap-<commit>/`. `swap.sh` takes a quiesced copy of `gateway.db` with `VACUUM INTO`, installs the staged binaries, restarts the gateway and broker, and runs health checks. When a check fails, `swap.sh` runs `rollback.sh` in the same artifact.
+
+`scripts/prod-swap-rollback.sh` is the rollback those swaps call:
+
+```sh
+scripts/prod-swap-rollback.sh --artifact DIR --previous LABEL
+```
+
+It stops the units, restores `bin/*.prev-<LABEL>-<BACKUP_TS>`, restores the newest `backup/gateway.db.preswap-*` snapshot over the migrated database, starts the units, and fails unless the gateway reports ready. The migrated database moves to `backup/failed-db-<stamp>`, never deleted. `--home`, `--state`, `--units`, `--wait` and `--gjc-restore` cover deployments that do not use the production paths, including the test home.
+
+The database restore is not optional. A swap migrates the schema (46 to 50 for this release), and the previous binary refuses a newer schema with "database schema 50 is newer than supported schema 47", so restoring the binaries alone leaves a gateway that cannot open its database.
+
+A restore loses every row written after the snapshot. Reconcile by hand: list the lanes, FirstMate assignments, deliveries and approvals created after `BACKUP_TS`, re-drive the ones that still matter, and re-check the panes and threads they named. The migrated copy under `backup/failed-db-<stamp>` holds those rows for inspection.
+
 ## Speech gate
 
 A persona told in its prompt to answer `[SILENT]` when it will not speak sometimes posts its reasoning instead ("not my lane, only recording this"). The speech gate makes that decision in code. It uses the same gate model as the kev value shadow and is off by default:
