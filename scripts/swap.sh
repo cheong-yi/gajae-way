@@ -38,7 +38,7 @@ while (($#)); do
 		--gjc) GJC=$2; shift 2 ;;
 		--test) TEST=1; shift ;;
 		--wait) WAIT=$2; shift 2 ;;
-		-h | --help) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h | --help) sed -n "2,28p" "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
@@ -63,7 +63,7 @@ refuse() {
 	exit 2
 }
 
-[[ -n $RELEASE ]] || { sed -n '2,29p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+[[ -n $RELEASE ]] || { sed -n "2,28p" "${BASH_SOURCE[0]}" >&2; exit 2; }
 RELEASE=$(realpath -m -- "$RELEASE")
 [[ -d $RELEASE ]] || refuse "release-missing $RELEASE"
 [[ -x $CLI ]] || refuse "cli-missing $CLI"
