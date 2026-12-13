@@ -220,6 +220,65 @@ test("work.start asks for prewalk on the lane bind only when configured", async 
 	expect(disabledBinds).toHaveLength(1);
 	expect(disabledBinds[0]?.prewalk).toBe(false);
 });
+
+async function captureBinds(f: Awaited<ReturnType<typeof fixture>>): Promise<SessionBindInput[]> {
+	const binds: SessionBindInput[] = [];
+	const bind = f.port.bind.bind(f.port);
+	f.port.bind = async (input) => {
+		binds.push(input);
+		return await bind(input);
+	};
+	return binds;
+}
+
+test("a per-lane prewalk choice overrides work.prewalk in both directions", async () => {
+	const off = await fixture({ prewalk: () => true });
+	const offBinds = await captureBinds(off);
+	const offStart = await off.manager.start({ name: "a", text: "work", cwd: off.directory, prewalk: false });
+	expect(offStart.started).toBe(true);
+	expect(offBinds[0]?.prewalk).toBe(false);
+	expect(off.job("a").lane.prewalk).toBe(false);
+	expect((await off.manager.status({ name: "a" })).prewalk).toBe(false);
+
+	const on = await fixture();
+	const onBinds = await captureBinds(on);
+	const onStart = await on.manager.start({ name: "a", text: "work", cwd: on.directory, prewalk: true });
+	expect(onStart.started).toBe(true);
+	expect(onBinds[0]?.prewalk).toBe(true);
+	expect(on.job("a").lane.prewalk).toBe(true);
+	expect((await on.manager.status({ name: "a" })).prewalk).toBe(true);
+});
+
+test("a lane keeps its stored prewalk choice across a restart that changes work.prewalk", async () => {
+	const f = await fixture();
+	const binds = await captureBinds(f);
+	const first = await f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: true });
+	if (!first.started) throw new Error("unexpected hold");
+	expect(f.job("a").lane.prewalk).toBe(true);
+	f.port.complete(first.opRef, "done");
+	await until(() => f.job("a").attempts[0]?.endedAt !== undefined);
+
+	// The config now reads false; the lane was created with true and must keep it.
+	await f.restart({ prewalk: () => false }, true);
+	expect(f.job("a").lane.prewalk).toBe(true);
+	const resumed = await f.manager.start({ name: "a", text: "again", cwd: f.directory, resume: true });
+	expect(resumed.started).toBe(true);
+	expect(binds.at(-1)?.prewalk).toBe(true);
+});
+
+test("an explicit prewalk choice is refused once the lane exists", async () => {
+	const f = await fixture();
+	const first = await f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: true });
+	if (!first.started) throw new Error("unexpected hold");
+	f.port.complete(first.opRef, "done");
+	await until(() => f.job("a").attempts[0]?.endedAt !== undefined);
+	await expect(
+		f.manager.start({ name: "a", text: "again", cwd: f.directory, resume: true, prewalk: false }),
+	).rejects.toMatchObject({
+		detail: { reasonCode: "lane_prewalk_already_bound" },
+	});
+	expect(f.job("a").lane.prewalk).toBe(true);
+});
 test("eight identical tool results end the lane and close the session", async () => {
 	const f = await fixture();
 	const result = await started(f, "a", origin);
@@ -823,6 +882,7 @@ function unbindWorkerParent(f: Awaited<ReturnType<typeof firstmateFixture>>, ass
 async function beginWorker(
 	f: Awaited<ReturnType<typeof firstmateFixture>>,
 	assignment: FirstmateAssignment = f.assignment,
+	prewalk?: boolean,
 ): Promise<WorkStartResult> {
 	const opened = await f.manager.startFirstmate(assignment);
 	expect(opened).toMatchObject({ started: false, personaOpened: true, name: assignment.name });
@@ -836,14 +896,16 @@ async function beginWorker(
 		cwd: assignment.worktree.path,
 		resume: false,
 		callerSessionId: sessionId,
+		...(prewalk === undefined ? {} : { prewalk }),
 	});
 }
 
 async function startWorker(
 	f: Awaited<ReturnType<typeof firstmateFixture>>,
 	assignment: FirstmateAssignment = f.assignment,
+	prewalk?: boolean,
 ): Promise<Extract<WorkStartResult, { started: true }>> {
-	const started = await beginWorker(f, assignment);
+	const started = await beginWorker(f, assignment, prewalk);
 	if (!started.started) {
 		if ("held" in started) throw new Error(started.reason);
 		throw new Error("the persona opened but no lane was created");
@@ -3229,8 +3291,7 @@ test("FirstMate correction resumes a present inactive session in place and never
 });
 
 for (const gone of ["missing", "deleted", "untranscribed"] as const) {
-	test(`FirstMate correction binds a fresh session for a ${gone} session, after its checks pass, with prewalk armed`, async () => {
-		const f = await firstmateFixture({ prewalk: () => true });
+	test(`FirstMate correction binds a fresh session for a ${gone} session, after its checks pass, with prewalk armed`, async () => {		const f = await firstmateFixture({ prewalk: () => true });
 		const original = await startWorker(f);
 		if (!original.started) throw new Error("unexpected hold");
 		await settleFirstmateSetup(f, original.opRef);
@@ -3278,6 +3339,23 @@ for (const gone of ["missing", "deleted", "untranscribed"] as const) {
 		expect(f.owner.assignment(f.assignment.name)).toEqual(f.assignment);
 	});
 }
+
+test("FirstMate correction keeps the lane's stored prewalk choice instead of the current config", async () => {
+	// The lane was created with prewalk off while work.prewalk reads true; the fresh
+	// correction session must follow the lane, not the config.
+	const f = await firstmateFixture({ prewalk: () => true });
+	const original = await startWorker(f, f.assignment, false);
+	expect(f.job().lane.prewalk).toBe(false);
+	await settleFirstmateSetup(f, original.opRef);
+	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
+	const binds = f.port.binds.length;
+	const admitted = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+	if (!admitted.started) throw new Error("unexpected correction hold");
+	expect(admitted.sessionId).not.toBe(original.sessionId);
+	expect(f.port.binds).toHaveLength(binds + 1);
+	expect(f.port.binds.at(-1)).toMatchObject({ codingRegister: true, prewalk: false });
+	expect(f.job().lane.prewalk).toBe(false);
+});
 
 test("FirstMate correction keeps a session it cannot judge: unknown liveness waits and a transient resume failure refuses", async () => {
 	const f = await firstmateFixture({ brokerWait: { initialMs: 1, maxMs: 1, deadlineMs: 20 } });
@@ -7318,6 +7396,7 @@ test("invalid shared parameters have no bind/send effects and manager registrati
 		{ name: "a", text: "" },
 		{ name: "a", text: "x", cwd: "relative" },
 		{ name: "a", text: "x", resume: "yes" },
+		{ name: "a", text: "x", prewalk: "yes" },
 		{ name: "a", text: "x", model: { preset: "x", extra: true } },
 		{ name: "a", text: "x", extra: true },
 	])

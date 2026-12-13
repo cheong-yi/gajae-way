@@ -142,6 +142,11 @@ export type LaneJobRecord = {
 		readonly repository?: string;
 		/** Gateway-owned bare clone used as the common Git directory for this lane. */
 		readonly repositoryPath?: string;
+		/**
+		 * Whether every session created for this lane prewalks, fixed when the lane is created.
+		 * Absent on records written before the choice was stored; those follow `work.prewalk`.
+		 */
+		readonly prewalk?: boolean;
 	};
 	/** Every runtime session this job has ever been driven through. */
 	readonly sessions: readonly string[];
@@ -178,6 +183,8 @@ export type CreateLaneJobInput = {
 	readonly repository?: string;
 	/** Gateway-owned bare clone path associated with this lane's repository identity. */
 	readonly repositoryPath?: string;
+	/** The lane's prewalk choice, kept for every session the lane creates. */
+	readonly prewalk?: boolean;
 	readonly now?: () => Date;
 };
 
@@ -206,6 +213,9 @@ export function createLaneJobRecord(input: CreateLaneJobInput): LaneJobRecord {
 	) {
 		throw new LaneJobError(`repositoryPath must be an absolute path`);
 	}
+	if (input.prewalk !== undefined && typeof input.prewalk !== "boolean") {
+		throw new LaneJobError(`prewalk must be a boolean`);
+	}
 	return Object.freeze({
 		schemaVersion: LANE_JOB_SCHEMA_VERSION,
 		jobId,
@@ -217,6 +227,7 @@ export function createLaneJobRecord(input: CreateLaneJobInput): LaneJobRecord {
 			worktreePath: input.worktreePath,
 			...(input.repository !== undefined ? { repository: input.repository } : {}),
 			...(input.repositoryPath !== undefined ? { repositoryPath: input.repositoryPath } : {}),
+			...(input.prewalk !== undefined ? { prewalk: input.prewalk } : {}),
 		}),
 		sessions: input.sessionId ? Object.freeze([assertSessionIdShape(input.sessionId)]) : Object.freeze([]),
 		attempts: Object.freeze([]),
@@ -297,6 +308,9 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 	) {
 		throw new LaneJobError("lane repositoryPath must be an absolute path when present");
 	}
+	if (laneObj.prewalk !== undefined && typeof laneObj.prewalk !== "boolean") {
+		throw new LaneJobError("lane prewalk must be a boolean when present");
+	}
 	const sessions = parseSessions(record.sessions);
 	const attempts = parseAttempts(record.attempts);
 	const checkpoints = parseCheckpoints(record.checkpoints);
@@ -318,6 +332,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 			worktreePath: laneObj.worktreePath as string,
 			...(laneObj.repository === undefined ? {} : { repository: laneObj.repository as string }),
 			...(laneObj.repositoryPath === undefined ? {} : { repositoryPath: laneObj.repositoryPath as string }),
+			...(laneObj.prewalk === undefined ? {} : { prewalk: laneObj.prewalk as boolean }),
 		}),
 		sessions,
 		attempts,

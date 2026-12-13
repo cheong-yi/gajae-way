@@ -2287,6 +2287,7 @@ async function handleRequest(
 					return {
 						...bound,
 						// The job is the primary object; the current attempt is a detail.
+						...(record.lane.prewalk === undefined ? {} : { prewalk: record.lane.prewalk }),
 						accepted_at: record.createdAt,
 						attempt: attempt
 							? {

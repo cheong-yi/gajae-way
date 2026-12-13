@@ -5750,6 +5750,8 @@ test("work.jobs pages newest-first so a home with many jobs stays under the fram
 				jobId: `lanejob-${index.toString(16).padStart(4, "0")}`,
 				branch: "main",
 				worktreePath: join(directory, "missing-worktree"),
+				// job0 and job1 carry the per-lane choice; the rest predate it.
+				...(index < 2 ? { prewalk: index === 0 } : {}),
 				now: () => at,
 			});
 			database.work.putLaneJob(tx, { ...record, laneKey: `work-job${index}`, json: JSON.stringify(record) });
@@ -5778,6 +5780,9 @@ test("work.jobs pages newest-first so a home with many jobs stays under the fram
 
 	const tail = await request("tail", { limit: WORK_JOBS_MAX_LIMIT, offset: total - 2 });
 	expect(tail.result.jobs.map((job: { lane_key: string }) => job.lane_key)).toEqual(["work-job1", "work-job0"]);
+	// Each row carries the lane's stored prewalk choice; a record without one omits the field.
+	expect(tail.result.jobs.map((job: { prewalk?: boolean }) => job.prewalk)).toEqual([false, true]);
+	expect(first.result.jobs.at(-1)?.prewalk).toBeUndefined();
 	expect(tail.result.offset).toBe(total - 2);
 	const seen = new Set<string>();
 	for (let offset = 0; offset < total; offset += WORK_JOBS_MAX_LIMIT) {

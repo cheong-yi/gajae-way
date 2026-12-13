@@ -58,6 +58,7 @@ interface LaneOptions {
 	renderExecutorGuidance?: () => Promise<string>;
 	notify: (message: string) => void;
 	warn: (message: string) => void;
+	recordSkip: (reason: string, detail?: string) => Promise<void>;
 }
 
 interface Marker {
@@ -70,6 +71,7 @@ interface LaneModule {
 	PREWALK_CONTINUE: string;
 	PREWALK_CHECKLIST: string;
 	LANE_STARTUP_TOOLS: readonly string[];
+	LaneModelSwitchSkip: new (reason: string, message: string) => Error & { reason: string };
 	installLaneModelSwitch: (options: LaneOptions) => boolean;
 }
 
@@ -128,6 +130,7 @@ interface HarnessOptions {
 	activeToolNames?: readonly string[];
 	renderExecutorGuidance?: () => Promise<string>;
 	stateMessages?: any[];
+	recordSkip?: (reason: string, detail?: string) => Promise<void>;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -135,6 +138,7 @@ function harness(options: HarnessOptions = {}) {
 	const notices: string[] = [];
 	const warns: string[] = [];
 	const commits: Array<{ model: any; thinkingLevel: string | undefined; marker: Marker }> = [];
+	const skips: Array<{ reason: string; detail?: string }> = [];
 	const events: string[] = [];
 	const steeringQueue: any[] = [];
 	const state = { messages: [...(options.stateMessages ?? [])] };
@@ -187,6 +191,11 @@ function harness(options: HarnessOptions = {}) {
 		currentThinkingLevel: options.currentThinkingLevel ?? (() => thinkingLevel),
 		activeToolNames: () => options.activeToolNames ?? ["edit", "write", "apply_patch", "ast_edit", "todo_write"],
 		renderExecutorGuidance: options.renderExecutorGuidance,
+		recordSkip: async (reason, detail) => {
+			// The session's own durable entry is the host's; the harness records the call.
+			skips.push({ reason, ...(detail === undefined ? {} : { detail }) });
+			await options.recordSkip?.(reason, detail);
+		},
 		notify: (message) => notices.push(message),
 		warn: (message) => warns.push(message),
 	});
@@ -197,7 +206,7 @@ function harness(options: HarnessOptions = {}) {
 	const end = async (toolResults: any[], liveMessages: any[] = []): Promise<void> => {
 		await start(toolResults, liveMessages);
 	};
-	return { agent, steers, notices, warns, commits, events, steeringQueue, state, target, model, start, end };
+	return { agent, steers, notices, warns, commits, skips, events, steeringQueue, state, target, model, start, end };
 }
 
 test("the lane-model-switch hunk header count matches its added lines", () => {
@@ -472,6 +481,87 @@ test("a missing executor warns and commits nothing", async () => {
 	expect(customTypes(laneRun.steers)).not.toContain("prewalk-checklist");
 });
 
+test("each skip reason is written to the session log once and the switch never retries", async () => {
+	const noExecutor = harness({ resolveExecutor: async () => undefined });
+	await noExecutor.end([result("todo_write")]);
+	await noExecutor.end([result("edit")]);
+	expect(noExecutor.skips).toEqual([
+		{ reason: "no_executor_model", detail: "the executor role resolved no model" },
+	]);
+	await noExecutor.end([result("edit")]);
+	expect(noExecutor.skips).toHaveLength(1);
+
+	const model = { provider: "executor", id: "cheap" };
+	const sameModel = harness({ model, target: model, currentModel: () => model });
+	await sameModel.end([result("todo_write")]);
+	await sameModel.end([result("edit")]);
+	expect(sameModel.skips).toEqual([{ reason: "same_model_and_level", detail: "executor/cheap:high" }]);
+	// The notice an operator reads is unchanged.
+	expect(sameModel.notices.some((message) => message.includes("already matches the active model"))).toBe(true);
+	await sameModel.end([result("edit")]);
+	expect(sameModel.skips).toHaveLength(1);
+
+	const missingKey = harness({
+		resolveExecutor: async () => {
+			throw new lane.LaneModelSwitchSkip("missing_api_key", "executor executor/cheap has no API key");
+		},
+	});
+	await missingKey.end([result("todo_write")]);
+	await missingKey.end([result("edit")]);
+	expect(missingKey.skips).toEqual([
+		{ reason: "missing_api_key", detail: "executor executor/cheap has no API key" },
+	]);
+	await missingKey.end([result("edit")]);
+	expect(missingKey.skips).toHaveLength(1);
+	// A missing key still keeps the current model and never blocks the turn.
+	expect(missingKey.commits).toHaveLength(0);
+
+	const failedCommit = harness({
+		commit: async () => {
+			throw new Error("model_change rejected");
+		},
+	});
+	await failedCommit.end([result("todo_write")]);
+	await failedCommit.end([result("edit")]);
+	expect(failedCommit.skips).toEqual([{ reason: "commit_failed", detail: "model_change rejected" }]);
+	await failedCommit.end([result("edit")]);
+	expect(failedCommit.skips).toHaveLength(1);
+});
+
+test("a failed skip record is logged and never blocks or retries the switch", async () => {
+	const laneRun = harness({
+		resolveExecutor: async () => undefined,
+		recordSkip: async () => {
+			throw new Error("session log closed");
+		},
+	});
+	await laneRun.end([result("todo_write")]);
+	await expect(laneRun.end([result("edit")])).resolves.toBeUndefined();
+	expect(laneRun.warns).toEqual([
+		"lane_model_switch executor assignment is missing; keeping the current model",
+		"lane_model_switch skip record failed: Error: session log closed",
+	]);
+	expect(laneRun.commits).toHaveLength(0);
+
+	await laneRun.end([result("edit")]);
+	expect(laneRun.warns).toHaveLength(2);
+});
+
+test("the continue nudge is sent at most once per session", async () => {
+	const laneRun = harness();
+	await laneRun.end([result("read")]);
+	await laneRun.end([result("read")]);
+	await laneRun.end([]);
+	expect(customTypes(laneRun.steers)).toEqual(["prewalk-plan", "prewalk-continue"]);
+
+	// A second stop after more tool work must not repeat the nudge.
+	await laneRun.end([result("read")]);
+	await laneRun.end([]);
+	await laneRun.end([result("read")]);
+	await laneRun.end([]);
+	expect(customTypes(laneRun.steers).filter((type) => type === "prewalk-continue")).toHaveLength(1);
+});
+
 test("a session that does not enable the lane installs nothing (GAJAEWAY_LANE_SWITCH unset)", () => {
 	// The session passes enabled=false when GAJAEWAY_LANE_SWITCH is unset, for a
 	// child session, or for a reopened session that already has messages.
@@ -495,6 +585,7 @@ test("an installed lane reports itself so the session activates todo_write befor
 		activeToolNames: () => [],
 		notify: () => {},
 		warn: () => {},
+		recordSkip: noop,
 	});
 	expect(lane.installLaneModelSwitch(options(true))).toBe(true);
 	expect(lane.installLaneModelSwitch(options(false))).toBe(false);

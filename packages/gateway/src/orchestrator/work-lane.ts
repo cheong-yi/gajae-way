@@ -398,6 +398,8 @@ interface WorkInput {
 	base?: string;
 	resume: boolean;
 	model?: GjcModelSelection;
+	/** Explicit prewalk choice for a lane this call creates; a later call keeps the lane's stored choice. */
+	prewalk?: boolean;
 	callerSessionId?: string;
 	successorOf?: { name: string; opRef: string; sessionId: string; acknowledgeUnresolved: true };
 }
@@ -3034,6 +3036,12 @@ export class WorkLaneManager {
 				reasonCode: "lane_base_already_bound",
 				name: input.name,
 			});
+		// The choice is fixed at lane creation, so a correction or a resume keeps the original one.
+		if (job && input.prewalk !== undefined)
+			throw new ProtocolError("invalid_params", "prewalk can only be selected when creating a work lane", {
+				reasonCode: "lane_prewalk_already_bound",
+				name: input.name,
+			});
 		if (!job && input.cwd === undefined && input.repo === undefined)
 			throw new ProtocolError("invalid_params", "work lane requires cwd or repo", {
 				reasonCode: "repo_or_cwd_required",
@@ -3137,6 +3145,7 @@ export class WorkLaneManager {
 				branch: facts?.branch ?? managedLaneBranchName(input.name),
 				worktreePath,
 				baselineSha: createdWorktree?.baseSha ?? facts?.headSha,
+				prewalk: input.prewalk ?? (this.#options.prewalk?.() === true),
 				...(input.repo !== undefined ? { repository: input.repo } : {}),
 				...(repositoryPath !== undefined ? { repositoryPath } : {}),
 			});
@@ -3144,6 +3153,9 @@ export class WorkLaneManager {
 		const initialJob = job;
 		if (!initialJob) throw new Error("work lane record was not initialized");
 		const worktreePath = initialJob.lane.worktreePath;
+		// The lane's stored choice wins, so a restart or journal replay does not follow a later
+		// config edit. Records written before the choice was stored follow the work.prewalk setting.
+		const prewalk = initialJob.lane.prewalk ?? this.#options.prewalk?.() === true;
 		input = { ...input, cwd: worktreePath };
 		const admittedJob = initialJob;
 		let bindAttemptStarted = false;
@@ -3220,7 +3232,7 @@ export class WorkLaneManager {
 										epoch: this.#db.bindings.getSessionRecord(sessionKey)?.epoch ?? 0,
 										repo: worktreePath,
 										codingRegister: true,
-										prewalk: this.#options.prewalk?.() === true,
+										prewalk,
 										...((input.model ?? this.#options.sessionModel)
 											? { model: input.model ?? this.#options.sessionModel }
 											: {}),
@@ -3569,6 +3581,7 @@ export class WorkLaneManager {
 						},
 					}
 				: {}),
+			...(job.lane.prewalk === undefined ? {} : { prewalk: job.lane.prewalk }),
 		};
 	}
 	/**
@@ -5821,7 +5834,18 @@ function laneWakeOpRef(parentName: string, reportId: string, claimSeq: number): 
 	return `gw-work-${slug}-lr-${laneReportClaimHash(reportId, claimSeq).slice(0, 24)}`;
 }
 function parseInput(params: unknown): WorkInput {
-	const inputFields = ["name", "text", "cwd", "repo", "base", "resume", "model", "callerSessionId", "successorOf"];
+	const inputFields = [
+		"name",
+		"text",
+		"cwd",
+		"repo",
+		"base",
+		"resume",
+		"model",
+		"prewalk",
+		"callerSessionId",
+		"successorOf",
+	];
 	const input = params as Record<string, unknown>;
 	if (input && typeof input === "object" && !Array.isArray(input))
 		for (const field of Object.keys(input)) if (!inputFields.includes(field)) invalid(field);
@@ -5859,6 +5883,7 @@ function parseInput(params: unknown): WorkInput {
 		base = input.base;
 	}
 	if (input.resume !== undefined && typeof input.resume !== "boolean") invalid("resume");
+	if (input.prewalk !== undefined && typeof input.prewalk !== "boolean") invalid("prewalk");
 	let successorOf: WorkInput["successorOf"];
 	if (input.successorOf !== undefined) {
 		const source = input.successorOf as Record<string, unknown> | null;
@@ -5913,6 +5938,7 @@ function parseInput(params: unknown): WorkInput {
 		...(base === undefined ? {} : { base }),
 		resume: input.resume === true,
 		model,
+		...(input.prewalk === undefined ? {} : { prewalk: input.prewalk as boolean }),
 		...(callerSessionId === undefined ? {} : { callerSessionId }),
 		...(successorOf ? { successorOf } : {}),
 	};

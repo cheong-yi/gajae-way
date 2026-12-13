@@ -1931,8 +1931,51 @@ describe("work operator commands", () => {
 		expect(blank.exitCode).not.toBe(0);
 	});
 
-	test("work start leaves parent selection to the gateway", async () => {
+	for (const [flag, expected] of [
+		["--prewalk", true],
+		["--no-prewalk", false],
+	] as const) {
+		test(`work start ${flag} sends the lane's prewalk choice`, async () => {
+			const output = await run(["start", "fix", flag, "task"], {
+				started: true,
+				jobId: "j",
+				opRef: "o",
+				sessionKey: "k",
+				sessionId: "s",
+			});
+			expect(output.requests).toEqual([
+				{ verb: "work.start", params: { name: "fix", text: "task", prewalk: expected } },
+			]);
+		});
+	}
+
+	test("work start sends no prewalk field without a flag, so the lane follows work.prewalk", async () => {
 		const output = await run(["start", "fix", "task"], {
+			started: true,
+			jobId: "j",
+			opRef: "o",
+			sessionKey: "k",
+			sessionId: "s",
+		});
+		expect(output.requests).toEqual([{ verb: "work.start", params: { name: "fix", text: "task" } }]);
+	});
+
+	for (const args of [
+		["start", "fix", "--prewalk", "--no-prewalk", "task"],
+		["start", "fix", "--no-prewalk", "--prewalk", "task"],
+		["start", "fix", "--prewalk", "--prewalk", "task"],
+		["run", "fix", "--prewalk", "task"],
+		["run", "fix", "--no-prewalk", "task"],
+	]) {
+		test(`prewalk flags fail before connecting: ${args.join(" ")}`, async () => {
+			const output = await run(args, {});
+			expect(output.connections).toBe(0);
+			expect(output.requests).toEqual([]);
+			expect(output.errors[0]).toContain("usage: gajaeway work");
+		});
+	}
+
+	test("work start leaves parent selection to the gateway", async () => {		const output = await run(["start", "fix", "task"], {
 			started: true,
 			jobId: "j",
 			opRef: "o",
@@ -2360,6 +2403,7 @@ describe("work operator commands", () => {
 					session_id: "session-1",
 					last_activity_at: "2026-09-07T00:00:00Z",
 					worktree_path: "/repo/fix",
+					prewalk: true,
 					reports: { pending: 2, claimed: 1, held: 3, undeliverable: 4 },
 				},
 				{
@@ -2368,14 +2412,15 @@ describe("work operator commands", () => {
 					session_id: "",
 					last_activity_at: null,
 					worktree_path: "/repo/done",
+					prewalk: false,
 					reports: { pending: 0, claimed: 0, held: 0, undeliverable: 0 },
 				},
 			],
 		});
 		expect(output.requests).toEqual([{ verb: "work.jobs", params: undefined }]);
 		expect(output.lines).toEqual([
-			"fix running session=session-1 accepted=- op=- last=2026-09-07T00:00:00Z head=- /repo/fix reports=p:2 c:1 h:3 u:4",
-			"done done session=- accepted=- op=- last=- head=- /repo/done",
+			"fix running session=session-1 accepted=- op=- prewalk=on last=2026-09-07T00:00:00Z head=- /repo/fix reports=p:2 c:1 h:3 u:4",
+			"done done session=- accepted=- op=- prewalk=off last=- head=- /repo/done",
 		]);
 		expect(output.closed).toBe(true);
 	});
@@ -2400,7 +2445,7 @@ describe("work operator commands", () => {
 			],
 		});
 		expect(output.lines).toEqual([
-			'fix attempt_ended session=session-1 accepted=2026-09-07T00:00:00.000Z op=op-2 last=2026-09-07T00:10:00Z head=0123456@2026-09-07T00:09:20.000Z "fix: land it" /repo/fix',
+			'fix attempt_ended session=session-1 accepted=2026-09-07T00:00:00.000Z op=op-2 prewalk=- last=2026-09-07T00:10:00Z head=0123456@2026-09-07T00:09:20.000Z "fix: land it" /repo/fix',
 		]);
 		expect(output.closed).toBe(true);
 	});
@@ -2428,11 +2473,24 @@ describe("work operator commands", () => {
 		});
 		expect(output.requests).toEqual([{ verb: "work.jobs", params: undefined }]);
 		expect(output.lines).toEqual([
-			"current running session=global-session accepted=- op=- last=2026-09-09T00:00:00Z head=- /repo/current",
-			"legacy HELD: quarantined reason=broker_authority_quarantined historical_state=running session=private-session accepted=- op=- last=2026-09-07T00:00:00Z head=- /repo/legacy",
+			"current running session=global-session accepted=- op=- prewalk=- last=2026-09-09T00:00:00Z head=- /repo/current",
+			"legacy HELD: quarantined reason=broker_authority_quarantined historical_state=running session=private-session accepted=- op=- prewalk=- last=2026-09-07T00:00:00Z head=- /repo/legacy",
 		]);
 		expect(output.errors).toEqual([]);
 		expect(output.closed).toBe(true);
+	});
+	test("work jobs prints each lane's prewalk choice", async () => {
+		const base = { state: "running", session_id: "", last_activity_at: null };
+		const output = await run(["jobs"], {
+			jobs: [
+				{ ...base, lane_key: "work-on", worktree_path: "/repo/on", prewalk: true },
+				{ ...base, lane_key: "work-off", worktree_path: "/repo/off", prewalk: false },
+			],
+		});
+		expect(output.lines).toEqual([
+			"on running session=- accepted=- op=- prewalk=on last=- head=- /repo/on",
+			"off running session=- accepted=- op=- prewalk=off last=- head=- /repo/off",
+		]);
 	});
 	test("work jobs pages with --limit/--offset and reports where the page sits", async () => {
 		const job = {
@@ -2444,7 +2502,7 @@ describe("work operator commands", () => {
 		};
 		const middle = await run(["jobs", "--limit", "1", "--offset", "1"], { total: 3, offset: 1, jobs: [job] });
 		expect(middle.requests).toEqual([{ verb: "work.jobs", params: { limit: 1, offset: 1 } }]);
-		expect(middle.lines).toEqual(["a attempt_ended session=- accepted=- op=- last=- head=- /repo/a"]);
+		expect(middle.lines).toEqual(["a attempt_ended session=- accepted=- op=- prewalk=- last=- head=- /repo/a"]);
 		expect(middle.errors).toEqual(["jobs 2-2 of 3 (next: --offset 2)"]);
 		const last = await run(["jobs", "--offset", "2"], { total: 3, offset: 2, jobs: [job] });
 		expect(last.errors).toEqual(["jobs 3-3 of 3"]);

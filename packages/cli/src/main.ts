@@ -139,7 +139,7 @@ export const COMMANDS = [
 
 export const CLI_USAGE =
 	"usage: gajaeway [--socket PATH] work start --firstmate ASSIGNMENT_JSON_FILE|work start --firstmate-correction CORRECTION_JSON_FILE|work approve --firstmate APPROVAL_JSON_FILE|work retire --firstmate CLOSEOUT_JSON_FILE|work inspect NAME --task TASK_ID --op OP_REF [--native]\n" +
-	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name>|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--prewalk|--no-prewalk (start only)] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name>|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -1076,7 +1076,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "work": {
 				const [command, ...args] = parsed.rest;
 				const usage =
-					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|start --firstmate ASSIGNMENT_JSON_FILE|start --firstmate-correction CORRECTION_JSON_FILE|approve --firstmate APPROVAL_JSON_FILE|inspect NAME --task TASK_ID --op OP_REF [--native]|status <name>|steer <name> <text>|retire <name> [--force]|retire --all-dead|retire --firstmate CLOSEOUT_JSON_FILE|jobs|directive add "<text>"|directive list|directive remove <id>';
+					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--prewalk|--no-prewalk (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|start --firstmate ASSIGNMENT_JSON_FILE|start --firstmate-correction CORRECTION_JSON_FILE|approve --firstmate APPROVAL_JSON_FILE|inspect NAME --task TASK_ID --op OP_REF [--native]|status <name>|steer <name> <text>|retire <name> [--force]|retire --all-dead|retire --firstmate CLOSEOUT_JSON_FILE|jobs|directive add "<text>"|directive list|directive remove <id>';
 				if (command === "directive") {
 					const [action, ...rest] = args;
 					const text = rest.join(" ").trim();
@@ -1348,7 +1348,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 									? `${job.last_commit.sha.slice(0, 7)}@${job.last_commit.committed_at} ${JSON.stringify(job.last_commit.subject)}`
 									: "-";
 								console.log(
-									`${name} ${state} session=${job.session_id || "-"} accepted=${job.accepted_at || "-"} op=${job.attempt?.op_ref || "-"} last=${job.last_activity_at || "-"} head=${head} ${job.worktree_path}${
+									`${name} ${state} session=${job.session_id || "-"} accepted=${job.accepted_at || "-"} op=${job.attempt?.op_ref || "-"} prewalk=${job.prewalk === undefined ? "-" : job.prewalk ? "on" : "off"} last=${job.last_activity_at || "-"} head=${head} ${job.worktree_path}${
 										job.reports &&
 										(
 											job.reports.pending !== 0 ||
@@ -1380,6 +1380,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				let repo: string | undefined;
 				let base: string | undefined;
 				let model: string | { preset: string } | undefined;
+				let prewalk: boolean | undefined;
 				let sourceName: string | undefined;
 				let sourceOpRef: string | undefined;
 				let sourceSessionId: string | undefined;
@@ -1420,6 +1421,16 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						if (acknowledgeUnresolved) throw new Error(usage);
 						acknowledgeUnresolved = true;
 					} else if (arg === "--resume") resume = true;
+					else if (arg === "--prewalk" || arg === "--no-prewalk") {
+						// The choice is fixed at lane creation, so only a start may name it.
+						if (command !== "start" || prewalk !== undefined)
+							throw new Error(
+								command === "start"
+									? `${usage}\n--prewalk and --no-prewalk are mutually exclusive`
+									: `${usage}\n--prewalk and --no-prewalk are start only`,
+							);
+						prewalk = arg === "--prewalk";
+					}
 					else if (arg?.startsWith("--")) throw new Error(usage);
 					else textParts.push(arg as string);
 				}
@@ -1471,6 +1482,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						...(base ? { base } : {}),
 						...(resume ? { resume: true } : {}),
 						...(successorOf === undefined ? {} : { successorOf }),
+						...(prewalk === undefined ? {} : { prewalk }),
 						...(model === undefined ? {} : { model }),
 						...(callerSessionId ? { callerSessionId } : {}),
 					};

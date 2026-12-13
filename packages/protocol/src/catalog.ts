@@ -772,6 +772,11 @@ export interface WorkRunParams {
 	};
 	/** Startup model: an explicit model id or a model profile preset; applied at session create and on every send. */
 	readonly model?: string | { readonly preset: string };
+	/**
+	 * Prewalk for the lane this call creates, overriding `work.prewalk`. Fixed on the lane record,
+	 * so corrections and resumes keep the original choice and a later config edit does not change it.
+	 */
+	readonly prewalk?: boolean;
 	/** Untrusted routing hint linking this request to the calling GJC session. */
 	readonly callerSessionId?: string;
 }
@@ -1190,6 +1195,11 @@ export interface WorkStatusResult {
 		readonly branch: string;
 		readonly base?: string;
 	};
+	/**
+	 * Whether sessions for this lane prewalk. Fixed when the lane was created; absent on a lane
+	 * record written before the choice was stored, which follows `work.prewalk`.
+	 */
+	readonly prewalk?: boolean;
 }
 
 /**
@@ -1330,6 +1340,8 @@ export interface WorkJobsResult {
 			readonly held: number;
 			readonly undeliverable: number;
 		};
+		/** Whether sessions for this lane prewalk, as stored at lane creation. Absent on a corrupt record. */
+		readonly prewalk?: boolean;
 	}>;
 }
 

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Features
+- **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored on the lane, so resumes, `--firstmate-correction`, restarts and config edits keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, and the hidden continue nudge is sent at most once per session.
+
 ### Fixes
 - **gateway**: `work retire NAME --force` and the dead-session sweep now end the job of a lane parked for its operator (`awaiting_operator` or `stalled`) on the first retirement, in the transaction that frees the slot. The job ends `aborted` with the cause (dead session, disowned session, or operator force), the parent gets one report after the commit, and the worktree stays. A lane mapped to a FirstMate task still leaves its job to its owner.
 - **gateway**: The dead-session sweep on the 60-second reconcile timer now retires a dead lane even when its liveness probe waits in a full gjc command pool. The probe has its own queue budget (`DEAD_SWEEP_PROBE_QUEUE_MS`, 60s), and its 10-second timeout now starts when the probe gets a pool slot instead of when it is queued, so a queue wait no longer reads as an unanswered session. A probe that outlasts either limit still reads as unknown and the lane stays. The 60-second tick also skips the persona sweep or the lane sweep while that sweep's previous run is unsettled, so a slow tick no longer stacks on the next one. The earlier ordering, which ran the dead-session sweep after that tick's persona sweep, is reverted: it made lane cleanup wait on persona recovery, start early when a persona sweep failed while sibling probes still ran, and overlap ticks. One logged run on the test home timed out at the broker, inside `sdk session inspect` itself, not in the queue.

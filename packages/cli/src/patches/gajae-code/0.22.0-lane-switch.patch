@@ -114,11 +114,11 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  	FoldCoordinator,
  	type ForegroundFoldOutcome,
  } from "./fold-coordinator";
-+import { installLaneModelSwitch, LANE_STARTUP_TOOLS } from "./lane-model-switch";
++import { installLaneModelSwitch, LANE_STARTUP_TOOLS, LaneModelSwitchSkip } from "./lane-model-switch";
  import type { MemoryGuardRestoreResult } from "./memory-guard-checkpoint-participant";
  import {
  	type BashExecutionMessage,
-@@ -7288,6 +7290,46 @@
+@@ -7288,6 +7290,57 @@
  		// (session persistence, hooks, auto-compaction, retry logic)
  		this.#unsubscribeAgent = this.agent.subscribeCanonicalEvents(this.#trackAgentEvent);
  
@@ -139,7 +139,10 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
 +				);
 +				if (!resolved.model) return undefined;
 +				if (!(await this.#modelRegistry.getApiKey(resolved.model, this.credentialSessionId))) {
-+					throw new Error("Executor assignment has no API key");
++					throw new LaneModelSwitchSkip(
++						"missing_api_key",
++						`executor ${resolved.model.provider}/${resolved.model.id} has no API key`,
++					);
 +				}
 +				return { model: resolved.model, thinkingLevel: resolved.thinkingLevel };
 +			},
@@ -160,12 +163,20 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
 +				(await renderAgentPromptAdditions({ cwd: this.sessionManager.getCwd(), agentName: "executor" })).appendix,
 +			notify: message => logger.info(message),
 +			warn: message => logger.warn(message),
++			// A durable custom entry, the same log the model_change marker lands in, so a
++			// lane that never switched can still say why after the session is reopened.
++			recordSkip: async (reason, detail) => {
++				this.sessionManager.appendCustomEntry("lane_model_switch_skip", {
++					reason,
++					...(detail === undefined ? {} : { detail }),
++				});
++			},
 +		});
 +
  		// Re-evaluate append-only context mode when the setting changes at runtime.
  		this.#unsubscribeAppendOnly = onAppendOnlyModeChanged(_value => this.#syncAppendOnlyContext(this.model));
  		// SDK ToolSession callbacks capture the just-constructed session. Defer the
-@@ -7313,6 +7355,21 @@
+@@ -7313,6 +7366,21 @@
  	}
  
  	#workflowGateToolRestoration: Promise<void> = Promise.resolve();
@@ -187,7 +198,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  
  	/**
  	 * Resolves when constructor-time workflow-gate tool restoration (ask
-@@ -24689,7 +24746,13 @@
+@@ -24689,7 +24757,13 @@
  	async #setSharedSessionDefaultModel(
  		model: Model,
  		thinkingLevel: ThinkingLevel | undefined,
@@ -202,7 +213,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  	): Promise<void> {
  		const operation = "set session model";
  		const assertMode = this.#controlPublicationModeFence(operation);
-@@ -24754,7 +24817,9 @@
+@@ -24754,7 +24828,9 @@
  			);
  			throw new ModelProfileApplyCommittedError(selector, committedOwnership!.version, error);
  		};
@@ -213,7 +224,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  		if (effectiveLevel !== this.#thinkingLevel)
  			entries.push({ type: "thinking_level_change", level: effectiveLevel, operatorIntent: false });
  		const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
-@@ -24952,6 +25017,8 @@
+@@ -24952,6 +25028,8 @@
  			persistAsSessionDefault?: boolean;
  			cause?: ModelChangeCause;
  			reason?: TemporaryModelReason;
@@ -222,7 +233,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  			providerSessionScope?: TemporaryProviderSessionScope;
  			signal?: AbortSignal;
  			shouldMutate?: () => boolean;
-@@ -25073,6 +25140,7 @@
+@@ -25073,6 +25151,7 @@
  			this.sessionManager.appendModelChange(
  				`${model.provider}/${model.id}`,
  				options?.persistAsSessionDefault ? "default" : "temporary",
@@ -244,7 +255,7 @@ diff --git a/coding-agent/src/sdk/session.ts b/coding-agent/src/sdk/session.ts
 diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/session/lane-model-switch.ts
 --- a/coding-agent/src/session/lane-model-switch.ts
 +++ b/coding-agent/src/session/lane-model-switch.ts
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,269 @@
 +import type { Agent, AgentMessage, CompletedTurnContext, ThinkingLevel } from "@gajae-code/agent-core";
 +import type { Model, ToolResultMessage } from "@gajae-code/ai/core";
 +
@@ -297,6 +308,27 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +	thinkingLevel: ThinkingLevel | null;
 +}
 +
++/** Why an installed switch decided not to switch; recorded durably so a lane can be explained. */
++export type LaneModelSwitchSkipReason =
++	| "no_executor_model"
++	| "same_model_and_level"
++	| "missing_api_key"
++	| "commit_failed";
++
++/**
++ * A skip only the host can detect, e.g. an executor model without an API key.
++ * Thrown from `resolveExecutor`; the switch records it and never retries.
++ */
++export class LaneModelSwitchSkip extends Error {
++	constructor(
++		readonly reason: LaneModelSwitchSkipReason,
++		message: string,
++	) {
++		super(message);
++		this.name = "LaneModelSwitchSkip";
++	}
++}
++
 +/** The marker for a switch to `model` at `thinkingLevel`, as `provider/id[:level]`. */
 +export function laneModelSwitchMarker(model: Model, thinkingLevel: ThinkingLevel | undefined): LaneModelSwitchMarker {
 +	const selector = `${model.provider}/${model.id}${thinkingLevel === undefined ? "" : `:${thinkingLevel}`}`;
@@ -326,6 +358,11 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +	/** Info-level report: plan nudge injected, same-model skip, switch landed. */
 +	notify: (message: string) => void;
 +	warn: (message: string) => void;
++	/**
++	 * Records a skip as a durable session entry, beside the model_change marker a
++	 * landed switch leaves. Its own failure is logged and never blocks the turn.
++	 */
++	recordSkip: (reason: LaneModelSwitchSkipReason, detail?: string) => Promise<void>;
 +}
 +
 +/**
@@ -341,6 +378,9 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +	let armed = true;
 +	let planInjected = false;
 +	let continuePending = false;
++	// At most one continue nudge per session: repeating it only re-steers a lane
++	// that already chose to stop.
++	let continueSent = false;
 +	let todoSeen = false;
 +
 +	const steer = (customType: string, content: string): void => {
@@ -394,16 +434,29 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +	const implementationTool = (result: ToolResultMessage): string | undefined =>
 +		!result.isError && IMPLEMENTATION_TOOLS.has(result.toolName) ? result.toolName : undefined;
 +
++	/** The skip's durable record. A record failure is logged, never thrown. */
++	const skip = async (reason: LaneModelSwitchSkipReason, detail?: string): Promise<void> => {
++		try {
++			await options.recordSkip(reason, detail);
++			options.notify(`lane_model_switch skip ${reason}${detail ? ` (${detail})` : ""}`);
++		} catch (error) {
++			options.warn(`lane_model_switch skip record failed: ${String(error)}`);
++		}
++	};
++
 +	const switchOnce = async (actionTool: string, turn: CompletedTurnContext): Promise<void> => {
 +		// One-way: consume the arm before the attempt, so a same-model skip, a
 +		// failure, or a successful switch all end the lane's planning phase.
 +		armed = false;
++		// The stage names the reason an unexpected failure is recorded under.
++		let stage: "resolve" | "commit" = "resolve";
 +		try {
 +			await options.waitForPersistence();
 +			scrubPlanNudge(turn.messages);
 +			const target = await options.resolveExecutor();
 +			if (!target) {
 +				options.warn("lane_model_switch executor assignment is missing; keeping the current model");
++				await skip("no_executor_model", "the executor role resolved no model");
 +				return;
 +			}
 +			const current = options.currentModel();
@@ -414,15 +467,23 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +				options.notify(
 +					`lane_model_switch target ${target.model.provider}/${target.model.id} already matches the active model and thinking level; nothing to switch`,
 +				);
++				await skip(
++					"same_model_and_level",
++					`${target.model.provider}/${target.model.id}${target.thinkingLevel === undefined ? "" : `:${target.thinkingLevel}`}`,
++				);
 +				return;
 +			}
 +			const marker = laneModelSwitchMarker(target.model, target.thinkingLevel);
++			stage = "commit";
 +			await options.commit(target.model, target.thinkingLevel, marker);
 +			const guidance = await executorGuidance();
 +			steer(CHECKLIST_MESSAGE_TYPE, guidance ? `${PREWALK_CHECKLIST}\n\n${guidance}` : PREWALK_CHECKLIST);
 +			options.notify(`${marker.reason}: switched after the first ${actionTool} result`);
 +		} catch (error) {
 +			options.warn(`lane_model_switch failed; keeping the current model: ${String(error)}`);
++			if (error instanceof LaneModelSwitchSkip) await skip(error.reason, error.message);
++			else if (stage === "commit")
++				await skip("commit_failed", String(error instanceof Error ? error.message : error).slice(0, 300));
 +		}
 +	};
 +
@@ -434,7 +495,10 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +			continuePending = true;
 +		} else if (continuePending) {
 +			continuePending = false;
-+			steer(CONTINUE_MESSAGE_TYPE, PREWALK_CONTINUE);
++			if (!continueSent) {
++				continueSent = true;
++				steer(CONTINUE_MESSAGE_TYPE, PREWALK_CONTINUE);
++			}
 +		}
 +
 +		// The gate opens on a successful todo_write, or when the todo tool is not
