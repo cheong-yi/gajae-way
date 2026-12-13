@@ -568,7 +568,7 @@ An update-triggered restart stops the broker, runs journaled `broker-agent provi
 scripts/prod-swap.sh --release DIR --previous LABEL --artifact DIR
 ```
 
-`--release` is a staged tree with `bin/` and `SHA256SUMS` over the installed names. `--previous` labels the backups of the files the swap replaces. `--artifact` is the workspace, `state/artifacts/prod-swap-<commit>` in production, which receives `backup/gateway.db.preswap-<stamp>`, `BACKUP_TS` and `swap.manifest`. `--home`, `--state`, `--units` and `--wait` cover the test home.
+`--release` is a staged tree with `bin/` and `SHA256SUMS` over the installed names. It must carry every filename the units execute; on the test home that is `gajaeway-gateway.new`, not `gajaeway-gateway`. `--previous` labels the backups of the files the swap replaces. `--artifact` is the workspace, `state/artifacts/prod-swap-<commit>` in production, which receives `backup/gateway.db.preswap-<stamp>`, `BACKUP_TS` and `swap.manifest`. `--home`, `--state`, `--units` and `--wait` cover the test home.
 
 The swap stops every unit, verifies each one is not active, and only then takes the `VACUUM INTO` snapshot. The units stay stopped through the install, then start, then the health checks run. A snapshot taken over a live writer is not a rollback point.
 
