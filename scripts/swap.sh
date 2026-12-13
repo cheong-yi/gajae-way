@@ -90,8 +90,10 @@ jobs=$(
 	done
 ) || refuse gateway-unreachable
 running=$(awk '$2=="running"||$2=="awaiting_checks" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
+stale=$(awk '$2=="running"||$2=="awaiting_checks" { if (!match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
 parked=$(awk '$2=="awaiting_operator"||$2=="stalled" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
 [[ -z $running ]] || refuse "lanes-running ${running//$'\n'/ }"
+[[ -z $stale ]] || log "rows with no live session are not running: ${stale//$'\n'/ }"
 [[ -z $parked ]] || log "parked lanes are not running: ${parked//$'\n'/ }"
 
 # 2. Restore point from the running gateway.
