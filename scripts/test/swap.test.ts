@@ -169,6 +169,15 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(h.home, "bin", ".tag"), "utf8").trim()).toBe("old");
 	});
 
+	test("a lane waiting for checks does not block the swap", () => {
+		const h = makeHome({
+			jobs: "checks awaiting_checks session=abc accepted=x op=- prewalk=on last=- head=- /w\n",
+		});
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		expect(output(result)).toContain("lanes that hold no process: checks");
+	});
+
 	test("refuses while a lane is running and touches nothing", () => {
 		const h = makeHome({ jobs: "spot run\nalpha running session=abc accepted=x op=- prewalk=on last=- head=- /w\n" });
 		const before = readFileSync(join(h.home, "bin", "gajaeway-admin"), "utf8");

@@ -75,9 +75,10 @@ if [[ -n $GJC ]]; then
 	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
 fi
 
-# 1. No lane may be running. A job is running while its state is running or
-# awaiting checks and it has a live session; rows left by a dead session are
-# reported, not treated as a running lane.
+# 1. No lane may be running. A job is running while its state is running and it
+# has a live session; a lane parked for its operator, stalled, or waiting for
+# checks holds no process, and rows left by a dead session are reported, not
+# treated as a running lane.
 jobs=$(
 	offset=0
 	while :; do
@@ -87,12 +88,12 @@ jobs=$(
 		offset=$((offset + 100))
 	done
 ) || refuse gateway-unreachable
-running=$(awk '$2=="running"||$2=="awaiting_checks" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
-stale=$(awk '$2=="running"||$2=="awaiting_checks" { if (!match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
-parked=$(awk '$2=="awaiting_operator"||$2=="stalled" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
+running=$(awk '$2=="running" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
+stale=$(awk '$2=="running" { if (!match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
+parked=$(awk '$2=="awaiting_operator"||$2=="stalled"||$2=="awaiting_checks" { print $1 }' <<<"$jobs")
 [[ -z $running ]] || refuse "lanes-running ${running//$'\n'/ }"
 [[ -z $stale ]] || log "rows with no live session are not running: ${stale//$'\n'/ }"
-[[ -z $parked ]] || log "parked lanes are not running: ${parked//$'\n'/ }"
+[[ -z $parked ]] || log "lanes that hold no process: ${parked//$'\n'/ }"
 
 # 2. Restore point from the running gateway.
 mkdir -p "$B/bin" || refuse "backup-dir $B"

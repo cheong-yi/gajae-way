@@ -570,14 +570,13 @@ scripts/swap.sh --release dist --gjc STAGED-PREFIX
 
 `--release` is the built release directory, normally `dist/`, with the binaries and `package.json`. `--gjc` installs a staged patched gajae-code prefix for the release pin; without it the live prefix is untouched. `--test` stops `gajaeway-test-broker` and `gajaeway-test-gateway`, installs the gateway as `bin/gajaeway-gateway.new`, and also waits for `gajaeway-test-adapter-discord`, which follows the gateway. The default stops `gajaeway-broker`, `gajaeway-gateway`, `gajaeway-adapter-discord` and `gajaeway-admin`. `--home` and `--wait` cover a different deployment root and a longer readiness wait.
 
-Upgrades run only while no lane is running. A job in `running` or `awaiting_checks` with a live session refuses the swap before anything changes; parked lanes and rows left by a dead session do not block it.
+Upgrades run only while no lane is running. A job in `running` with a live session refuses the swap before anything changes. A lane parked for its operator, stalled, waiting for checks, or left by a dead session does not block it; its state is durable and the backup is taken after it was recorded.
 
 The order is: `gajaeway ops backup backups/swap-<stamp>.db` from the running gateway, stop and prove the units stopped, move the replaced binaries and the previous prefix into `backups/swap-<stamp>/`, install, start, then poll every unit and `gajaeway status` readiness until `--wait` runs out.
 
 A failed health check stops the units, moves the previous binaries and prefix back, restores the database with `gajaeway-gateway restore`, starts the units and checks readiness again. The result says `RESULT ROLLED_BACK` or `RESULT ROLLBACK_FAILED`. Exit codes are 0 swapped, 1 rolled back, 2 refused, 3 rollback failed.
 
 Anything written between the backup and a rollback is lost. The failed database stays under `backups/pre-restore-<id>/` for reconciliation. Rolling back past a schema upgrade means restoring the pre-upgrade backup: the previous binary refuses a newer schema, so the database goes back with the binaries. Restoring the files alone leaves a gateway that cannot open its database.
-
 
 ## Speech gate
 
