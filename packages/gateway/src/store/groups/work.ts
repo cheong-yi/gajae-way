@@ -2432,12 +2432,12 @@ export class WorkGroup {
 		const staleJobs = staleJournalKeys("lane_job", current.laneJobs, laneJobs);
 		for (const opRef of staleAttempts)
 			this.#db.prepare("DELETE FROM work_attempt_runtime WHERE op_ref = ?").run(tx, opRef);
+		const touchedLanes = new Set<string>();
 		for (const jobId of staleJobs) {
-			// A deleted job takes its lane's saved prewalk choice with it, in the same transaction.
 			const row = this.#db.prepare("SELECT lane_key FROM lane_jobs WHERE job_id = ?").get(jobId) as {
 				readonly lane_key: string;
 			} | null;
-			if (row) this.#core.metaDelete(lanePrewalkKeyForJob(row.lane_key));
+			if (row) touchedLanes.add(row.lane_key);
 			this.#db.prepare("DELETE FROM lane_jobs WHERE job_id = ?").run(tx, jobId);
 		}
 		for (const jobId of staleJobs) {
@@ -2458,6 +2458,13 @@ export class WorkGroup {
 						row.created_at,
 						row.updated_at,
 					);
+		}
+		// A lane's saved prewalk choice goes only when the replay leaves no job for
+		// it: a repaired row is rewritten above, and deleting its key would turn an
+		// explicit choice back into the default. Same transaction.
+		for (const laneKey of touchedLanes) {
+			if (this.#db.prepare("SELECT 1 FROM lane_jobs WHERE lane_key = ? LIMIT 1").get(laneKey)) continue;
+			this.#core.metaDelete(lanePrewalkKeyForJob(laneKey));
 		}
 		for (const opRef of staleAttempts) {
 			const row = attempts.get(opRef);

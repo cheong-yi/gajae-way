@@ -3316,3 +3316,18 @@ test("deleting a lane job drops that lane's saved prewalk choice in the same ste
 	expect(f.database.work.lanePrewalk(saved)).toBeUndefined();
 	expect(f.database.work.lanePrewalk("work/task/other")).toBe(true);
 });
+
+test("a repaired lane job keeps its explicit prewalk choice", async () => {
+	const f = await fixture();
+	const record = f.record;
+	f.database.transaction((tx) =>
+		f.database.work.putLaneJob(tx, { ...record, laneKey: f.runtime.laneKey, json: JSON.stringify(record) }),
+	);
+	f.database.work.setLanePrewalk("work/task/a", false);
+	// A changed row is stale to the replay and gets rewritten from the journal snapshot.
+	f.raw.exec("UPDATE lane_jobs SET state = 'awaiting_operator' WHERE lane_key = 'work-a'");
+	expect(f.database.replayJournal().laneJobs).toBe(1);
+	expect(f.database.work.laneJobRows(true)).toHaveLength(1);
+	expect(f.database.work.lanePrewalk("work/task/a")).toBe(false);
+	expect(f.database.work.lanePrewalk("work/task/other")).toBeUndefined();
+});
