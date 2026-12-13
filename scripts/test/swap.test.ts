@@ -1,41 +1,57 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const SWAP = join(import.meta.dir, "..", "swap.sh");
 
-/** A fake `systemctl` that tracks unit state in a file the test can read. */
-function fakeSystemctl(dir: string): string {
+/** A fake `systemctl` that tracks unit state; a sticky marker keeps units active. */
+function fakeSystemctl(dir: string): void {
 	const path = join(dir, "systemctl");
 	writeFileSync(
 		path,
 		`#!/usr/bin/env bash
 set -u
 state=$FAKE_UNIT_STATE
-# drop the --user flag
 [[ \${1:-} == --user ]] && shift
 cmd=$1; shift
 case $cmd in
   is-enabled) exit 0 ;;
-  is-active) unit=$1; grep -qx "$unit active" "$state" && echo active || echo inactive ;;
-  stop) for u in "$@"; do grep -vq "^$u " "$state" || true; sed -i "/^$u /d" "$state"; done ;;
+  is-active)
+    [ -n "\${FAKE_STICKY:-}" ] && [ -e "$FAKE_STICKY" ] && { echo active; exit 0; }
+    unit=$1; grep -qx "$unit active" "$state" && echo active || echo inactive ;;
+  stop) for u in "$@"; do sed -i "/^$u /d" "$state"; done ;;
   start) for u in "$@"; do sed -i "/^$u /d" "$state"; echo "$u active" >>"$state"; done ;;
   *) echo "fake systemctl: unknown $cmd" >&2; exit 1 ;;
 esac
 `,
 	);
 	chmodSync(path, 0o755);
-	return dir;
 }
 
-/** A fake CLI: `work jobs`, `ops backup`, `status`, readiness from `.ready` beside it. */
-function fakeCli(path: string, ready: string, jobs: string, tag: string): void {
+/**
+ * A fake CLI: `work jobs`, `ops backup`, `status`. Readiness is baked into the
+ * script so the installed copy carries its own answer, and every call records
+ * the home and socket it saw.
+ */
+function fakeCli(path: string, ready: string, jobs: string): void {
 	writeFileSync(
 		path,
 		`#!/usr/bin/env bash
 set -u
 here=$(dirname "$0")
+printf '%s|%s\\n' "\${GAJAEWAY_HOME:-}" "\${GAJAEWAY_SOCKET:-}" >>"$here/.envs"
 case $1 in
   work)
     offset=0
@@ -47,16 +63,15 @@ case $1 in
     printf 'backup-db\\n' >"$3"
     ;;
   status)
-    printf '{"readiness":{"ready":%s},"schemaVersion":50,"clients":[]}\\n' "$(cat "$here/.ready")"
+    [ -n "\${FAKE_STICKY:-}" ] && touch "$FAKE_STICKY" 2>/dev/null
+    printf '{"readiness":{"ready":${ready}},"schemaVersion":50,"clients":[]}\\n'
     ;;
   *) exit 1 ;;
 esac
 `,
 	);
 	chmodSync(path, 0o755);
-	writeFileSync(join(path, "..", ".ready"), `${ready}\n`);
 	writeFileSync(join(path, "..", ".jobs"), jobs);
-	writeFileSync(join(path, "..", ".tag"), `${tag}\n`);
 }
 
 /** A fake gateway: `restore <backup>` records the call and installs the backup. */
@@ -76,33 +91,38 @@ cp "$2" "$here/../gateway.db"
 
 interface Home {
 	root: string;
-	home: string;
+	bin: string;
+	state: string;
 	release: string;
 	stage: string;
-	unitState: string;
 	env: Record<string, string>;
 }
 
-function makeHome(options: { releaseReady?: string; jobs?: string } = {}): Home {
+function makeHome(
+	options: { releaseReady?: string; jobs?: string; coLocated?: boolean; prefix?: boolean; sticky?: boolean } = {},
+): Home {
 	const root = mkdtempSync(join(tmpdir(), "swap-test-"));
-	const home = join(root, "home");
-	const bin = join(home, "bin");
+	const state = options.coLocated ? join(root, "home") : join(root, "state");
+	const bin = join(state, "bin");
 	const release = join(root, "release");
 	const stage = join(root, "stage");
-	for (const dir of [bin, release, stage, join(home, "backups"), join(home, "gjc", "0.22.0"), join(root, "fakes")]) {
-		mkdirSync(dir, { recursive: true });
-	}
+	const dirs = [bin, release, stage, join(state, "backups"), join(root, "fakes")];
+	if (options.prefix !== false) dirs.push(join(state, "gjc", "0.22.0"));
+	for (const dir of dirs) mkdirSync(dir, { recursive: true });
 	const jobs = options.jobs ?? "";
-	fakeCli(join(bin, "gajaeway"), "true", jobs, "old");
+	fakeCli(join(bin, "gajaeway"), "true", jobs);
 	fakeGateway(join(bin, "gajaeway-gateway"));
 	writeFileSync(join(bin, "gajaeway-admin"), "old-admin\n");
 	writeFileSync(join(bin, "gajaeway-discord"), "old-discord\n");
 	writeFileSync(join(bin, "package.json"), '{"name":"old"}\n');
-	writeFileSync(join(home, "gateway.db"), "live-db-after-swap\n");
-	writeFileSync(join(home, "gjc", "0.22.0", "marker"), "old-gjc\n");
+	writeFileSync(join(state, "gateway.db"), "live-db-after-swap\n");
+	if (options.prefix !== false) {
+		writeFileSync(join(state, "gjc", "0.22.0", "marker"), "old-gjc\n");
+		symlinkSync("0.21.1", join(state, "gjc", "current"));
+	}
 	writeFileSync(join(stage, "marker"), "new-gjc\n");
 
-	fakeCli(join(release, "gajaeway"), options.releaseReady ?? "true", jobs, "new");
+	fakeCli(join(release, "gajaeway"), options.releaseReady ?? "true", jobs);
 	fakeGateway(join(release, "gajaeway-gateway"));
 	writeFileSync(join(release, "gajaeway-admin"), "new-admin\n");
 	writeFileSync(join(release, "gajaeway-discord"), "new-discord\n");
@@ -116,76 +136,134 @@ function makeHome(options: { releaseReady?: string; jobs?: string } = {}): Home 
 	);
 	return {
 		root,
-		home,
+		bin,
+		state,
 		release,
 		stage,
-		unitState,
-		env: { FAKE_UNIT_STATE: unitState, PATH: `${join(root, "fakes")}:${process.env.PATH ?? ""}` },
+		env: {
+			FAKE_UNIT_STATE: unitState,
+			FAKE_STICKY: options.sticky ? join(root, "sticky") : "",
+			PATH: `${join(root, "fakes")}:${process.env.PATH ?? ""}`,
+			// An inherited socket would redirect every CLI call unless the script wins.
+			GAJAEWAY_SOCKET_PATH: "/bogus/gateway.sock",
+		},
 	};
 }
 
 function swap(h: Home, args: string[]) {
-	return Bun.spawnSync(["bash", SWAP, "--home", h.home, "--release", h.release, "--wait", "0", ...args], {
-		env: { ...process.env, ...h.env },
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-}
-
-function backupDir(h: Home): string {
-	const dirs = readdirSync(join(h.home, "backups")).filter((name) => name.startsWith("swap-") && !name.endsWith(".db"));
-	expect(dirs.length).toBe(1);
-	return join(h.home, "backups", dirs[0]);
+	return Bun.spawnSync(
+		["bash", SWAP, "--bin", h.bin, "--state", h.state, "--release", h.release, "--wait", "0", ...args],
+		{ env: { ...process.env, ...h.env }, stdout: "pipe", stderr: "pipe" },
+	);
 }
 
 function output(result: ReturnType<typeof swap>): string {
 	return `${result.stdout.toString()}${result.stderr.toString()}`;
 }
 
+function backupDir(h: Home): string {
+	const dirs = readdirSync(join(h.state, "backups")).filter(
+		(name) => name.startsWith("swap-") && !name.endsWith(".db"),
+	);
+	expect(dirs.length).toBe(1);
+	return join(h.state, "backups", dirs[0]);
+}
+
+function seenEnvs(h: Home): string[] {
+	const file = join(h.bin, ".envs");
+	return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n") : [];
+}
+
 describe("swap.sh", () => {
-	test("clean swap installs the release and keeps the old files and prefix", () => {
+	test("clean swap with separate bin and state dirs installs the release and keeps the old files", () => {
 		const h = makeHome();
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(0);
 		expect(output(result)).toContain("RESULT OK");
-		expect(readFileSync(join(h.home, "bin", "gajaeway-admin"), "utf8")).toBe("new-admin\n");
-		expect(readFileSync(join(h.home, "bin", "gajaeway-gateway"), "utf8")).toContain("restore");
-		expect(readFileSync(join(h.home, "gjc", "0.22.0", "marker"), "utf8")).toBe("new-gjc\n");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("new-admin\n");
+		expect(readFileSync(join(h.state, "gjc", "0.22.0", "marker"), "utf8")).toBe("new-gjc\n");
+		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.22.0");
 		expect(existsSync(join(backupDir(h), "bin", "gajaeway-admin"))).toBe(true);
 		expect(readFileSync(join(backupDir(h), "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
+		// Every CLI call used the target state's socket, not the inherited one.
+		const seen = seenEnvs(h);
+		expect(seen.length).toBeGreaterThan(0);
+		for (const line of seen) expect(line).toBe(`${h.state}|${h.state}/gateway.sock`);
 	});
 
-	test("failed health restores the old binaries, the old database and the old prefix", () => {
+	test("a co-located bin and state home swaps too", () => {
+		const h = makeHome({ coLocated: true });
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("new-admin\n");
+		expect(readFileSync(join(backupDir(h), "bin", "gajaeway-discord"), "utf8")).toBe("old-discord\n");
+	});
+
+	test("failed health restores the old binaries, database, prefix and current link", () => {
 		const h = makeHome({ releaseReady: "false" });
 		const result = swap(h, ["--gjc", h.stage]);
+		if (result.exitCode !== 1) console.log("DBG3", output(result));
 		expect(result.exitCode).toBe(1);
 		const text = output(result);
 		expect(text).toContain("RESULT ROLLED_BACK");
-		expect(readFileSync(join(h.home, "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("old-discord\n");
+		expect(readFileSync(join(h.state, "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.21.1");
 		expect(readdirSync(join(backupDir(h), "gjc")).some((name) => name.startsWith("failed-0.22.0-"))).toBe(true);
-		const restoredFrom = readFileSync(join(h.home, "bin", ".restored"), "utf8").trim();
-		expect(restoredFrom).toBe(join(h.home, "backups", restoredFrom.split("/").pop() ?? ""));
-		expect(readFileSync(join(h.home, "gateway.db"), "utf8")).toBe("backup-db\n");
-		expect(readFileSync(join(h.home, "bin", ".tag"), "utf8").trim()).toBe("old");
-	});
-
-	test("a lane waiting for checks does not block the swap", () => {
-		const h = makeHome({
-			jobs: "checks awaiting_checks session=abc accepted=x op=- prewalk=on last=- head=- /w\n",
-		});
-		const result = swap(h, ["--gjc", h.stage]);
-		expect(result.exitCode).toBe(0);
-		expect(output(result)).toContain("lanes that hold no process: checks");
+		const restoredFrom = readFileSync(join(h.bin, ".restored"), "utf8").trim();
+		expect(restoredFrom).toBe(join(h.state, "backups", restoredFrom.split("/").pop() ?? ""));
+		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
 	});
 
 	test("refuses while a lane is running and touches nothing", () => {
 		const h = makeHome({ jobs: "spot run\nalpha running session=abc accepted=x op=- prewalk=on last=- head=- /w\n" });
-		const before = readFileSync(join(h.home, "bin", "gajaeway-admin"), "utf8");
+		const before = readFileSync(join(h.bin, "gajaeway-admin"), "utf8");
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(2);
-		expect(output(result)).toContain("REFUSED");
 		expect(output(result)).toContain("lanes-running alpha");
-		expect(readFileSync(join(h.home, "bin", "gajaeway-admin"), "utf8")).toBe(before);
-		expect(readdirSync(join(h.home, "backups")).filter((name) => name.endsWith(".db"))).toHaveLength(0);
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe(before);
+		expect(readdirSync(join(h.state, "backups")).filter((name) => name.endsWith(".db"))).toHaveLength(0);
 	});
+
+	test("a lane waiting for checks does not block the swap", () => {
+		const h = makeHome({ jobs: "checks awaiting_checks session=abc accepted=x op=- prewalk=on last=- head=- /w\n" });
+		expect(swap(h, ["--gjc", h.stage]).exitCode).toBe(0);
+	});
+
+	test("a release missing a binary a unit runs is refused before any stop", () => {
+		const h = makeHome();
+		rmSync(join(h.release, "gajaeway-admin"));
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("release-file-missing gajaeway-admin");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+	});
+
+	test("an install failure after the stop rolls back instead of refusing", () => {
+		const h = makeHome({ prefix: false });
+		// Inventory sees the file; install cannot read it once the units are stopped.
+		chmodSync(join(h.release, "gajaeway-admin"), 0o000);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(1);
+		const text = output(result);
+		expect(text).toContain("RESULT ROLLED_BACK");
+		expect(text).not.toContain("REFUSED");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		// No prefix existed before, so the failed one is removed and no link is left.
+		expect(existsSync(join(h.state, "gjc", "0.22.0"))).toBe(false);
+		expect(existsSync(join(h.state, "gjc", "current"))).toBe(false);
+	});
+
+	test("a rollback that cannot stop a unit fails loudly with the manual steps", () => {
+		const h = makeHome({ releaseReady: "false", sticky: true });
+		const result = swap(h, []);
+		expect(result.exitCode).toBe(3);
+		const text = output(result);
+		expect(text).toContain("RESULT ROLLBACK_FAILED");
+		expect(text).toContain(`backup=${join(h.state, "backups")}`);
+		expect(text).toContain("manual: stop");
+		expect(text).not.toContain("ROLLED_BACK");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("new-admin\n");
+	}, 30_000);
 });

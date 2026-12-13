@@ -9,36 +9,44 @@
 # keeps the failed database under backups/pre-restore-<id>/.
 #
 # The previous binaries and the previous gajae-code prefix move into
-# backups/swap-<stamp>/, never copied. The database is restored because a new
-# release may have migrated the schema and the old binary refuses a newer one.
+# backups/swap-<stamp>/, never copied. Every CLI call uses the target state's
+# socket explicitly, so an inherited GAJAEWAY_SOCKET cannot redirect it.
 #
 # Usage:
-#   scripts/swap.sh --release DIR [--home DIR] [--gjc DIR] [--test] [--wait SEC]
+#   scripts/swap.sh --release DIR [--bin DIR] [--state DIR] [--gjc DIR] [--test] [--wait SEC]
 #
 #   --release DIR  built release: the binaries and package.json (usually dist/)
-#   --home DIR     deployment root (default /home/cheongnet/gajaeway)
+#   --bin DIR      installed binaries (production /home/cheongnet/gajaeway/bin)
+#   --state DIR    GAJAEWAY_HOME with gateway.db, gateway.sock and gjc/
+#                  (production /home/cheongnet/gajaeway/state)
 #   --gjc DIR      staged patched gjc prefix for the release pin; the live one
 #                  moves to backups/swap-<stamp>/gjc/<pin>
-#   --test         stop gajaeway-test-broker and gajaeway-test-gateway, install
-#                  the gateway as bin/gajaeway-gateway.new, and wait for the
-#                  adapter that follows the test gateway
+#   --test         Promy's co-located home, gajaeway-test-broker and
+#                  gajaeway-test-gateway, gateway installed as gajaeway-gateway.new
 #   --wait SEC     readiness wait after start (default 60)
 #
-# Exit codes: 0 swapped, 1 swap failed and the rollback restored, 2 refused,
-# 3 swap failed and the rollback failed.
+# Exit codes: 0 swapped, 1 rollback restored, 2 refused before any change,
+# 3 rollback failed (manual steps printed).
 set -uo pipefail
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
-H=/home/cheongnet/gajaeway
+BIN=/home/cheongnet/gajaeway/bin
+STATE=/home/cheongnet/gajaeway/state
 RELEASE= GJC= TEST=0 WAIT=60
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
-		--home) H=$2; shift 2 ;;
+		--bin) BIN=$2; shift 2 ;;
+		--state) STATE=$2; shift 2 ;;
 		--gjc) GJC=$2; shift 2 ;;
-		--test) TEST=1; shift ;;
+		--test)
+			TEST=1
+			STATE=/home/cheongnet/gajaeway/test-state-firstmate-20261015
+			BIN=$STATE/bin
+			shift
+			;;
 		--wait) WAIT=$2; shift 2 ;;
-		-h | --help) sed -n "2,28p" "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h | --help) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
@@ -51,74 +59,20 @@ if ((TEST)); then
 	GW=gajaeway-gateway.new
 	systemctl --user is-enabled --quiet gajaeway-test-adapter-discord 2>/dev/null && FOLLOW=(gajaeway-test-adapter-discord)
 fi
-BIN=$H/bin
 CLI=$BIN/gajaeway
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-B=$H/backups/swap-$STAMP
+B=$STATE/backups/swap-$STAMP
 R=$B/swap.log
+BACKUP=$STATE/backups/swap-$STAMP.db
+MANIFEST=$B/moved.txt
+S=
 
+nex() { env GAJAEWAY_HOME="$STATE" GAJAEWAY_SOCKET="$STATE/gateway.sock" "$@"; }
 log() { echo "$(date -u +%FT%TZ) swap: $*" | tee -a "$R" 2>/dev/null || true; }
 refuse() {
 	log "RESULT REFUSED reason=$*"
 	exit 2
 }
-
-[[ -n $RELEASE ]] || { sed -n "2,28p" "${BASH_SOURCE[0]}" >&2; exit 2; }
-RELEASE=$(realpath -m -- "$RELEASE")
-[[ -d $RELEASE ]] || refuse "release-missing $RELEASE"
-[[ -x $CLI ]] || refuse "cli-missing $CLI"
-
-PIN=$(jq -r '.gjc.version // empty' "$RELEASE/package.json" 2>/dev/null)
-if [[ -n $GJC ]]; then
-	[[ -n $PIN ]] || refuse "release-pin-missing $RELEASE/package.json"
-	GJC=$(realpath -m -- "$GJC")
-	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
-fi
-
-# 1. No lane may be running. A job is running while its state is running and it
-# has a live session; a lane parked for its operator, stalled, or waiting for
-# checks holds no process, and rows left by a dead session are reported, not
-# treated as a running lane.
-jobs=$(
-	offset=0
-	while :; do
-		page=$(GAJAEWAY_HOME=$H "$CLI" work jobs --limit 100 --offset "$offset" 2>/dev/null) || exit 1
-		[[ -z $page ]] && break
-		printf '%s\n' "$page"
-		offset=$((offset + 100))
-	done
-) || refuse gateway-unreachable
-running=$(awk '$2=="running" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
-stale=$(awk '$2=="running" { if (!match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
-parked=$(awk '$2=="awaiting_operator"||$2=="stalled"||$2=="awaiting_checks" { print $1 }' <<<"$jobs")
-[[ -z $running ]] || refuse "lanes-running ${running//$'\n'/ }"
-[[ -z $stale ]] || log "rows with no live session are not running: ${stale//$'\n'/ }"
-[[ -z $parked ]] || log "lanes that hold no process: ${parked//$'\n'/ }"
-
-# 2. Restore point from the running gateway.
-mkdir -p "$B/bin" || refuse "backup-dir $B"
-: >"$R"
-BACKUP=$H/backups/swap-$STAMP.db
-GAJAEWAY_HOME=$H "$CLI" ops backup "$BACKUP" >>"$R" 2>&1 || refuse "ops-backup-failed"
-log "backup $BACKUP"
-
-# 3. The files this swap replaces. A release entry keeps its name, except the
-# gateway, which the test home runs as gajaeway-gateway.new.
-FILES=() DESTS=()
-while IFS= read -r name; do
-	dest=$name
-	[[ $name == gajaeway-gateway ]] && dest=$GW
-	[[ -e $BIN/$dest ]] || continue
-	FILES+=("$RELEASE/$name")
-	DESTS+=("$dest")
-done < <(cd "$RELEASE" && find . -maxdepth 1 -type f -printf '%f\n' | sort)
-[[ " ${DESTS[*]} " == *" gajaeway "* && " ${DESTS[*]} " == *" $GW "* ]] || refuse "release-bin-missing gajaeway $GW"
-
-# 4. Stop every unit and prove it stopped before the files change.
-for u in "${UNITS[@]}"; do
-	systemctl --user stop "$u" || break
-	log "stopped $u"
-done
 stopped() {
 	local i u state busy
 	for i in $(seq 1 40); do
@@ -132,37 +86,6 @@ stopped() {
 	done
 	return 1
 }
-stopped || refuse "still-active ${UNITS[*]}"
-
-# 5. Keep the previous binaries and gjc prefix by moving them, then install.
-MANIFEST=$B/moved.txt
-: >"$MANIFEST"
-for i in "${!DESTS[@]}"; do
-	mv "$BIN/${DESTS[i]}" "$B/bin/${DESTS[i]}" || refuse "keep-bin ${DESTS[i]}"
-	printf '%s\n' "${DESTS[i]}" >>"$MANIFEST"
-done
-if [[ -n $GJC ]]; then
-	mkdir -p "$B/gjc" || refuse "gjc-backup-dir"
-	if [[ -d $H/gjc/$PIN ]]; then
-		mv "$H/gjc/$PIN" "$B/gjc/$PIN" || refuse "keep-gjc $PIN"
-		printf '%s\n' "$PIN" >"$B/gjc.prev"
-	fi
-	mv "$GJC" "$H/gjc/$PIN" || refuse "install-gjc $PIN"
-	if [[ $(readlink "$H/gjc/current") != "$PIN" ]]; then
-		readlink "$H/gjc/current" >"$B/current.prev" 2>/dev/null || true
-		ln -sfn "$PIN" "$H/gjc/.current.swap" && mv -T "$H/gjc/.current.swap" "$H/gjc/current" || refuse "flip-gjc $PIN"
-	fi
-	log "gjc prefix $PIN replaced; previous under $B/gjc"
-fi
-for i in "${!DESTS[@]}"; do
-	install -m 0755 "${FILES[i]}" "$BIN/.${DESTS[i]}.swap" && mv -f "$BIN/.${DESTS[i]}.swap" "$BIN/${DESTS[i]}" ||
-		refuse "install-bin ${DESTS[i]}"
-done
-log "installed ${DESTS[*]}"
-
-# 6. Start, then poll the units and the gateway readiness.
-for u in "${UNITS[@]}"; do systemctl --user start "$u" && log "started $u"; done
-S=
 health() {
 	local deadline=$((SECONDS + WAIT)) i state out rc ready ok
 	S=
@@ -172,7 +95,7 @@ health() {
 			state=$(systemctl --user is-active "$i" 2>/dev/null)
 			[[ $state == active ]] || ok=0
 		done
-		out=$(GAJAEWAY_HOME=$H "$CLI" status 2>&1)
+		out=$(nex "$CLI" status 2>&1)
 		rc=$?
 		ready=$(jq -r '.readiness.ready' <<<"$out" 2>/dev/null)
 		S=$(jq -c '{ready:.readiness.ready,schemaVersion,clients:[.clients[]?.name]}' <<<"$out" 2>/dev/null)
@@ -181,39 +104,135 @@ health() {
 		sleep 2
 	done
 }
-
+rollback_failed() {
+	log "RESULT ROLLBACK_FAILED stage=$1 backup=$BACKUP moved=$B"
+	log "manual: stop ${UNITS[*]}; move $B/bin/<name> back to $BIN; if $B/gjc.prev exists move $B/gjc/$PIN to $STATE/gjc/$PIN, else remove $STATE/gjc/$PIN; restore $STATE/gjc/current from $B/current.prev or remove it; env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP; start ${UNITS[*]}"
+	exit 3
+}
 rollback() {
-	local entry bad=0
-	log "health failed (${S:-unreadable}); rolling back"
-	for u in "${UNITS[@]}"; do systemctl --user stop "$u"; done
-	stopped || log "rollback: units still active after stop"
+	local reason=$1 entry u
+	log "rolling back reason=$reason status=${S:-unreadable}"
+	for u in "${UNITS[@]}"; do systemctl --user stop "$u" || rollback_failed "stop $u"; done
+	stopped || rollback_failed still-active
 	while IFS= read -r entry; do
-		mv -f "$B/bin/$entry" "$BIN/$entry" || log "rollback: bin/$entry failed"
+		mv -f "$B/bin/$entry" "$BIN/$entry" || rollback_failed "restore-bin $entry"
 	done <"$MANIFEST"
 	if [[ -n $GJC ]]; then
-		[[ -d $H/gjc/$PIN ]] && mv "$H/gjc/$PIN" "$B/gjc/failed-$PIN-$STAMP"
-		mv "$B/gjc/$PIN" "$H/gjc/$PIN" || log "rollback: gjc/$PIN failed"
-		if [[ -f $B/current.prev ]]; then
-			ln -sfn "$(cat "$B/current.prev")" "$H/gjc/.current.rb" && mv -T "$H/gjc/.current.rb" "$H/gjc/current"
+		if [[ -e $B/gjc.prev ]]; then
+			[[ -d $STATE/gjc/$PIN ]] && { mv "$STATE/gjc/$PIN" "$B/gjc/failed-$PIN-$STAMP" || rollback_failed move-failed-gjc; }
+			mv "$B/gjc/$PIN" "$STATE/gjc/$PIN" || rollback_failed "restore-gjc $PIN"
+		else
+			rm -rf "$STATE/gjc/$PIN" || rollback_failed "remove-new-gjc $PIN"
+		fi
+		if [[ -e $B/current.prev ]]; then
+			ln -sfn "$(cat "$B/current.prev")" "$STATE/gjc/.current.rb" &&
+				mv -T "$STATE/gjc/.current.rb" "$STATE/gjc/current" || rollback_failed restore-current
+		else
+			rm -f "$STATE/gjc/current" || rollback_failed remove-current
 		fi
 	fi
 	# A release may have migrated the schema; the previous binary refuses a
 	# newer one, so the database goes back with the binaries.
-	if ! GAJAEWAY_HOME=$H "$BIN/$GW" restore "$BACKUP" >>"$R" 2>&1; then
-		log "rollback: database restore failed"
-		bad=1
-	fi
-	while IFS= read -r entry; do
-		[[ -e $BIN/$entry ]] || bad=1
-	done <"$MANIFEST"
-	for u in "${UNITS[@]}"; do systemctl --user start "$u"; done
-	if ((!bad)) && health; then
-		log "RESULT ROLLED_BACK backup=$BACKUP status $S"
-		exit 1
-	fi
-	log "RESULT ROLLBACK_FAILED state=${S:-unreadable} backup=$BACKUP moved=$MANIFEST"
-	exit 3
+	nex "$BIN/$GW" restore "$BACKUP" >>"$R" 2>&1 || rollback_failed restore-db
+	for u in "${UNITS[@]}"; do systemctl --user start "$u" || rollback_failed "start $u"; done
+	health || rollback_failed health-after-rollback
+	log "RESULT ROLLED_BACK backup=$BACKUP status=$S"
+	exit 1
+}
+fail() {
+	log "swap failed stage=$1"
+	rollback "$1"
 }
 
-health && { log "RESULT OK status $S"; exit 0; }
-rollback
+[[ -n $RELEASE ]] || { sed -n '2,29p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+RELEASE=$(realpath -m -- "$RELEASE")
+[[ -d $RELEASE ]] || refuse "release-missing $RELEASE"
+[[ -x $CLI ]] || refuse "cli-missing $CLI"
+[[ -f $STATE/gateway.db ]] || refuse "db-missing $STATE/gateway.db"
+
+# 1. Every binary the units run, plus the CLI and the pinned manifest, must be
+# in the release and installed under its own name before anything is stopped.
+PIN=$(jq -r '.gjc.version // empty' "$RELEASE/package.json" 2>/dev/null)
+FILES=() DESTS=()
+for name in gajaeway gajaeway-gateway gajaeway-discord gajaeway-admin package.json; do
+	[[ -f $RELEASE/$name ]] || refuse "release-file-missing $name"
+	dest=$name
+	[[ $name == gajaeway-gateway ]] && dest=$GW
+	[[ -e $BIN/$dest ]] || refuse "bin-missing $BIN/$dest"
+	FILES+=("$RELEASE/$name")
+	DESTS+=("$dest")
+done
+while IFS= read -r name; do
+	dest=$name
+	[[ $name == gajaeway-gateway ]] && dest=$GW
+	case $name in gajaeway | gajaeway-gateway | gajaeway-discord | gajaeway-admin | package.json) continue ;; esac
+	[[ -f $RELEASE/$name && -e $BIN/$dest ]] && FILES+=("$RELEASE/$name") && DESTS+=("$dest")
+done < <(cd "$RELEASE" && find . -maxdepth 1 -type f -printf '%f\n' | sort)
+if [[ -n $GJC ]]; then
+	[[ -n $PIN ]] || refuse "release-pin-missing $RELEASE/package.json"
+	GJC=$(realpath -m -- "$GJC")
+	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
+fi
+
+# 2. No lane may be running. A job is running while its state is running and it
+# has a stored session id; parked, stalled and checks-waiting lanes hold no
+# process, and rows with no session are reported, not treated as running.
+jobs=$(
+	offset=0
+	while :; do
+		page=$(nex "$CLI" work jobs --limit 100 --offset "$offset" 2>/dev/null) || exit 1
+		[[ -z $page ]] && break
+		printf '%s\n' "$page"
+		offset=$((offset + 100))
+	done
+) || refuse gateway-unreachable
+running=$(awk '$2=="running" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
+stale=$(awk '$2=="running" { if (!match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
+parked=$(awk '$2=="awaiting_operator"||$2=="stalled"||$2=="awaiting_checks" { print $1 }' <<<"$jobs")
+[[ -z $running ]] || refuse "lanes-running ${running//$'\n'/ }"
+[[ -z $stale ]] || log "rows with no session are not running: ${stale//$'\n'/ }"
+[[ -z $parked ]] || log "lanes that hold no process: ${parked//$'\n'/ }"
+
+# 3. Restore point from the running gateway.
+mkdir -p "$B/bin" || refuse "backup-dir $B"
+: >"$R"
+nex "$CLI" ops backup "$BACKUP" >>"$R" 2>&1 || refuse "ops-backup-failed"
+log "backup $BACKUP"
+
+# 4. From here every failure runs the rollback. Stop and prove stopped.
+for u in "${UNITS[@]}"; do systemctl --user stop "$u" || fail "stop $u"; done
+stopped || fail still-active
+
+# 5. Move the previous binaries and prefix aside, then install.
+: >"$MANIFEST" || fail manifest
+for i in "${!DESTS[@]}"; do
+	mv "$BIN/${DESTS[i]}" "$B/bin/${DESTS[i]}" || fail "keep-bin ${DESTS[i]}"
+	printf '%s\n' "${DESTS[i]}" >>"$MANIFEST" || fail manifest
+done
+if [[ -n $GJC ]]; then
+	mkdir -p "$B/gjc" || fail gjc-dir
+	if [[ -d $STATE/gjc/$PIN ]]; then
+		mv "$STATE/gjc/$PIN" "$B/gjc/$PIN" || fail "keep-gjc $PIN"
+		: >"$B/gjc.prev" || fail gjc-prev
+	fi
+	mkdir -p "$STATE/gjc" || fail gjc-home
+	mv "$GJC" "$STATE/gjc/$PIN" || fail "install-gjc $PIN"
+	current=$(readlink "$STATE/gjc/current" 2>/dev/null || true)
+	if [[ $current != "$PIN" ]]; then
+		[[ -n $current ]] && { printf '%s\n' "$current" >"$B/current.prev" || fail current-prev; }
+		ln -sfn "$PIN" "$STATE/gjc/.current.swap" && mv -T "$STATE/gjc/.current.swap" "$STATE/gjc/current" ||
+			fail "flip-gjc $PIN"
+	fi
+	log "gjc prefix $PIN replaced; previous under $B/gjc"
+fi
+for i in "${!DESTS[@]}"; do
+	install -m 0755 "${FILES[i]}" "$BIN/.${DESTS[i]}.swap" && mv -f "$BIN/.${DESTS[i]}.swap" "$BIN/${DESTS[i]}" ||
+		fail "install-bin ${DESTS[i]}"
+done
+log "installed ${DESTS[*]}"
+
+# 6. Start, then poll the units and the gateway readiness.
+for u in "${UNITS[@]}"; do systemctl --user start "$u" && log "started $u"; done
+
+health && { log "RESULT OK status=$S"; exit 0; }
+rollback health-failed
