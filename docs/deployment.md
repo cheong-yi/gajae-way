@@ -560,31 +560,24 @@ An update-triggered restart stops the broker, runs journaled `broker-agent provi
 
 `ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 50; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
 
-## Swapping a release and rolling it back
+## Swapping a release
 
-`scripts/prod-swap.sh` is the single swap path for production and the test home, with shared checks in `scripts/prod-swap-lib.sh`:
-
-```sh
-scripts/prod-swap.sh --release DIR --previous LABEL --artifact DIR
-```
-
-`--release` is a staged tree with `bin/` and `SHA256SUMS` over exactly those files; a relative path is resolved from the current directory. `bin/` must contain `gajaeway` and the executable each unit in `--units` runs, read from that unit's `ExecStart` and required to live in `$home/bin`: production runs `gajaeway-gateway`, `gajaeway-discord` and `gajaeway-admin`, while the test home runs `gajaeway-gateway.new`. A same-named file outside `$home/bin` does not satisfy the check. Other staged files are installed too, for example `package.json`. A release that lacks a unit executable, a checksum list that does not cover every staged file, a malformed checksum line, or a staged file the checksums reject stops the swap before the first unit is touched; `sha256sum --strict -c` verifies the release and the installed files. `--previous` labels the backups of the replaced files. `--artifact` is the workspace, `state/artifacts/prod-swap-<commit>` in production, which receives `backup/gateway.db.preswap-<stamp>`, `BACKUP_TS` and `swap.manifest`. `--home`, `--state`, `--units` and `--wait` cover the test home.
-
-The swap takes `$state/deploy.lock` before changing anything, stops every unit, and proves each one stopped by its own `LoadState=loaded` and `ActiveState=inactive` or `failed`. An unanswered query, an empty answer, `activating` or `deactivating` is not proof. Stopping the unit is not enough on its own: `MainPID` must be `0`, the unit's `ControlGroup` must be gone, no process may hold `gateway.db`, `-wal` or `-shm`, and the SDK broker lock must be free. A check that cannot run fails. Nothing is snapshotted until all of that holds. The units stay stopped through the install, then start, then the health gate polls all units and the readiness report until `--wait` runs out; a status command that exits nonzero or prints unparsable JSON is not healthy.
-
-When the post-start health check fails the swap runs the same rollback flow in its own shell, so the deployment lock is taken once. The same flow is available on its own with the same artifact:
+`scripts/swap.sh` replaces the installed binaries of a release and rolls back when the new stack is not healthy:
 
 ```sh
-scripts/prod-swap-rollback.sh --artifact DIR --previous LABEL
+scripts/swap.sh --release dist --gjc STAGED-PREFIX
 ```
 
-The rollback changes nothing until the evidence is complete: the snapshot `backup/gateway.db.preswap-$BACKUP_TS` exists, is a readable regular file and opens (`PRAGMA quick_check`); `swap.manifest` is present, non-empty, ends with a newline and every entry is a plain filename; the manifest covers the executable each unit runs, matched by full path under `$home/bin`; and every manifest entry or `gajaeway` has a readable regular `bin/<name>.prev-<LABEL>-<BACKUP_TS>` backup. `BACKUP_TS` is read after the lock is held. It then stops and proves the units stopped with the same no-writer checks, moves `gateway.db`, `-wal` and `-shm` to `backup/failed-db-<stamp>`, restores the snapshot, restores the backups, and starts the units. A pre-start failure leaves the units stopped and the evidence in place with `RESULT ABORTED reason=<stage>`; a start failure after another unit is up reports `RESULT PARTIAL_START` and one on the first unit `RESULT START_FAILED`; an unready gateway reports `RESULT UNHEALTHY`.
+`--release` is the built release directory, normally `dist/`, with the binaries and `package.json`. `--gjc` installs a staged patched gajae-code prefix for the release pin; without it the live prefix is untouched. `--test` stops `gajaeway-test-broker` and `gajaeway-test-gateway`, installs the gateway as `bin/gajaeway-gateway.new`, and also waits for `gajaeway-test-adapter-discord`, which follows the gateway. The default stops `gajaeway-broker`, `gajaeway-gateway`, `gajaeway-adapter-discord` and `gajaeway-admin`. `--home` and `--wait` cover a different deployment root and a longer readiness wait.
 
-Exit codes: swap `0` swapped, `2` refused, `4` rolled back, `5` rollback failed; rollback `0` restored, `2` refused, `1` unhealthy, `6` start failed. The swap logs `RESULT ROLLED_BACK` only when the rollback exits 0 and `RESULT ROLLBACK_FAILED` otherwise. A `2` is not only a pre-flight refusal: a failed stop, a failed snapshot, a failed file backup, a failed install or a failed database restore all exit `2` with the units left stopped. The artifact holds the evidence, so recovery is to fix the cause and run the rollback with the same `--artifact` and `--previous`; the rollback's preflight either restores the snapshot and backups or refuses before touching anything.
+Upgrades run only while no lane is running. A job in `running` or `awaiting_checks` with a live session refuses the swap before anything changes; parked lanes and rows left by a dead session do not block it.
 
-The database restore is not optional. A swap migrates the schema (46 to 50 for this release), and the previous binary refuses a newer schema with "database schema 50 is newer than supported schema 47", so restoring the files alone leaves a gateway that cannot open its database.
+The order is: `gajaeway ops backup backups/swap-<stamp>.db` from the running gateway, stop and prove the units stopped, move the replaced binaries and the previous prefix into `backups/swap-<stamp>/`, install, start, then poll every unit and `gajaeway status` readiness until `--wait` runs out.
 
-A restore loses every row written after the snapshot. Reconcile by hand: list the lanes, FirstMate assignments, deliveries and approvals created after `BACKUP_TS`, re-drive the ones that still matter, and re-check the panes and threads they named. The migrated copy under `backup/failed-db-<stamp>` holds those rows for inspection.
+A failed health check stops the units, moves the previous binaries and prefix back, restores the database with `gajaeway-gateway restore`, starts the units and checks readiness again. The result says `RESULT ROLLED_BACK` or `RESULT ROLLBACK_FAILED`. Exit codes are 0 swapped, 1 rolled back, 2 refused, 3 rollback failed.
+
+Anything written between the backup and a rollback is lost. The failed database stays under `backups/pre-restore-<id>/` for reconciliation. Rolling back past a schema upgrade means restoring the pre-upgrade backup: the previous binary refuses a newer schema, so the database goes back with the binaries. Restoring the files alone leaves a gateway that cannot open its database.
+
 
 ## Speech gate
 
