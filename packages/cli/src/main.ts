@@ -1509,9 +1509,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						// The choice is fixed at lane creation, so only a start may name it.
 						if (command !== "start" || prewalk !== undefined)
 							throw new UsageError(
-								command === "start"
-									? `${usage}\n--prewalk and --no-prewalk are mutually exclusive`
-									: `${usage}\n--prewalk and --no-prewalk are start only`,
+								`${usage}\n--prewalk and --no-prewalk are ${command === "start" ? "mutually exclusive" : "start only"}`,
 							);
 						prewalk = arg === "--prewalk";
 					} else if (arg?.startsWith("--")) throw new Error(usage);

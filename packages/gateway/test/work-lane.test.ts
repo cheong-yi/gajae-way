@@ -489,7 +489,7 @@ test("a per-lane prewalk choice overrides work.prewalk in both directions", asyn
 	const offStart = await off.manager.start({ name: "a", text: "work", cwd: off.directory, prewalk: false });
 	expect(offStart.started).toBe(true);
 	expect(offBinds[0]?.prewalk).toBe(false);
-	expect(off.job("a").lane.prewalk).toBe(false);
+	expect(off.db.work.lanePrewalk("work/task/a")).toBe(false);
 	expect((await off.manager.status({ name: "a" })).prewalk).toBe(false);
 
 	const on = await fixture();
@@ -497,7 +497,7 @@ test("a per-lane prewalk choice overrides work.prewalk in both directions", asyn
 	const onStart = await on.manager.start({ name: "a", text: "work", cwd: on.directory, prewalk: true });
 	expect(onStart.started).toBe(true);
 	expect(onBinds[0]?.prewalk).toBe(true);
-	expect(on.job("a").lane.prewalk).toBe(true);
+	expect(on.db.work.lanePrewalk("work/task/a")).toBe(true);
 	expect((await on.manager.status({ name: "a" })).prewalk).toBe(true);
 });
 
@@ -506,13 +506,13 @@ test("a lane keeps its stored prewalk choice across a restart that changes work.
 	const binds = await captureBinds(f);
 	const first = await f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: true });
 	if (!first.started) throw new Error("unexpected hold");
-	expect(f.job("a").lane.prewalk).toBe(true);
+	expect(f.db.work.lanePrewalk("work/task/a")).toBe(true);
 	f.port.complete(first.opRef, "done");
 	await until(() => f.job("a").attempts[0]?.endedAt !== undefined);
 
 	// The config now reads false; the lane was created with true and must keep it.
 	await f.restart({ prewalk: () => false }, true);
-	expect(f.job("a").lane.prewalk).toBe(true);
+	expect((await f.manager.status({ name: "a" })).prewalk).toBe(true);
 	const resumed = await f.manager.start({ name: "a", text: "again", cwd: f.directory, resume: true });
 	expect(resumed.started).toBe(true);
 	expect(binds.at(-1)?.prewalk).toBe(true);
@@ -529,7 +529,7 @@ test("an explicit prewalk choice is refused once the lane exists", async () => {
 	).rejects.toMatchObject({
 		detail: { reasonCode: "lane_prewalk_already_bound" },
 	});
-	expect(f.job("a").lane.prewalk).toBe(true);
+	expect(f.db.work.lanePrewalk("work/task/a")).toBe(true);
 	// Repeating the stored choice is an idempotent retry, not a conflict.
 	const same = await f.manager.start({ name: "a", text: "again", cwd: f.directory, resume: true, prewalk: true });
 	if (!same.started) throw new Error("unexpected hold");
@@ -538,13 +538,12 @@ test("an explicit prewalk choice is refused once the lane exists", async () => {
 });
 
 /**
- * What the previous binary does to a lane record it does not fully understand:
- * parse into known fields, then write the rebuilt object back.
+ * What a previous binary does to a lane record: parse into known fields, then
+ * write the rebuilt object back.
  */
 function oldWriterLaneUpdate(f: Awaited<ReturnType<typeof fixture>>, name = "a"): void {
 	const identity = laneJobIdentity(name);
 	const record = JSON.parse(f.db.work.laneJobJson(identity.jobId)!) as Record<string, any>;
-	delete record.lane.prewalk;
 	record.updatedAt = new Date().toISOString();
 	f.db.transaction((tx) =>
 		f.db.work.putLaneJob(tx, {
@@ -560,20 +559,20 @@ test("a rolled-back binary's lane rewrite keeps the stored prewalk choice", asyn
 	const binds = await captureBinds(f);
 	const first = await f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: true });
 	if (!first.started) throw new Error("unexpected hold");
-	expect(f.job("a").lane.prewalk).toBe(true);
+	expect(f.db.work.lanePrewalk("work/task/a")).toBe(true);
 	f.port.complete(first.opRef, "done");
 	await until(() => f.job("a").attempts[0]?.endedAt !== undefined);
 
-	// The rollback binary rebuilds the v3 record from known fields, dropping the choice.
+	// The rollback binary rebuilds the v3 record from known fields; the choice is not in the
+	// record, so the rewrite cannot drop it.
 	oldWriterLaneUpdate(f);
-	expect(f.job("a").lane.prewalk).toBeUndefined();
+	expect(f.db.work.lanePrewalk("work/task/a")).toBe(true);
 
 	// This build is reinstalled with the opposite config default.
 	await f.restart({ prewalk: () => false }, true);
 	const resumed = await f.manager.start({ name: "a", text: "again", cwd: f.directory, resume: true });
 	expect(resumed.started).toBe(true);
 	expect(binds.at(-1)?.prewalk).toBe(true);
-	expect(f.job("a").lane.prewalk).toBe(true);
 	expect((await f.manager.status({ name: "a" })).prewalk).toBe(true);
 });
 
@@ -584,9 +583,9 @@ test("a crash after the stored prewalk choice but before the job keeps it on ret
 		// The gateway dies after the choice is stored and session.create is journaled.
 		throw new Error("gateway exited during bind");
 	};
-	await expect(
-		f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: false }),
-	).rejects.toMatchObject({ detail: { reasonCode: "bind_failed" } });
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: false })).rejects.toMatchObject({
+		detail: { reasonCode: "bind_failed" },
+	});
 	// A cwd lane persists no job before its bind, so the retry starts from a clean record.
 	expect(f.db.work.laneJobRows()).toHaveLength(0);
 	expect(f.db.work.lanePrewalk("work/task/a")).toBe(false);
@@ -597,7 +596,7 @@ test("a crash after the stored prewalk choice but before the job keeps it on ret
 	const binds = await captureBinds(f);
 	const retried = await f.manager.start({ name: "a", text: "work", cwd: f.directory });
 	expect(retried.started).toBe(true);
-	expect(f.job("a").lane.prewalk).toBe(false);
+	expect((await f.manager.status({ name: "a" })).prewalk).toBe(false);
 	expect(binds.at(-1)?.prewalk).toBe(false);
 });
 
@@ -3604,7 +3603,8 @@ test("FirstMate correction resumes a present inactive session in place and never
 });
 
 for (const gone of ["missing", "deleted", "untranscribed"] as const) {
-	test(`FirstMate correction binds a fresh session for a ${gone} session, after its checks pass, with prewalk armed`, async () => {		const f = await firstmateFixture({ prewalk: () => true });
+	test(`FirstMate correction binds a fresh session for a ${gone} session, after its checks pass, with prewalk armed`, async () => {
+		const f = await firstmateFixture({ prewalk: () => true });
 		const original = await startWorker(f);
 		if (!original.started) throw new Error("unexpected hold");
 		await settleFirstmateSetup(f, original.opRef);
@@ -3658,7 +3658,7 @@ test("FirstMate correction keeps the lane's stored prewalk choice instead of the
 	// correction session must follow the lane, not the config.
 	const f = await firstmateFixture({ prewalk: () => true });
 	const original = await startWorker(f, f.assignment, false);
-	expect(f.job().lane.prewalk).toBe(false);
+	expect(f.db.work.lanePrewalk("work/task/a")).toBe(false);
 	await settleFirstmateSetup(f, original.opRef);
 	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
 	const binds = f.port.binds.length;
@@ -3667,7 +3667,7 @@ test("FirstMate correction keeps the lane's stored prewalk choice instead of the
 	expect(admitted.sessionId).not.toBe(original.sessionId);
 	expect(f.port.binds).toHaveLength(binds + 1);
 	expect(f.port.binds.at(-1)).toMatchObject({ codingRegister: true, prewalk: false });
-	expect(f.job().lane.prewalk).toBe(false);
+	expect(f.db.work.lanePrewalk("work/task/a")).toBe(false);
 });
 
 test("FirstMate correction keeps a session it cannot judge: unknown liveness waits and a transient resume failure refuses", async () => {

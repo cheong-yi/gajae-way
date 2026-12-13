@@ -1031,7 +1031,7 @@ test("an isolated successor replay refuses an opposite prewalk choice", async ()
 	const f = await fixture(8, "M1");
 	const successor = await f.manager.start({ ...f.request(), prewalk: true });
 	if (!successor.started) throw new Error("unexpected hold");
-	expect(f.job("authorized-successor").lane.prewalk).toBe(true);
+	expect(f.db.work.lanePrewalk("work/task/authorized-successor")).toBe(true);
 	await f.restart();
 	await expect(f.manager.start({ ...f.request(), prewalk: true })).resolves.toMatchObject({
 		started: true,

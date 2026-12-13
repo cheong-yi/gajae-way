@@ -24,6 +24,7 @@ import {
 	type WorkCloseoutDecisionParams,
 	type WorkDirective,
 	type WorkDirectiveResult,
+	type WorkDisposeResult,
 	type WorkFirstmateCorrectionParams,
 	type WorkFirstmateRetireParams,
 	type WorkFirstmateRetireResult,
@@ -34,7 +35,6 @@ import {
 	type WorkMergeResult,
 	type WorkReviewParams,
 	type WorkReviewResult,
-	type WorkDisposeResult,
 	type WorkStartResult,
 	type WorkStatusResult,
 	type WorkSteerResult,
@@ -269,9 +269,8 @@ function sameAuthorizationOwner(
 	);
 }
 function successorRequestFingerprint(input: WorkInput): string {
+	// A replay that changes the prewalk choice is a different request, so it must not inherit the started attempt.
 	return createHash("sha256")
-		// The prewalk choice is fixed for the successor lane, so a replay that changes it
-		// is a different request and must not inherit the started attempt.
 		.update(JSON.stringify([input.text, input.model ?? null, input.prewalk ?? null]))
 		.digest("hex");
 }
@@ -503,6 +502,10 @@ export class WorkLaneManager {
 	#gitTimeouts(): GitTimeouts {
 		const override = this.#options.gitCommandTimeoutMs;
 		return override === undefined ? GIT_TIMEOUTS : { local: override, clone: override, probe: override };
+	}
+	/** The lane's stored prewalk choice; a lane that predates the key follows the current config. */
+	#prewalk(name: string): boolean {
+		return this.#db.work.lanePrewalk(workSessionKey(name)) ?? this.#options.prewalk?.() === true;
 	}
 	#live(): void {
 		if (this.#stopped) throw new ProtocolError("gateway_shutting_down", "gateway is stopping");
@@ -3040,15 +3043,11 @@ export class WorkLaneManager {
 				name: input.name,
 			});
 		// The choice is fixed at lane creation, so a correction or a resume keeps the original one.
-		if (job && input.prewalk !== undefined) {
-			const existing =
-				job.lane.prewalk ?? this.#db.work.lanePrewalk(sessionKey) ?? (this.#options.prewalk?.() === true);
-			if (input.prewalk !== existing)
-				throw new ProtocolError("invalid_params", "prewalk conflicts with the choice the lane was created with", {
-					reasonCode: "lane_prewalk_already_bound",
-					name: input.name,
-				});
-		}
+		if (job && input.prewalk !== undefined && input.prewalk !== this.#prewalk(input.name))
+			throw new ProtocolError("invalid_params", "prewalk conflicts with the choice the lane was created with", {
+				reasonCode: "lane_prewalk_already_bound",
+				name: input.name,
+			});
 		if (!job && input.cwd === undefined && input.repo === undefined)
 			throw new ProtocolError("invalid_params", "work lane requires cwd or repo", {
 				reasonCode: "repo_or_cwd_required",
@@ -3138,7 +3137,8 @@ export class WorkLaneManager {
 					input.repo,
 					input.base,
 					this.#gitTimeouts(),
-				);				if (input.successorOf && createdWorktree.baseSha !== input.base) {
+				);
+				if (input.successorOf && createdWorktree.baseSha !== input.base) {
 					await discardCreatedWorktree(input.name, createdWorktree, this.#gitTimeouts());
 					throw new ProtocolError("invalid_params", "successor checkout does not match the reviewed commit", {
 						reasonCode: "successor_base_mismatch",
@@ -3149,32 +3149,21 @@ export class WorkLaneManager {
 			}
 			if (worktreePath === undefined) throw new Error("work lane path was not resolved");
 			const facts = await collectRepoFacts(worktreePath, this.#gitTimeouts(), undefined, false);
-			// The choice is fixed here, before session.create journals its env, so a crash
-			// between the two retries under the same choice. The durable key survives a
-			// rollback binary that rebuilds this record from known fields.
-			const createdPrewalk =
-				input.prewalk ?? this.#db.work.lanePrewalk(sessionKey) ?? (this.#options.prewalk?.() === true);
-			this.#db.work.setLanePrewalk(sessionKey, createdPrewalk);
+			// Stored before the lane job exists, so a crash between the two retries repeats
+			// this choice instead of the config of the moment.
+			this.#db.work.setLanePrewalk(sessionKey, input.prewalk ?? this.#prewalk(input.name));
 			job = createLaneJobRecord({
 				jobId,
 				branch: facts?.branch ?? managedLaneBranchName(input.name),
 				worktreePath,
 				baselineSha: createdWorktree?.baseSha ?? facts?.headSha,
-				prewalk: createdPrewalk,
 				...(input.repo !== undefined ? { repository: input.repo } : {}),
 				...(repositoryPath !== undefined ? { repositoryPath } : {}),
 			});
 		}
-		let initialJob = job;
+		const initialJob = job;
 		if (!initialJob) throw new Error("work lane record was not initialized");
-		// The durable key is the source of truth; the record field is a projection of it, so
-		// a rollback binary that dropped the field is repaired on the next start.
-		const durablePrewalk = initialJob.lane.prewalk ?? this.#db.work.lanePrewalk(sessionKey);
-		if (initialJob.lane.prewalk !== undefined && this.#db.work.lanePrewalk(sessionKey) === undefined)
-			this.#db.work.setLanePrewalk(sessionKey, initialJob.lane.prewalk);
-		const prewalk = durablePrewalk ?? (this.#options.prewalk?.() === true);
-		if (initialJob.lane.prewalk === undefined && durablePrewalk !== undefined)
-			initialJob = Object.freeze({ ...initialJob, lane: Object.freeze({ ...initialJob.lane, prewalk: durablePrewalk }) });
+		const prewalk = this.#prewalk(input.name);
 		const worktreePath = initialJob.lane.worktreePath;
 		input = { ...input, cwd: worktreePath };
 		const admittedJob = initialJob;
@@ -3648,8 +3637,7 @@ export class WorkLaneManager {
 			};
 		const job = this.#job(name, true)!;
 		const key = workSessionKey(name);
-		// The durable key survives a rollback binary's rewrite of the lane record.
-		const durablePrewalk = job.lane.prewalk ?? this.#db.work.lanePrewalk(key);
+		const prewalk = this.#db.work.lanePrewalk(key);
 		const binding = this.#db.bindings.getSessionRecord(key);
 		const attempt = job.attempts.at(-1);
 		const runtime = attempt && this.#db.work.workAttemptGet(attempt.opRef);
@@ -3715,7 +3703,7 @@ export class WorkLaneManager {
 						},
 					}
 				: {}),
-			...(durablePrewalk === undefined ? {} : { prewalk: durablePrewalk }),
+			...(prewalk === undefined ? {} : { prewalk }),
 		};
 	}
 	/**

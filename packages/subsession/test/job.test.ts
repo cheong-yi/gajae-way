@@ -185,35 +185,6 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 		expect(parsed.lane.repositoryPath).toBeUndefined();
 	});
 
-	test("round-trips a lane's stored prewalk choice and omits it when unset", () => {
-		const created = createLaneJobRecord({
-			jobId: "lanejob-prewalk",
-			branch: "work/prewalk",
-			worktreePath: "/wt/prewalk",
-			prewalk: false,
-		});
-		expect(created.lane.prewalk).toBe(false);
-		expect(parseLaneJobRecord(JSON.stringify(created)).lane.prewalk).toBe(false);
-		expect(record().lane.prewalk).toBeUndefined();
-		expect(parseLaneJobRecord(JSON.stringify(record())).lane.prewalk).toBeUndefined();
-	});
-
-	test("rejects a non-boolean prewalk at creation and parse", () => {
-		expect(() =>
-			createLaneJobRecord({
-				jobId: "lanejob-prewalk",
-				branch: "work/prewalk",
-				worktreePath: "/wt/prewalk",
-				prewalk: "yes" as unknown as boolean,
-			}),
-		).toThrow(/prewalk/);
-		expect(() =>
-			parseLaneJobRecord(
-				JSON.stringify({ ...record(), lane: { branch: "b", worktreePath: "/wt", prewalk: "yes" } }),
-			),
-		).toThrow(/prewalk/);
-	});
-
 	test("rejects relative managed repository paths at creation and parse", () => {
 		expect(() =>
 			createLaneJobRecord({
