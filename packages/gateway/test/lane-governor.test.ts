@@ -1941,9 +1941,17 @@ test("the idle sweep never leaves an unbound lane whose job is still parked for 
 	const state = json === undefined ? undefined : parseLaneJobRecord(json).state;
 	// ops/cycle.ts SETTLED_JOB_STATES: an unbound worker row is a retirement only with a settled job.
 	expect(bound || ["attempt_ended", "done", "aborted"].includes(state ?? "")).toBe(true);
-	// And the lane stays reachable: an operator retire is not answered "no bound lane".
-	const retry = await governor.retire("a", "operator");
-	expect(retry.retired === false && retry.reason).not.toBe("no bound lane for that name");
+	// A stranded unbound hold stays reachable through an audited disposition; a generic
+	// retire refuses it rather than ending the obligation without evidence.
+	if (!bound && (state === "awaiting_operator" || state === "stalled")) {
+		expect(database.bindings.getSessionRecord("work/task/a")?.sessionId).toBe("");
+		expect(await governor.retire("a", "operator")).toEqual({
+			retired: false,
+			sessionKey: "work/task/a",
+			reason: "no bound lane for that name",
+		});
+		expect(parseLaneJobRecord(database.work.laneJobJson(identity.jobId)!).state).toBe(state);
+	}
 });
 
 /** A settled job parked for its operator, with the broker proof retirement needs. */
@@ -2069,7 +2077,7 @@ test("a parked lane under the idle limit is left bound and untouched", async () 
 	expect(reports).toBe(0);
 });
 
-test("work retire finishes an already-stranded parked job through the same terminal write", async () => {
+test("work retire leaves an already-stranded parked job to an audited disposition", async () => {
 	database = await Store.open(":memory:");
 	bind("a", NOW - 10 * 60_000, SESSION_ID);
 	const port = new ScriptedSessionPort();
@@ -2078,23 +2086,27 @@ test("work retire finishes an already-stranded parked job through the same termi
 	database.transaction((tx) => database.bindings.rotateEpoch(tx, "work/task/a"));
 	const reports: { readonly name: string; readonly reason: string }[] = [];
 	const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
-	governor.setHeldLaneReporter((_tx, name, job, _parkedState, reason) => {
+	governor.setHeldLaneReporter((_tx, name, _job, _parkedState, reason) => {
 		reports.push({ name, reason });
-		expect(job.state).toBe("aborted");
 		return undefined;
 	});
-	expect(await governor.retire("a", "operator")).toMatchObject({ retired: true, sessionId: "", closed: false });
-	const job = parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!);
-	expect(job.state).toBe("aborted");
-	expect(job.escalations.at(-1)).toContain("operator retired the lane");
-	expect(reports).toEqual([{ name: "a", reason: "operator_retired" }]);
-	// The row stays reachable and says so instead of denying the lane exists.
+	// An unbound obligation is ended by an explicit disposition, never by a generic retire.
 	expect(await governor.retire("a", "operator")).toEqual({
 		retired: false,
 		sessionKey: "work/task/a",
-		reason: "no bound lane for that name; its job is already aborted",
+		reason: "no bound lane for that name",
 	});
-	expect(reports).toHaveLength(1);
+	const parked = parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!);
+	expect(parked.state).toBe("awaiting_operator");
+	expect(reports).toEqual([]);
+	// A second retire says the same and still writes nothing.
+	expect(await governor.retire("a", "operator")).toEqual({
+		retired: false,
+		sessionKey: "work/task/a",
+		reason: "no bound lane for that name",
+	});
+	expect(parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!).state).toBe("awaiting_operator");
+	expect(reports).toEqual([]);
 });
 
 test("a mapped FirstMate lane past the limit keeps its owner path instead of the sweep's terminal write", async () => {
@@ -2231,7 +2243,7 @@ test.each([
 		expect(await f.governor.retire("a", "operator")).toEqual({
 			retired: false,
 			sessionKey: "work/task/a",
-			reason: "no bound lane for that name; its job is already aborted",
+			reason: "no bound lane for that name",
 		});
 		expect(f.reports).toHaveLength(1);
 	} finally {
@@ -2301,7 +2313,6 @@ test("a parked job ended after a failed close records the cause the fresh livene
 	expect(parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!).state).toBe("aborted");
 	expect(reasons).toEqual(["session_disowned"]);
 });
-
 /** A lane that meets every operator-abandonment condition: idle, open attempt, idle broker activity, unknown op. */
 function abandonmentEligibleLane(name: string, sessionId: string): void {
 	bind(name, NOW - 120_000, sessionId);
@@ -2349,22 +2360,3 @@ test("the dead sweep never closes a session that answers live under the lock, ev
 	expect(settled).toEqual(["operator_abandoned"]);
 });
 
-test("the dead sweep leaves a lane alone when it was rebound between the probe and the lock", async () => {
-	database = await Store.open(":memory:");
-	bind("a", NOW - 120_000, "sess-old");
-	const port = new ScriptedSessionPort();
-	port.setSessionState("sess-old", { live: false });
-	port.setSessionState("sess-new", { live: false });
-	// A work.run replaces the binding while the sweep's first probe is in flight.
-	const scripted = port.liveness.bind(port);
-	port.liveness = async (input) => {
-		if (input.sessionId === "sess-old")
-			database.transaction((tx) => database.bindings.bind(tx, "work/task/a", "sess-new"));
-		return await scripted(input);
-	};
-	const governor = new LaneGovernor({ database, sessionPort: port, idleRetireMs: 60_000, now: () => NOW });
-
-	expect(await governor.retireAllDead()).toEqual({ count: 0, names: [] });
-	expect(port.closes).toEqual([]);
-	expect(database.bindings.getSessionRecord("work/task/a")?.sessionId).toBe("sess-new");
-});

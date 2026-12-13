@@ -2218,6 +2218,7 @@ export class WorkGroup {
 			}
 			return (
 				parent.state !== "aborted" &&
+				parent.state !== "disposed" &&
 				parent.state !== "awaiting_checks" &&
 				parent.state !== "stalled" &&
 				parent.state !== "done"

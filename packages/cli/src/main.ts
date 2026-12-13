@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type {
 	MonitorEventOperatorResult,
 	MonitorEventRecord,
+	MonitorInvalidRecord,
 	MonitorRecord,
 	MonitorScheduleProjection,
 	MonitorUpdateParams,
@@ -39,7 +40,6 @@ import {
 	ProtocolError,
 	WORK_JOBS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
-
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
 
@@ -75,6 +75,23 @@ import {
 } from "./services";
 import { type RunSetupOptions, runSetup } from "./setup";
 import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type UpdateDeps } from "./update";
+
+/**
+ * Replaces C0 control characters (0x00–0x1f) and DEL (0x7f) with a space.
+ * Use this to sanitize untrusted error messages before logging to prevent control-character smuggling.
+ */
+function stripControlCharacters(value: string): string {
+	let stripped = "";
+	for (const character of value) {
+		const code = character.codePointAt(0) ?? 0;
+		if ((code >= 0 && code <= 0x1f) || code === 0x7f) {
+			stripped += " ";
+		} else {
+			stripped += character;
+		}
+	}
+	return stripped;
+}
 
 async function connectGatewaySocket(
 	path: string,
@@ -1035,7 +1052,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						const result = await client.request<{
 							monitors: MonitorRecord[];
 							schedules: Record<string, MonitorScheduleProjection>;
+							invalid?: MonitorInvalidRecord[];
 						}>("monitor.list");
+						for (const bad of result.invalid ?? []) {
+							const escapedId = stripControlCharacters(bad.monitorId);
+							const escapedName = stripControlCharacters(bad.name);
+							const escapedReason = stripControlCharacters(bad.reason);
+							console.error(
+								`invalid monitor ${escapedId} (${escapedName})${bad.loadable ? "" : " does not run"}: ${escapedReason}. ${
+									bad.loadable
+										? `Fix it with: gajaeway monitors update ${escapedId} --schedule "<five-field cron>"`
+										: `Remove it with: gajaeway monitors remove ${escapedId}`
+								}`,
+							);
+						}
 						const rows: MonitorListRow[] = result.monitors.map((monitor) => ({
 							monitor,
 							schedule: result.schedules[monitor.monitorId] ?? null,
@@ -1079,7 +1109,56 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "work": {
 				const [command, ...args] = parsed.rest;
 				const usage =
-					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--prewalk|--no-prewalk (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|start --firstmate ASSIGNMENT_JSON_FILE|start --firstmate-correction CORRECTION_JSON_FILE|approve --firstmate APPROVAL_JSON_FILE|inspect NAME --task TASK_ID --op OP_REF [--native]|status <name>|steer <name> <text>|retire <name> [--force]|retire --all-dead|retire --firstmate CLOSEOUT_JSON_FILE|jobs|directive add "<text>"|directive list|directive remove <id>';
+					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--prewalk|--no-prewalk (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|start --firstmate ASSIGNMENT_JSON_FILE|start --firstmate-correction CORRECTION_JSON_FILE|approve --firstmate APPROVAL_JSON_FILE|inspect NAME --task TASK_ID --op OP_REF [--native]|status <name>|steer <name> <text>|retire <name> [--force]|retire --all-dead|retire --firstmate CLOSEOUT_JSON_FILE|dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]|jobs|directive add "<text>"|directive list|directive remove <id>';
+				if (command === "dispose") {
+					const [name, ...flags] = args;
+					const values: Record<string, string> = {};
+					let dryRun = false;
+					const disposeUsage =
+						"usage: gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]";
+					if (!name || name.startsWith("--")) throw new Error(disposeUsage);
+					for (let i = 0; i < flags.length; i++) {
+						const flag = flags[i];
+						if (flag === "--dry-run" && !dryRun) {
+							dryRun = true;
+							continue;
+						}
+						const value = flags[i + 1];
+						if (
+							!flag ||
+							!value ||
+							!["--op-ref", "--reason", "--evidence", "--key"].includes(flag) ||
+							values[flag] !== undefined ||
+							!value.trim() ||
+							value.startsWith("--")
+						)
+							throw new Error(disposeUsage);
+						values[flag] = value;
+						i++;
+					}
+					const opRef = values["--op-ref"],
+						reason = values["--reason"],
+						evidence = values["--evidence"],
+						key = values["--key"];
+					if (!opRef || !reason || !evidence || !key) throw new Error(disposeUsage);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+						const result = await client.request("work.dispose", {
+							name,
+							opRef,
+							reason,
+							evidence,
+							key,
+							dryRun,
+							...(callerSessionId ? { callerSessionId } : {}),
+						});
+						console.log(JSON.stringify(result, null, 2));
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				if (command === "directive") {
 					const [action, ...rest] = args;
 					const text = rest.join(" ").trim();
@@ -1337,10 +1416,12 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 										? `retired: ${result.sessionKey} session=${result.sessionId} closed=${result.closed}${forced}`
 										: `not retired: ${result.reason}`,
 								);
+								if (!result.retired) process.exitCode = 1;
 							}
 						} else {
 							const result = await client.request<WorkJobsResult>("work.jobs", jobsPage);
 							for (const job of result.jobs) {
+								if (job.disposition) console.log(`disposition: ${JSON.stringify(job.disposition)}`);
 								// lane_key is the stored `work-<name>`; print the name work.retire accepts.
 								const name = job.lane_key.startsWith("work-") ? job.lane_key.slice("work-".length) : job.lane_key;
 								const state = job.quarantined
@@ -1433,8 +1514,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 									: `${usage}\n--prewalk and --no-prewalk are start only`,
 							);
 						prewalk = arg === "--prewalk";
-					}
-					else if (arg?.startsWith("--")) throw new Error(usage);
+					} else if (arg?.startsWith("--")) throw new Error(usage);
 					else textParts.push(arg as string);
 				}
 				// Preserve the text bytes: a mapped FirstMate lane admits its mandate text exactly.

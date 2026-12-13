@@ -78,7 +78,7 @@ SQLite records one active private broker authority and immutable gateway-created
 | `memory_intents` | `memory` | `store/groups/memory.ts` |
 | `work_journal` | `journal` | `store/groups/journal.ts` |
 
-The current schema is version 47 and still contains `broker_quarantine` and `broker_cutovers`. Upstream schema 43 rebuilds `broker_operations` so the journal admits `session.close_if_idle`. FirstMate is one migration at schema 44. Schema 45 adds `images_json` when a recorded schema 42 lacks that column. Schema 46 rebuilds `broker_operations` when a recorded schema 43 lacks `session.close_if_idle`. Schema 47 adds `source_op_ref` to `lane_reports`, the child attempt a lane report came from, when that column is missing.
+The current schema is version 50 and still contains `broker_quarantine` and `broker_cutovers`. Upstream schema 43 rebuilds `broker_operations` so the journal admits `session.close_if_idle`; schema 44 rebuilds `lane_jobs` and `work_journal` for the audited disposition; schema 45 rebuilds `conversation_context` so context row ids survive VACUUM. FirstMate is one migration at schema 46. Schema 47 adds `images_json` when a recorded schema 42 lacks that column. Schema 48 rebuilds `broker_operations` when a recorded schema 43 lacks `session.close_if_idle`. Schema 49 adds `source_op_ref` to `lane_reports`, the child attempt a lane report came from, when that column is missing. Schema 50 rebuilds `lane_jobs` and `conversation_context` when a database recorded schema 44 or 45 under the fork's earlier layout, so upstream's objects exist there too.
 
 ### Transaction boundary
 

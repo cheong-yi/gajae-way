@@ -123,13 +123,6 @@ export interface SweepNomination {
 	readonly now: number;
 }
 
-/** The bound session a dead-session sweep judged gone; force retirement re-proves it under the lane lock. */
-export interface DeadSessionNomination {
-	readonly sessionId: string;
-	/** The sweep's clock; the locked recheck evaluates fresh state at this time or later. */
-	readonly now: number;
-}
-
 export type LaneForceRetireReason = "session_dead" | "session_disowned" | "operator_retired" | "operator_abandoned";
 type ForceRetireSettlement = (name: string, opRef: string, reason: LaneForceRetireReason, endedAt: string) => boolean;
 
@@ -359,9 +352,7 @@ export class LaneGovernor {
 			if (!lane && expected && expected.sessionId !== "")
 				return { retired: false, sessionKey, reason: "lane is no longer bound since it was selected" };
 			if (!lane && decision) return this.#retireUnbound(name, decision);
-			// A lane whose binding is already gone but whose job is still parked for an
-			// operator is finished by the same terminal write the sweep uses.
-			if (!lane) return this.#retireParkedUnbound(name, sessionKey, reason);
+			if (!lane) return { retired: false, sessionKey, reason: "no bound lane for that name" };
 			if (expected && lane.sessionId !== expected.sessionId)
 				return { retired: false, sessionKey, reason: `lane was rebound to ${lane.sessionId} since it was selected` };
 			if (lane.attemptOpen) return unsettled(sessionKey, lane);
@@ -480,10 +471,11 @@ export class LaneGovernor {
 	 * Force-retire a lane whose session is provably dead or disowned by the broker.
 	 * Unlike normal retire, this skips attempt-state checks and requires liveness
 	 * proof that the session is gone. If successful, closes as host_lost and rebinds
-	 * the epoch with reason operator_force. A dead-session sweep nomination also gives
-	 * each liveness proof the sweep's own wait for a command slot.
+	 * the epoch with reason operator_force. For the dead-session sweep (`deadSweep`)
+	 * each proof gets the sweep's queue budget and the proof taken under the lock
+	 * must say dead or disowned, so the sweep never takes the operator-abandonment path.
 	 */
-	forceRetire(name: string, nominated?: DeadSessionNomination): Promise<LaneRetireOutcome> {
+	forceRetire(name: string, deadSweep = false, now?: number): Promise<LaneRetireOutcome> {
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({
 				retired: false,
@@ -497,7 +489,7 @@ export class LaneGovernor {
 				await this.#recoveryGate?.();
 				if (this.#stopped)
 					return { retired: false as const, sessionKey: workSessionKey(name), reason: "gateway is stopping" };
-				return await this.#forceRetire(name, nominated);
+				return await this.#forceRetire(name, deadSweep, now);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
 				this.#log(`lane_force_retire_failed name=${name} reason=${detail}`);
@@ -512,9 +504,9 @@ export class LaneGovernor {
 		return task;
 	}
 
-	#forceRetire(name: string, nominated?: DeadSessionNomination): Promise<LaneRetireOutcome> {
+	#forceRetire(name: string, deadSweep: boolean, now?: number): Promise<LaneRetireOutcome> {
 		const sessionKey = workSessionKey(name);
-		const probeQueueMs = nominated ? DEAD_SWEEP_PROBE_QUEUE_MS : undefined;
+		const probeQueueMs = deadSweep ? DEAD_SWEEP_PROBE_QUEUE_MS : undefined;
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({ retired: false, sessionKey, reason: "broker_authority_quarantined" });
 		// Unlike normal retire, we check the lane exists but do NOT check if an attempt is open.
@@ -525,9 +517,7 @@ export class LaneGovernor {
 			if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 				return { retired: false, sessionKey, reason: "broker_authority_quarantined" };
 			if (this.#stopped) return { retired: false, sessionKey, reason: "gateway is stopping" };
-			const lane = this.activeLanes(nominated ? Math.max(nominated.now, this.#now()) : undefined).find(
-				(candidate) => candidate.name === name,
-			);
+			const lane = this.activeLanes(deadSweep && now !== undefined ? Math.max(now, this.#now()) : undefined).find((candidate) => candidate.name === name);
 			if (!lane) return { retired: false, sessionKey, reason: "no bound lane for that name" };
 			const job = this.#job(name);
 			const record = job === "corrupt" ? undefined : job;
@@ -545,19 +535,10 @@ export class LaneGovernor {
 			// For force retire, we must have broker liveness proof that the session is dead or disowned,
 			// OR the session must be live but idle with an open attempt (operator abandonment).
 			const liveness = await this.#safeLiveness(lane.sessionId, repo, probeQueueMs);
-			// A dead-session sweep nominated one bound session on a snapshot taken outside this lock.
-			// Re-prove it here: the same session, dead or disowned on this fresh proof, still not held
-			// for its owner. The sweep never takes the operator-abandonment path below.
-			if (nominated) {
-				if (lane.sessionId !== nominated.sessionId)
-					return { retired: false, sessionKey, reason: `lane was rebound to ${lane.sessionId} since it was selected` };
-				if (liveness.live !== false && !liveness.disowned) {
-					this.#log(`lane_force_retire_rejected name=${name} session=${lane.sessionId} reason=session_not_proven_dead`);
-					return { retired: false, sessionKey, reason: "session is not proven dead or disowned" };
-				}
-				if (this.#doneHeld(lane, liveness))
-					return { retired: false, sessionKey, reason: "done lane is held for its owner" };
-			}
+			if (deadSweep && liveness.live !== false && !liveness.disowned)
+				return { retired: false, sessionKey, reason: "session is not proven dead or disowned" };
+			if (deadSweep && this.#doneHeld(lane, liveness))
+				return { retired: false, sessionKey, reason: "done lane is held for its owner" };
 			const isIdleEnough = lane.idleMs >= this.idleRetireMs;
 			const isOpenAttempt = lane.attemptOpen;
 
@@ -773,8 +754,7 @@ export class LaneGovernor {
 			if (liveness.live !== false && !liveness.disowned) continue; // Session is still live
 			if (this.#doneHeld(lane, liveness)) continue;
 			try {
-				// forceRetire re-proves this nomination and the hold under the lane lock.
-				const outcome = await this.forceRetire(lane.name, { sessionId: lane.sessionId, now });
+				const outcome = await this.forceRetire(lane.name, true, now);
 				if (outcome.retired) retired.push(lane.name);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
@@ -948,38 +928,6 @@ export class LaneGovernor {
 			json: JSON.stringify(retired),
 		});
 		return typeof report === "function" ? report : undefined;
-	}
-
-	/**
-	 * An already-stranded lane: its binding is gone, but its job is still parked for an
-	 * operator. Finishing it here is what lets `work retire NAME` reach a row an older
-	 * sweep stranded. Nothing is deleted.
-	 */
-	async #retireParkedUnbound(name: string, sessionKey: string, reason: string): Promise<LaneRetireOutcome> {
-		const job = this.#job(name);
-		if (job === "corrupt")
-			return {
-				retired: false,
-				sessionKey,
-				reason: `lane job record for ${sessionKey} is corrupt; reconcile it before retiring`,
-			};
-		if (!job) return { retired: false, sessionKey, reason: "no bound lane for that name" };
-		if (job.attempts.some((attempt) => attempt.endedAt === undefined))
-			return { retired: false, sessionKey, reason: `attempt still open on ${sessionKey}; let it end first` };
-		if (!HELD_JOB_STATES.has(job.state))
-			return { retired: false, sessionKey, reason: `no bound lane for that name; its job is already ${job.state}` };
-		const head = await checkoutHead(job.lane.worktreePath);
-		const at = new Date(this.#now()).toISOString();
-		const heldReason: HeldLaneRetireReason =
-			reason === "operator_wait_expired" ? "operator_wait_expired" : "operator_retired";
-		let dispatch: (() => void) | undefined;
-		this.#database.transaction((tx) => {
-			dispatch = this.#retireParkedJob(name, job, heldReason, at, head, tx);
-			this.#database.bindings.rotateEpoch(tx, sessionKey);
-		});
-		dispatch?.();
-		this.#log(`lane_retired name=${name} session=none reason=${reason} closed=false job=aborted`, "info");
-		return { retired: true, sessionKey, sessionId: "", closed: false };
 	}
 
 	async #closeOwnedSession(

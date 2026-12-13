@@ -596,11 +596,11 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 	}
 });
 
-test("FirstMate is one migration at schema 44 after upstream schema 43", async () => {
+test("FirstMate is one migration at schema 46 after the upstream schema 45", async () => {
 	const source = await Bun.file(new URL("../src/store/migrations.ts", import.meta.url)).text();
-	const marker = "if (current " + String.fromCharCode(60) + " 44)";
+	const marker = "if (current " + String.fromCharCode(60) + " 46)";
 	const start = source.indexOf(marker);
-	expect(LATEST_SCHEMA_VERSION).toBe(47);
+	expect(LATEST_SCHEMA_VERSION).toBe(50);
 	expect(source.slice(0, start)).toContain("session.close_if_idle");
 	expect(start).toBeGreaterThan(0);
 	const nextMarker = "if (current " + String.fromCharCode(60);
@@ -630,9 +630,9 @@ test("FirstMate is one migration at schema 44 after upstream schema 43", async (
 			DROP TABLE firstmate_attempts;
 			DROP TABLE firstmate_abandonments;
 			DROP TABLE firstmate_assignments;
-			DELETE FROM schema_migrations WHERE version > 43;
+			DELETE FROM schema_migrations WHERE version > 45;
 		`);
-		expect(rewound.query<{ n: number }, []>("SELECT MAX(version) AS n FROM schema_migrations").get()?.n).toBe(43);
+		expect(rewound.query<{ n: number }, []>("SELECT MAX(version) AS n FROM schema_migrations").get()?.n).toBe(45);
 		rewound.close();
 
 		const upgraded = await Store.open(path);
@@ -640,9 +640,9 @@ test("FirstMate is one migration at schema 44 after upstream schema 43", async (
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		const added = after
-			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version > 43 AND version < 45")
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version > 45 AND version < 47")
 			.all();
-		expect(added).toEqual([{ version: 44 }]);
+		expect(added).toEqual([{ version: 46 }]);
 		const tables = after
 			.query<{ name: string }, []>(
 				"SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'firstmate_%' ORDER BY name",
@@ -663,7 +663,7 @@ test("FirstMate is one migration at schema 44 after upstream schema 43", async (
 	}
 });
 
-test("schema 45 adds images_json when migration 42 was recorded without it", async () => {
+test("schema 47 adds images_json when migration 42 was recorded without it", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-images-json-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -683,17 +683,17 @@ test("schema 45 adds images_json when migration 42 was recorded without it", asy
 			.all()
 			.map((column) => column.name);
 		const added = after
-			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 45")
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 47")
 			.all();
 		after.close();
 		expect(columns).toContain("images_json");
-		expect(added).toEqual([{ version: 45 }]);
+		expect(added).toEqual([{ version: 47 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
 });
 
-test("schema 46 rebuilds broker_operations when recorded schema 43 lacks session.close_if_idle", async () => {
+test("schema 48 rebuilds broker_operations when recorded schema 43 lacks session.close_if_idle", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-close-if-idle-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -737,23 +737,23 @@ test("schema 46 rebuilds broker_operations when recorded schema 43 lacks session
 		const sql = String(
 			after.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'broker_operations'").get()?.sql,
 		);
-		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 46").all();
+		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 48").all();
 		after.close();
 		expect(sql).toContain("session.close_if_idle");
-		expect(heal).toEqual([{ version: 46 }]);
+		expect(heal).toEqual([{ version: 48 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
 });
 
-test("schema 47 adds source_op_ref to a recorded schema 46 and fills it only for an attempt's own report", async () => {
+test("schema 49 adds source_op_ref and fills it only for an attempt's own report", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-report-source-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const current = await Store.open(path);
 		current.close();
 		const raw = new Database(path);
-		raw.exec("ALTER TABLE lane_reports DROP COLUMN source_op_ref; DELETE FROM schema_migrations WHERE version = 47");
+		raw.exec("ALTER TABLE lane_reports DROP COLUMN source_op_ref; DELETE FROM schema_migrations WHERE version = 49");
 		const report = (id: string, ref: string) =>
 			raw.run(
 				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_seq, created_at, updated_at) VALUES (?, 'parent', 'child', ?, 'body', NULL, 'pending', 0, ?, ?)",
@@ -787,13 +787,115 @@ test("schema 47 adds source_op_ref to a recorded schema 46 and fills it only for
 				"SELECT child_op_ref, source_op_ref FROM lane_reports ORDER BY report_id",
 			)
 			.all();
-		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 47").all();
+		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 49").all();
 		after.close();
 		expect(rows).toEqual([
 			{ child_op_ref: "gw-own-attempt", source_op_ref: "gw-own-attempt" },
 			{ child_op_ref: "checks-child-event", source_op_ref: null },
 		]);
-		expect(heal).toEqual([{ version: 47 }]);
+		expect(heal).toEqual([{ version: 49 }]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema 50 heals a database that recorded the fork's old schema 44 and 45 without upstream's objects", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-upstream-objects-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const current = await Store.open(path);
+		current.transaction((tx) =>
+			current.work.putLaneJob(tx, {
+				jobId: "job-1",
+				laneKey: "work/task/heal",
+				state: "done",
+				lane: { branch: "lane/heal", worktreePath: "/tmp/heal" },
+				json: JSON.stringify({ jobId: "job-1" }),
+				createdAt: "2026-12-01T00:00:00.000Z",
+				updatedAt: "2026-12-01T00:00:00.000Z",
+			}),
+		);
+		current.close();
+		const legacy = new Database(path);
+		// The fork's old 44 and 45 were FirstMate and the images heal: lane_jobs, work_journal
+		// and conversation_context kept their pre-upstream shapes while the version rows claim more.
+		legacy.exec(`
+			CREATE TABLE lane_jobs_old (
+				job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL,
+				state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted')),
+				record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+			);
+			INSERT INTO lane_jobs_old SELECT * FROM lane_jobs;
+			DROP TABLE lane_jobs;
+			ALTER TABLE lane_jobs_old RENAME TO lane_jobs;
+			CREATE TABLE work_journal_old (
+				seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_key TEXT NOT NULL,
+				event_type TEXT NOT NULL, row_json TEXT, recorded_at TEXT NOT NULL
+			);
+			INSERT INTO work_journal_old SELECT * FROM work_journal;
+			DROP TABLE work_journal;
+			ALTER TABLE work_journal_old RENAME TO work_journal;
+			CREATE TABLE conversation_context_old (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
+			INSERT INTO conversation_context_old (message_id, origin_key, author_id, author_name, body, received_at, consumed_at)
+				SELECT message_id, origin_key, author_id, author_name, body, received_at, consumed_at FROM conversation_context;
+			DROP TABLE conversation_context;
+			ALTER TABLE conversation_context_old RENAME TO conversation_context;
+			DELETE FROM schema_migrations WHERE version = 50;
+		`);
+		legacy
+			.query(
+				"INSERT INTO work_journal (seq, entity, entity_key, event_type, row_json, recorded_at) VALUES (7, 'lane_job', 'job-1', 'lane_job_done', NULL, '2026-12-01T00:00:00.000Z')",
+			)
+			.run();
+		legacy
+			.query(
+				"INSERT INTO conversation_context (message_id, origin_key, body, received_at) VALUES ('m-1', 'loopback/loopback/one', 'old', '2026-12-01T00:00:00.000Z')",
+			)
+			.run();
+		legacy.close();
+
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		const jobs = String(
+			after.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'lane_jobs'").get()?.sql,
+		);
+		const journal = String(
+			after.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'work_journal'").get()?.sql,
+		);
+		const keptJob = after.query<{ state: string }, []>("SELECT state FROM lane_jobs WHERE job_id = 'job-1'").get();
+		const keptSeq = after.query<{ seq: number }, []>("SELECT seq FROM work_journal WHERE entity_key = 'job-1'").get();
+		const context = after
+			.query<{ context_row_id: number; message_id: string }, []>(
+				"SELECT context_row_id, message_id FROM conversation_context",
+			)
+			.all();
+		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 50").all();
+		after.close();
+		expect(jobs).toContain("'disposed'");
+		expect(journal).toContain("'lane_job_disposed'");
+		expect(keptJob).toEqual({ state: "done" });
+		expect(keptSeq?.seq).toBeGreaterThan(0);
+		expect(context).toEqual([{ context_row_id: 1, message_id: "m-1" }]);
+		expect(heal).toEqual([{ version: 50 }]);
+		// The rebuilt journal still admits the disposition event upstream added.
+		const disposition = await Store.open(path);
+		try {
+			disposition.transaction((tx) =>
+				disposition.work.putLaneJob(tx, {
+					jobId: "job-2",
+					laneKey: "work/task/disposed",
+					state: "disposed",
+					lane: { branch: "lane/disposed", worktreePath: "/tmp/disposed" },
+					json: JSON.stringify({ jobId: "job-2" }),
+					createdAt: "2026-12-01T00:00:00.000Z",
+					updatedAt: "2026-12-01T00:00:00.000Z",
+				}),
+			);
+		} finally {
+			disposition.close();
+		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 47;
+export const LATEST_SCHEMA_VERSION = 50;
 
 export interface MigrationHost {
 	readonly database: {
@@ -964,6 +964,75 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 44) {
+		host.withTransaction(() => {
+			const sequence =
+				host.database.statement<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'work_journal'").get()
+					?.seq ?? 0;
+			host.database.execute(`
+				CREATE TABLE lane_jobs_v44 (
+					job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL,
+					state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted','disposed')),
+					record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+				);
+				INSERT INTO lane_jobs_v44 SELECT * FROM lane_jobs;
+				DROP TABLE lane_jobs;
+				ALTER TABLE lane_jobs_v44 RENAME TO lane_jobs;
+				CREATE TRIGGER lane_jobs_quarantine_update BEFORE UPDATE ON lane_jobs
+				WHEN EXISTS (SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = OLD.job_id)
+				BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+				CREATE TRIGGER lane_jobs_quarantine_delete BEFORE DELETE ON lane_jobs
+				WHEN EXISTS (SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = OLD.job_id)
+				BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+				CREATE TABLE work_journal_v44 (
+					seq INTEGER PRIMARY KEY AUTOINCREMENT,
+					entity TEXT NOT NULL CHECK(entity IN ('attempt','lane_job','delivery')),
+					entity_key TEXT NOT NULL,
+					event_type TEXT NOT NULL CHECK(event_type IN (
+						'baseline','attempt_started','attempt_accepted','attempt_terminal','attempt_updated','attempt_settled','attempt_reconciled',
+						'lane_job_running','lane_job_attempt_ended','lane_job_awaiting_operator','lane_job_awaiting_checks','lane_job_stalled','lane_job_done','lane_job_aborted','lane_job_disposed',
+						'delivery_queued','delivery_inflight','delivery_confirmed','delivery_failed','delivery_expired','delivery_requeued','delivery_deleted'
+					)),
+					row_json TEXT CHECK(row_json IS NULL OR json_valid(row_json)), recorded_at TEXT NOT NULL
+				);
+				INSERT INTO work_journal_v44 SELECT * FROM work_journal;
+				DROP TABLE work_journal;
+				ALTER TABLE work_journal_v44 RENAME TO work_journal;
+				CREATE INDEX work_journal_entity_key ON work_journal(entity, entity_key, seq);
+				CREATE INDEX work_journal_recorded_at ON work_journal(recorded_at);
+			`);
+			host.database.statement("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'work_journal'").run(sequence);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(44, new Date().toISOString());
+		});
+	}
+	if (current < 45) {
+		// Preserve the rowids used by context floors through VACUUM and future deletes.
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE conversation_context_v45 (
+					context_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+					message_id TEXT UNIQUE, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT,
+					body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT
+				);
+				INSERT INTO conversation_context_v45 (context_row_id, message_id, origin_key, author_id, author_name, body, received_at, consumed_at)
+					SELECT rowid, message_id, origin_key, author_id, author_name, body, received_at, consumed_at FROM conversation_context;
+				DROP TABLE conversation_context;
+				ALTER TABLE conversation_context_v45 RENAME TO conversation_context;
+				CREATE INDEX conversation_context_unread ON conversation_context (origin_key, consumed_at, received_at);
+				CREATE INDEX conversation_context_retention ON conversation_context (consumed_at, received_at);
+				INSERT INTO sqlite_sequence (name, seq)
+					SELECT 'conversation_context', (SELECT COALESCE(MAX(floor_row_id), 0) FROM conversation_context_state)
+					WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'conversation_context');
+				UPDATE sqlite_sequence SET seq = MAX(seq, (SELECT COALESCE(MAX(floor_row_id), 0) FROM conversation_context_state))
+					WHERE name = 'conversation_context';
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(45, new Date().toISOString());
+		});
+	}
+	if (current < 46) {
 		// One migration for the whole FirstMate record. Owner evidence is independent of the
 		// mutable native journal projections: no historical task import, no approval inference,
 		// no reconstruction from native rows. thread_key, worktree_path, and git_dir are not
@@ -1035,14 +1104,14 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			}
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(44, new Date().toISOString());
+				.run(46, new Date().toISOString());
 		});
 	}
 	const imagesColumnMissing = !host.database
 		.statement<{ name: string }>("PRAGMA table_info(inbound_messages)")
 		.all()
 		.some((row) => row.name === "images_json");
-	if (current < 45 || imagesColumnMissing) {
+	if (current < 47 || imagesColumnMissing) {
 		// Migration 42 was recorded on a binary that inserted the version row
 		// without adding images_json. A later recorded version does not re-run 42.
 		host.withTransaction(() => {
@@ -1056,11 +1125,11 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				host.database.execute("ALTER TABLE inbound_messages ADD COLUMN images_json TEXT");
 			const recorded = host.database
 				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
-				.get(45);
+				.get(47);
 			if (recorded === null)
 				host.database
 					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-					.run(45, new Date().toISOString());
+					.run(47, new Date().toISOString());
 		});
 	}
 	const operationsSql =
@@ -1069,7 +1138,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'broker_operations'",
 			)
 			.get()?.sql ?? "";
-	if (current < 46 || (operationsSql !== "" && !operationsSql.includes("session.close_if_idle"))) {
+	if (current < 48 || (operationsSql !== "" && !operationsSql.includes("session.close_if_idle"))) {
 		// A database that recorded schema 43 before this body rebuilt broker_operations
 		// will not re-run that block. The version row does not prove the constraint.
 		host.withTransaction(() => {
@@ -1103,18 +1172,18 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			}
 			const recorded = host.database
 				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
-				.get(46);
+				.get(48);
 			if (recorded === null)
 				host.database
 					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-					.run(46, new Date().toISOString());
+					.run(48, new Date().toISOString());
 		});
 	}
 	const sourceColumnMissing = !host.database
 		.statement<{ name: string }>("PRAGMA table_info(lane_reports)")
 		.all()
 		.some((row) => row.name === "source_op_ref");
-	if (current < 47 || sourceColumnMissing) {
+	if (current < 49 || sourceColumnMissing) {
 		// A lane report names the child attempt it came from apart from its event identity
 		// (child_op_ref). An attempt's own outcome report carries that attempt in both, so those
 		// rows are filled here. A lane event recorded before this column named no attempt and stays NULL.
@@ -1133,11 +1202,109 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				`);
 			const recorded = host.database
 				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
-				.get(47);
+				.get(49);
 			if (recorded === null)
 				host.database
 					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-					.run(47, new Date().toISOString());
+					.run(49, new Date().toISOString());
+		});
+	}
+	/* Upstream owns schema 44 and 45. A database created before this merge recorded those
+	 * numbers for other steps, so its version row does not prove these objects exist. */
+	const upstreamObjectMissing =
+		(
+			host.database
+				.statement<{ sql: string | null }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'lane_jobs'")
+				.get()?.sql ?? ""
+		).includes("'disposed'") === false ||
+		(
+			host.database
+				.statement<{ sql: string | null }>(
+					"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'",
+				)
+				.get()?.sql ?? ""
+		).includes("context_row_id") === false;
+	if (current < 50 || upstreamObjectMissing) {
+		host.withTransaction(() => {
+			const laneJobsSql =
+				host.database
+					.statement<{ sql: string | null }>(
+						"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'lane_jobs'",
+					)
+					.get()?.sql ?? "";
+			if (laneJobsSql !== "" && !laneJobsSql.includes("'disposed'")) {
+				const sequence =
+					host.database.statement<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'work_journal'").get()
+						?.seq ?? 0;
+				host.database.execute(`
+				CREATE TABLE lane_jobs_v44 (
+					job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL,
+					state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted','disposed')),
+					record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+				);
+				INSERT INTO lane_jobs_v44 SELECT * FROM lane_jobs;
+				DROP TABLE lane_jobs;
+				ALTER TABLE lane_jobs_v44 RENAME TO lane_jobs;
+				CREATE TRIGGER lane_jobs_quarantine_update BEFORE UPDATE ON lane_jobs
+				WHEN EXISTS (SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = OLD.job_id)
+				BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+				CREATE TRIGGER lane_jobs_quarantine_delete BEFORE DELETE ON lane_jobs
+				WHEN EXISTS (SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = OLD.job_id)
+				BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+				CREATE TABLE work_journal_v44 (
+					seq INTEGER PRIMARY KEY AUTOINCREMENT,
+					entity TEXT NOT NULL CHECK(entity IN ('attempt','lane_job','delivery')),
+					entity_key TEXT NOT NULL,
+					event_type TEXT NOT NULL CHECK(event_type IN (
+						'baseline','attempt_started','attempt_accepted','attempt_terminal','attempt_updated','attempt_settled','attempt_reconciled',
+						'lane_job_running','lane_job_attempt_ended','lane_job_awaiting_operator','lane_job_awaiting_checks','lane_job_stalled','lane_job_done','lane_job_aborted','lane_job_disposed',
+						'delivery_queued','delivery_inflight','delivery_confirmed','delivery_failed','delivery_expired','delivery_requeued','delivery_deleted'
+					)),
+					row_json TEXT CHECK(row_json IS NULL OR json_valid(row_json)), recorded_at TEXT NOT NULL
+				);
+				INSERT INTO work_journal_v44 SELECT * FROM work_journal;
+				DROP TABLE work_journal;
+				ALTER TABLE work_journal_v44 RENAME TO work_journal;
+				CREATE INDEX work_journal_entity_key ON work_journal(entity, entity_key, seq);
+				CREATE INDEX work_journal_recorded_at ON work_journal(recorded_at);
+			`);
+				host.database
+					.statement("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'work_journal'")
+					.run(sequence);
+			}
+			const contextSql =
+				host.database
+					.statement<{ sql: string | null }>(
+						"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'conversation_context'",
+					)
+					.get()?.sql ?? "";
+			if (contextSql !== "" && !contextSql.includes("context_row_id")) {
+				host.database.execute(`
+				CREATE TABLE conversation_context_v45 (
+					context_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+					message_id TEXT UNIQUE, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT,
+					body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT
+				);
+				INSERT INTO conversation_context_v45 (context_row_id, message_id, origin_key, author_id, author_name, body, received_at, consumed_at)
+					SELECT rowid, message_id, origin_key, author_id, author_name, body, received_at, consumed_at FROM conversation_context;
+				DROP TABLE conversation_context;
+				ALTER TABLE conversation_context_v45 RENAME TO conversation_context;
+				CREATE INDEX conversation_context_unread ON conversation_context (origin_key, consumed_at, received_at);
+				CREATE INDEX conversation_context_retention ON conversation_context (consumed_at, received_at);
+				INSERT INTO sqlite_sequence (name, seq)
+					SELECT 'conversation_context', (SELECT COALESCE(MAX(floor_row_id), 0) FROM conversation_context_state)
+					WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'conversation_context');
+				UPDATE sqlite_sequence SET seq = MAX(seq, (SELECT COALESCE(MAX(floor_row_id), 0) FROM conversation_context_state))
+					WHERE name = 'conversation_context';
+			`);
+			}
+			const recorded = host.database
+				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
+				.get(50);
+			if (recorded === null)
+				host.database
+					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+					.run(50, new Date().toISOString());
 		});
 	}
 }
