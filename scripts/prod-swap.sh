@@ -7,9 +7,10 @@
 # carry the executable each unit runs, and its checksum list must cover exactly
 # the staged files, so a unit cannot keep running an old binary.
 #
-# When a health check fails this script runs scripts/prod-swap-rollback.sh,
+# When a health check fails this script runs the rollback in its own shell,
 # which restores the quiesced database with the previous files. Exit codes:
-# 0 swapped, 2 refused, 4 rolled back, 5 rollback failed.
+# 0 swapped, 2 refused, 4 rolled back, 5 rollback failed. A 2 after the stops
+# leaves them stopped: the evidence under the artifact is the recovery point.
 #
 # Usage:
 #   prod-swap.sh --release DIR --previous LABEL --artifact DIR [options]
@@ -56,7 +57,6 @@ done
 [[ -n $RELEASE && -n $PREVIOUS && -n $ARTIFACT ]] || usage
 STATE_DIR=${STATE_DIR:-$HOME_DIR/state}
 BUN=${BUN:-$(command -v bun)}
-HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 SWAPTS=$(date -u +%Y%m%dT%H%M%SZ)
 R=${RESULT:-$ARTIFACT/result.txt}
 log() { echo "$(date -u +%FT%T.%3NZ) swap: $*" | tee -a "$R"; }
@@ -75,14 +75,18 @@ mapfile -t FILES < <(cd "$RELEASE/bin" && ls -1)
 for f in "${FILES[@]}"; do
 	[[ $f =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -f $RELEASE/bin/$f ]] || abort "release-entry $f"
 done
-for f in gajaeway $(for u in "${UNITS[@]}"; do unit_executable "$u" || exit 1; done); do
+[[ " ${FILES[*]} " == *" gajaeway "* ]] || abort "release-exec-missing gajaeway"
+for u in "${UNITS[@]}"; do
+	exe=$(unit_executable "$u") || abort "exec-query $u"
+	[[ $exe == "$HOME_DIR/bin/"* ]] || abort "exec-outside-bin $exe"
+	f=${exe#"$HOME_DIR/bin/"}
 	[[ " ${FILES[*]} " == *" $f "* ]] || abort "release-exec-missing $f"
 done
+(cd "$RELEASE/bin" && sha256sum --strict -c --quiet "$RELEASE/SHA256SUMS") || abort release-sums
 mapfile -t SUMMED < <(awk '{print $2}' "$RELEASE/SHA256SUMS" | sort)
 if [[ $(printf '%s\n' "${FILES[@]}" | sort) != "$(printf '%s\n' "${SUMMED[@]}")" ]]; then
 	abort sums-cover
 fi
-(cd "$RELEASE/bin" && sha256sum -c --quiet "$RELEASE/SHA256SUMS") || abort release-sums
 mkdir -p "$ARTIFACT/backup" || abort "artifact-dir $ARTIFACT/backup"
 take_lock "$STATE_DIR" || abort lock-busy
 DB="$STATE_DIR/gateway.db"
@@ -90,12 +94,13 @@ DB="$STATE_DIR/gateway.db"
 opens "$DB" || abort "db-unreadable $DB"
 log "start previous=$PREVIOUS release=$RELEASE artifact=$ARTIFACT"
 
-# 1. Quiesce every writer and prove it stopped before the snapshot.
+# 1. Quiesce every writer and prove nothing is left before the snapshot.
 for u in "${UNITS[@]}"; do
 	systemctl --user stop "$u" || abort "stop $u"
 	wait_stopped "$u" || abort "still-active $u"
 	log "stopped $u"
 done
+left=$(no_writer_left) || abort "$left"
 
 # 2. Snapshot the quiesced database where the rollback looks for it.
 SNAPSHOT="$ARTIFACT/backup/gateway.db.preswap-$SWAPTS"
@@ -117,7 +122,7 @@ for f in "${FILES[@]}"; do
 	cp "$RELEASE/bin/$f" "$HOME_DIR/bin/.$f.swap" && mv -f "$HOME_DIR/bin/.$f.swap" "$HOME_DIR/bin/$f" ||
 		abort "install bin/$f"
 done
-(cd "$HOME_DIR/bin" && sha256sum -c --quiet "$RELEASE/SHA256SUMS") || abort installed-sums
+(cd "$HOME_DIR/bin" && sha256sum --strict -c --quiet "$RELEASE/SHA256SUMS") || abort installed-sums
 log "installed ${FILES[*]}"
 
 # 4. Start the new release and check it before declaring success.
@@ -127,8 +132,8 @@ for u in "${UNITS[@]}"; do
 done
 log "waiting up to ${WAIT}s"
 if ! health; then
-	log "health failed (${HEALTH_SUMMARY:-unreadable}); running $HERE/prod-swap-rollback.sh"
-	RESULT=$R "$HERE/prod-swap-rollback.sh" \
+	log "health failed (${HEALTH_SUMMARY:-unreadable}); running the rollback"
+	RESULT=$R rollback_main \
 		--home "$HOME_DIR" --state "$STATE_DIR" --artifact "$ARTIFACT" \
 		--previous "$PREVIOUS" --units "${UNITS[*]}" --wait "$WAIT"
 	code=$?
@@ -140,5 +145,4 @@ if ! health; then
 	exit 5
 fi
 log "status $HEALTH_SUMMARY"
-log "gateway_sha=$(sha256sum "$HOME_DIR/bin/gajaeway-gateway" | cut -d' ' -f1)"
 log "RESULT OK previous=$PREVIOUS release=$RELEASE"

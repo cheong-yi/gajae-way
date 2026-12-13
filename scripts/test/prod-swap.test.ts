@@ -3,9 +3,9 @@ import { expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const SCRIPTS = join(import.meta.dir, "..");
 const SWAP = join(SCRIPTS, "prod-swap.sh");
@@ -54,8 +54,14 @@ show)
 	LoadState)
 		if [[ -f "$R/units/$state.missing" ]]; then echo not-found; else echo loaded; fi ;;
 	ExecStart)
+		if [[ -f "$R/units/$state.exec-fails" ]]; then exit 1; fi
 		exe=$(cat "$R/units/$state.exec" 2>/dev/null || echo gajaeway-gateway)
-		echo "{ path=$R/home/bin/$exe ; argv[]=$R/home/bin/$exe ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }" ;;
+		[[ $exe == /* ]] || exe=$R/home/bin/$exe
+		echo "{ path=$exe ; argv[]=$exe ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }" ;;
+	MainPID)
+		if [[ -f "$R/units/$state.cgroup-holds" ]]; then echo 4242; else echo 0; fi ;;
+	ControlGroup)
+		if [[ -f "$R/units/$state.cgroup-holds" ]]; then echo "/user.slice/unit-$state.scope"; else echo ""; fi ;;
 	*) exit 5 ;;
 	esac ;;
 *) exit 0 ;;
@@ -95,6 +101,17 @@ async function world(): Promise<World> {
 	await writeFile(join(fakebin, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 	await writeFile(join(fakebin, "mv"), SHIM("MV", "/bin/mv"), { mode: 0o755 });
 	await writeFile(join(fakebin, "cp"), SHIM("CP", "/bin/cp"), { mode: 0o755 });
+	await writeFile(
+		join(fakebin, "fuser"),
+		`#!/usr/bin/env bash
+R=$FAKE_SYSTEMCTL_ROOT
+if [[ -f $R/fuser.error ]]; then exit 2; fi
+path=\${@: -1}
+if [[ -f $R/fuser.busy ]] && [[ $path == *$(cat "$R/fuser.busy")* ]]; then exit 0; fi
+exit 1
+`,
+		{ mode: 0o755 },
+	);
 	return { root, home, state, artifact, units, fakebin, db };
 }
 
@@ -136,7 +153,7 @@ async function stageRelease(
 	await mkdir(join(release, "bin"), { recursive: true });
 	const names = new Set(["gajaeway", "gajaeway-gateway", ...(opts.extra ?? [])]);
 	if (opts.includeExec !== false)
-		for (const unit of UNITS) names.add((await readFile(join(w.units, `${unit}.exec`), "utf8")).trim());
+		for (const unit of UNITS) names.add(basename((await readFile(join(w.units, `${unit}.exec`), "utf8")).trim()));
 	await writeFile(join(release, "bin", "gajaeway"), cli(ready, writeRow), { mode: 0o755 });
 	for (const name of names) {
 		if (name === "gajaeway") continue;
@@ -152,6 +169,17 @@ async function stageRelease(
 	return release;
 }
 
+async function rewriteSums(release: string): Promise<void> {
+	const names = (await readdir(join(release, "bin"))).sort();
+	const sums = await Promise.all(
+		names.map(async (name) => {
+			const bytes = await readFile(join(release, "bin", name));
+			return `${createHash("sha256").update(bytes).digest("hex")}  ${name}`;
+		}),
+	);
+	await writeFile(join(release, "SHA256SUMS"), `${sums.join("\n")}\n`);
+}
+
 interface Run {
 	readonly status: number | null;
 	readonly stdout: string;
@@ -159,8 +187,15 @@ interface Run {
 	readonly log: string;
 }
 
-async function runScript(w: World, script: string, args: string[], env: Record<string, string> = {}): Promise<Run> {
+async function runScript(
+	w: World,
+	script: string,
+	args: string[],
+	env: Record<string, string> = {},
+	cwd?: string,
+): Promise<Run> {
 	const proc = spawnSync("bash", [script, ...args], {
+		cwd,
 		env: {
 			...process.env,
 			PATH: `${w.fakebin}:${process.env.PATH}`,
@@ -215,7 +250,7 @@ async function prepareRollbackArtifact(w: World, ts = TS): Promise<void> {
 	await cp(w.db, snapshot);
 	await chmod(snapshot, 0o600);
 	const names = new Set(["gajaeway", "gajaeway-gateway"]);
-	for (const unit of UNITS) names.add((await readFile(join(w.units, `${unit}.exec`), "utf8")).trim());
+	for (const unit of UNITS) names.add(basename((await readFile(join(w.units, `${unit}.exec`), "utf8")).trim()));
 	for (const name of names) await cp(join(w.home, "bin", name), join(w.home, "bin", `${name}.prev-old-label-${ts}`));
 	await writeFile(join(w.artifact, "swap.manifest"), `${[...names].join("\n")}\n`);
 }
@@ -328,13 +363,15 @@ test("the swap refuses a release whose checksum list is wrong", async () => {
 	expect(calls(w)).toEqual([]);
 });
 
-test("the swap refuses a relative release that does not resolve from the checkout", async () => {
+test("the swap accepts a relative release path", async () => {
 	const w = await world();
 	const release = await stageRelease(w);
-	const run = await runScript(w, SWAP, swapArgs(w, join("..", "missing-release")));
-	expect(run.status).toBe(2);
-	expect(run.log).toContain("RESULT ABORTED reason=release-bin-missing");
-	expect(release.length).toBeGreaterThan(0);
+	const cwd = join(w.root, "sub");
+	await mkdir(cwd, { recursive: true });
+	const relative = `../${basename(release)}`;
+	const run = await runScript(w, SWAP, swapArgs(w, relative), {}, cwd);
+	expect(run.status).toBe(0);
+	expect(await readFile(join(w.home, "bin", "gajaeway-gateway"), "utf8")).toBe("new gajaeway-gateway\n");
 });
 
 test("the swap refuses while another deployment holds the lock", async () => {
@@ -368,15 +405,16 @@ test("a failed health check rolls back, restores the snapshot and exits 4", asyn
 	for (const unit of UNITS) expect((await readFile(join(w.units, `${unit}.state`), "utf8")).trim()).toBe("active");
 });
 
-test("the swap reports ROLLBACK_FAILED and exits 5 when the helper cannot recover", async () => {
+test("the swap reports ROLLBACK_FAILED and exits 5 when the rollback cannot recover", async () => {
 	const w = await world();
-	const tools = join(w.root, "tools");
-	await mkdir(tools, { recursive: true });
-	await cp(SWAP, join(tools, "prod-swap.sh"));
-	await cp(join(SCRIPTS, "prod-swap-lib.sh"), join(tools, "prod-swap-lib.sh"));
-	await writeFile(join(tools, "prod-swap-rollback.sh"), "#!/usr/bin/env bash\nexit 1\n", { mode: 0o755 });
-	const release = await stageRelease(w, { ready: false });
-	const run = await runScript(w, join(tools, "prod-swap.sh"), swapArgs(w, release));
+	const release = await stageRelease(w);
+	const tamper = `#!/usr/bin/env bash
+rm -f "$GAJAEWAY_HOME"/../home/bin/*.prev-*
+echo '{"readiness":{"ready":false},"schemaVersion":50}'
+`;
+	await writeFile(join(release, "bin", "gajaeway"), tamper, { mode: 0o755 });
+	await rewriteSums(release);
+	const run = await runScript(w, SWAP, swapArgs(w, release));
 	expect(run.status).toBe(5);
 	expect(run.log).toContain("RESULT ROLLBACK_FAILED");
 	expect(run.log).not.toContain("RESULT ROLLED_BACK");
@@ -554,4 +592,133 @@ test("the rollback restores the snapshot and the previous files on success", asy
 	expect(await markerRows(w.db)).toEqual(["old"]);
 	expect(await readFile(join(w.home, "bin", "gajaeway-gateway"), "utf8")).toBe("previous gateway\n");
 	for (const unit of UNITS) expect((await readFile(join(w.units, `${unit}.state`), "utf8")).trim()).toBe("active");
+});
+
+test("the swap fails when a unit's ExecStart query fails", async () => {
+	const w = await world();
+	await writeFile(join(w.units, `${UNITS[1]}.exec-fails`), "");
+	const release = await stageRelease(w);
+	const run = await runScript(w, SWAP, swapArgs(w, release));
+	expect(run.status).toBe(2);
+	expect(run.log).toContain(`RESULT ABORTED reason=exec-query ${UNITS[1]}`);
+	expect(calls(w).filter((line) => line.startsWith("stop"))).toEqual([]);
+});
+
+test("the swap refuses an executable outside the installed bin directory", async () => {
+	const w = await world();
+	await writeFile(join(w.units, `${UNITS[1]}.exec`), "/other/bin/gajaeway-gateway\n");
+	const release = await stageRelease(w);
+	const run = await runScript(w, SWAP, swapArgs(w, release));
+	expect(run.status).toBe(2);
+	expect(run.log).toContain("RESULT ABORTED reason=exec-outside-bin /other/bin/gajaeway-gateway");
+	expect(calls(w).filter((line) => line.startsWith("stop"))).toEqual([]);
+});
+
+test("the swap refuses a malformed checksum line before stopping", async () => {
+	const w = await world();
+	const release = await stageRelease(w);
+	await appendFile(join(release, "SHA256SUMS"), "deadbeef  gajaeway-extra\n");
+	const run = await runScript(w, SWAP, swapArgs(w, release));
+	expect(run.status).toBe(2);
+	expect(run.log).toContain("RESULT ABORTED reason=release-sums");
+	expect(calls(w).filter((line) => line.startsWith("stop"))).toEqual([]);
+});
+
+test("the swap refuses an outsider's lock variable while the lock is busy", async () => {
+	const w = await world();
+	const release = await stageRelease(w);
+	const lock = join(w.state, "deploy.lock");
+	const holder = spawn("flock", [lock, "bash", "-c", "sleep 5"], { stdio: "ignore" });
+	await new Promise((r) => setTimeout(r, 200));
+	try {
+		const run = await runScript(w, SWAP, swapArgs(w, release), { PROD_SWAP_LOCK_HELD: "1" });
+		expect(run.status).toBe(2);
+		expect(run.log).toContain("reason=lock-busy");
+	} finally {
+		holder.kill();
+	}
+});
+
+test("the swap refuses a database still held after the stops", async () => {
+	const w = await world();
+	const release = await stageRelease(w);
+	await writeFile(join(w.root, "fuser.busy"), "gateway.db\n");
+	const run = await runScript(w, SWAP, swapArgs(w, release));
+	expect(run.status).toBe(2);
+	expect(run.log).toContain("RESULT ABORTED reason=db-busy");
+	expect(existsSync(join(w.artifact, "backup", `gateway.db.preswap-${TS}`))).toBe(false);
+});
+
+test("the swap refuses when the file-holder check cannot run", async () => {
+	const w = await world();
+	const release = await stageRelease(w);
+	await writeFile(join(w.root, "fuser.error"), "");
+	const run = await runScript(w, SWAP, swapArgs(w, release));
+	expect(run.status).toBe(2);
+	expect(run.log).toContain("RESULT ABORTED reason=db-check-failed");
+});
+
+test("the swap refuses a unit whose cgroup is not empty after the stop", async () => {
+	const w = await world();
+	const release = await stageRelease(w);
+	await writeFile(join(w.units, `${UNITS[0]}.cgroup-holds`), "");
+	const run = await runScript(w, SWAP, swapArgs(w, release));
+	expect(run.status).toBe(2);
+});
+
+test("the rollback refuses an unterminated manifest line", async () => {
+	const w = await world();
+	await prepareRollbackArtifact(w);
+	await writeFile(join(w.artifact, "swap.manifest"), "gajaeway\ngajaeway-gateway");
+	const run = await runScript(w, ROLLBACK, rollbackArgs(w));
+	expect(run.status).toBe(2);
+	expect(run.log).toContain("RESULT ABORTED reason=manifest-unterminated");
+	expect(calls(w).filter((line) => line.startsWith("stop"))).toEqual([]);
+});
+
+test("the rollback refuses an empty manifest", async () => {
+	const w = await world();
+	await prepareRollbackArtifact(w);
+	await writeFile(join(w.artifact, "swap.manifest"), "");
+	const run = await runScript(w, ROLLBACK, rollbackArgs(w));
+	expect(run.status).toBe(2);
+	expect(run.log).toContain("RESULT ABORTED reason=manifest-empty");
+	expect(calls(w).filter((line) => line.startsWith("stop"))).toEqual([]);
+});
+
+test("the swap defaults cover the admin unit", async () => {
+	const w = await world();
+	await writeFile(join(w.units, "gajaeway-admin.exec"), "gajaeway-admin\n");
+	const release = await stageRelease(w);
+	const run = await runScript(w, SWAP, [
+		"--release",
+		release,
+		"--previous",
+		"prev",
+		"--home",
+		w.home,
+		"--state",
+		w.state,
+		"--artifact",
+		w.artifact,
+		"--wait",
+		"5",
+	]);
+	expect(run.status).toBe(2);
+});
+
+test("the swap rolls back when the CLI reports ready but exits nonzero", async () => {
+	const w = await world();
+	const release = await stageRelease(w);
+	await writeFile(
+		join(release, "bin", "gajaeway"),
+		`#!/usr/bin/env bash
+echo '{"readiness":{"ready":true},"schemaVersion":2}'
+exit 1
+`,
+		{ mode: 0o755 },
+	);
+	await rewriteSums(release);
+	const run = await runScript(w, SWAP, swapArgs(w, release));
+	expect(run.status).toBe(4);
 });
