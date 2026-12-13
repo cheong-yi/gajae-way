@@ -2359,4 +2359,3 @@ test("the dead sweep never closes a session that answers live under the lock, ev
 	expect((await governor.forceRetire("flap")).retired).toBe(true);
 	expect(settled).toEqual(["operator_abandoned"]);
 });
-

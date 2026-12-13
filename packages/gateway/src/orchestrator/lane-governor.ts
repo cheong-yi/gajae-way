@@ -518,7 +518,9 @@ export class LaneGovernor {
 			if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 				return { retired: false, sessionKey, reason: "broker_authority_quarantined" };
 			if (this.#stopped) return { retired: false, sessionKey, reason: "gateway is stopping" };
-			const lane = this.activeLanes(deadSweep && now !== undefined ? Math.max(now, this.#now()) : undefined).find((candidate) => candidate.name === name);
+			const lane = this.activeLanes(deadSweep && now !== undefined ? Math.max(now, this.#now()) : undefined).find(
+				(candidate) => candidate.name === name,
+			);
 			if (!lane) return { retired: false, sessionKey, reason: "no bound lane for that name" };
 			const job = this.#job(name);
 			const record = job === "corrupt" ? undefined : job;

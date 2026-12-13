@@ -1976,7 +1976,8 @@ describe("work operator commands", () => {
 		});
 	}
 
-	test("work start leaves parent selection to the gateway", async () => {		const output = await run(["start", "fix", "task"], {
+	test("work start leaves parent selection to the gateway", async () => {
+		const output = await run(["start", "fix", "task"], {
 			started: true,
 			jobId: "j",
 			opRef: "o",

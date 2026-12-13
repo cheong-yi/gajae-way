@@ -488,9 +488,7 @@ test("each skip reason is written to the session log once and the switch never r
 	const noExecutor = harness({ resolveExecutor: async () => undefined });
 	await noExecutor.end([result("todo_write")]);
 	await noExecutor.end([result("edit")]);
-	expect(noExecutor.skips).toEqual([
-		{ reason: "no_executor_model", detail: "the executor role resolved no model" },
-	]);
+	expect(noExecutor.skips).toEqual([{ reason: "no_executor_model", detail: "the executor role resolved no model" }]);
 	await noExecutor.end([result("edit")]);
 	expect(noExecutor.skips).toHaveLength(1);
 
@@ -511,9 +509,7 @@ test("each skip reason is written to the session log once and the switch never r
 	});
 	await missingKey.end([result("todo_write")]);
 	await missingKey.end([result("edit")]);
-	expect(missingKey.skips).toEqual([
-		{ reason: "missing_api_key", detail: "executor executor/cheap has no API key" },
-	]);
+	expect(missingKey.skips).toEqual([{ reason: "missing_api_key", detail: "executor executor/cheap has no API key" }]);
 	await missingKey.end([result("edit")]);
 	expect(missingKey.skips).toHaveLength(1);
 	// A missing key still keeps the current model and never blocks the turn.
