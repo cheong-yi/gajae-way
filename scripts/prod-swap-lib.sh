@@ -95,7 +95,7 @@ no_writer_left() {
 	done
 	for f in "$STATE_DIR/gateway.db" "$STATE_DIR/gateway.db-wal" "$STATE_DIR/gateway.db-shm" "$STATE_DIR/broker/agent/sdk/broker.lock"; do
 		[[ -e $f ]] || continue
-		fuser -s -- "$f"
+		fuser -s "$f"
 		rc=$?
 		if ((rc == 0)); then
 			printf 'db-busy %s\n' "$f"
