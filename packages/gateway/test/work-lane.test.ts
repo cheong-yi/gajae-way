@@ -14412,7 +14412,8 @@ test("work.status surfaces the session's last skipped /prewalk switch", async ()
 		modelSwitchSkip: { reason: "same_model_and_level", detail: "opencode-go/x:high" },
 	});
 	// The attempt's session is the one that recorded the skip; a settled binding keeps no id.
-	expect(reads).toEqual([started.sessionId]);
+	expect(reads).toHaveLength(1);
+	expect(reads[0] === f.job("a").attempts.at(-1)?.sessionId).toBe(true);
 	f.port.laneSwitchSkip = async () => undefined;
 	expect((await f.manager.status({ name: "a" })).modelSwitchSkip).toBeUndefined();
 });
