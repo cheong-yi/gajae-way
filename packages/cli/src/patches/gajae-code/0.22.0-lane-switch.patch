@@ -255,9 +255,9 @@ diff --git a/coding-agent/src/sdk/session.ts b/coding-agent/src/sdk/session.ts
 diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/session/lane-model-switch.ts
 --- a/coding-agent/src/session/lane-model-switch.ts
 +++ b/coding-agent/src/session/lane-model-switch.ts
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,248 @@
 +import type { Agent, AgentMessage, CompletedTurnContext, ThinkingLevel } from "@gajae-code/agent-core";
-+import type { Model, ToolResultMessage } from "@gajae-code/ai/core";
++import type { Model } from "@gajae-code/ai/core";
 +
 +export const PREWALK_PLAN = `STOP: In NEXT reply, before further exploration, write complete plan. Enough known; do not defer.
 +
@@ -295,16 +295,14 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 + */
 +export const LANE_STARTUP_TOOLS: readonly string[] = [TODO_TOOL];
 +/**
-+ * Tools whose successful result arms the switch. A plain shell run never does:
-+ * GJC 0.22.0 carries no tool-command dispatch provenance, so `bash` is not an
-+ * action.
++ * Tools whose successful result arms the switch. GJC 0.22.0 carries no
++ * tool-command dispatch provenance, so `bash` is not an action.
 + */
 +const IMPLEMENTATION_TOOLS: ReadonlySet<string> = new Set(["edit", "write", "apply_patch", "ast_edit"]);
 +
 +/** Session-log metadata on the switch's model_change: the `lane_model_switch` marker. */
 +export interface LaneModelSwitchMarker {
 +	reason: string;
-+	/** The executor role's configured thinking level, or null when the role sets none. */
 +	thinkingLevel: ThinkingLevel | null;
 +}
 +
@@ -330,57 +328,35 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +	}
 +}
 +
-+/** The marker for a switch to `model` at `thinkingLevel`, as `provider/id[:level]`. */
-+export function laneModelSwitchMarker(model: Model, thinkingLevel: ThinkingLevel | undefined): LaneModelSwitchMarker {
-+	const selector = `${model.provider}/${model.id}${thinkingLevel === undefined ? "" : `:${thinkingLevel}`}`;
-+	return { reason: `lane_model_switch ${selector}`, thinkingLevel: thinkingLevel ?? null };
-+}
-+
 +/** Capabilities the lane switch borrows from its owning session. */
 +export interface LaneModelSwitchHost {
 +	agent: Agent;
-+	/** Resolves the executor assignment, or undefined when the role is unset. */
 +	resolveExecutor: () => Promise<{ model: Model; thinkingLevel?: ThinkingLevel } | undefined>;
 +	/** Resolves once the completed turn's assistant message and tool results are durable. */
 +	waitForPersistence: () => Promise<void>;
-+	/**
-+	 * Commits the session default model at the executor's thinking level and
-+	 * records `marker` on the same model_change entry.
-+	 */
++	/** Commits the session default model at the executor's thinking level and records `marker` with it. */
 +	commit: (model: Model, thinkingLevel: ThinkingLevel | undefined, marker: LaneModelSwitchMarker) => Promise<void>;
 +	currentModel: () => Model | undefined;
 +	currentThinkingLevel: () => ThinkingLevel | undefined;
 +	activeToolNames: () => readonly string[];
-+	/**
-+	 * Renders the executor role's GJC plugin appendices, the same text `task`
-+	 * gives an executor child. Empty when no plugin supplies any.
-+	 */
++	/** The executor role's plugin appendices, the same text `task` gives an executor child. */
 +	renderExecutorGuidance?: () => Promise<string>;
-+	/** Info-level report: plan nudge injected, same-model skip, switch landed. */
 +	notify: (message: string) => void;
 +	warn: (message: string) => void;
-+	/**
-+	 * Records a skip as a durable session entry, beside the model_change marker a
-+	 * landed switch leaves. Its own failure is logged and never blocks the turn.
-+	 */
++	/** Records a skip as a durable session entry; its own failure never blocks the turn. */
 +	recordSkip: (reason: LaneModelSwitchSkipReason, detail?: string) => Promise<void>;
 +}
 +
 +/**
-+ * One lane, one switch. The planning model keeps the lane until its first
-+ * completed turn with no qualifying action; from there a hidden plan nudge asks
-+ * for a plan and a todo list, the continue nudge keeps the lane moving, and the
-+ * first successful edit-type result after `todo_write` hands the lane to the
-+ * executor. Edits are never blocked, and the switch is attempted at most once.
++ * One lane, one switch: a hidden plan nudge and its todo list, one continue nudge,
++ * then the first successful edit after `todo_write` hands the lane to the executor.
++ * Edits are never blocked, and the switch is attempted at most once.
 + */
 +export function installLaneModelSwitch(options: LaneModelSwitchHost & { enabled: boolean }): boolean {
 +	if (!options.enabled) return false;
 +	const { agent } = options;
 +	let armed = true;
 +	let planInjected = false;
-+	let continuePending = false;
-+	// At most one continue nudge per session: repeating it only re-steers a lane
-+	// that already chose to stop.
 +	let continueSent = false;
 +	let todoSeen = false;
 +
@@ -414,9 +390,8 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +	};
 +
 +	/**
-+	 * Guidance rides in the checklist message, after the checklist. A render
-+	 * failure or an empty result never blocks or undoes the switch: the lane
-+	 * still gets the checklist, and the reason lands in the log.
++	 * The executor's appendices ride in the checklist message, after it. A failure or
++	 * an empty render never blocks or undoes the switch; the lane still gets the checklist.
 +	 */
 +	const executorGuidance = async (): Promise<string> => {
 +		if (!options.renderExecutorGuidance) return "";
@@ -432,10 +407,6 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +		return "";
 +	};
 +
-+	const implementationTool = (result: ToolResultMessage): string | undefined =>
-+		!result.isError && IMPLEMENTATION_TOOLS.has(result.toolName) ? result.toolName : undefined;
-+
-+	/** The skip's durable record. A record failure is logged, never thrown. */
 +	const skip = async (reason: LaneModelSwitchSkipReason, detail?: string): Promise<void> => {
 +		try {
 +			await options.recordSkip(reason, detail);
@@ -466,17 +437,18 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +			const sameModel = current?.provider === target.model.provider && current.id === target.model.id;
 +			const sameThinking =
 +				target.thinkingLevel === undefined || target.thinkingLevel === options.currentThinkingLevel();
++			const selector = `${target.model.provider}/${target.model.id}${target.thinkingLevel === undefined ? "" : `:${target.thinkingLevel}`}`;
 +			if (sameModel && sameThinking) {
 +				options.notify(
 +					`lane_model_switch target ${target.model.provider}/${target.model.id} already matches the active model and thinking level; nothing to switch`,
 +				);
-+				await skip(
-+					"same_model_and_level",
-+					`${target.model.provider}/${target.model.id}${target.thinkingLevel === undefined ? "" : `:${target.thinkingLevel}`}`,
-+				);
++				await skip("same_model_and_level", selector);
 +				return;
 +			}
-+			const marker = laneModelSwitchMarker(target.model, target.thinkingLevel);
++			const marker: LaneModelSwitchMarker = {
++				reason: `lane_model_switch ${selector}`,
++				thinkingLevel: target.thinkingLevel ?? null,
++			};
 +			stage = "commit";
 +			await options.commit(target.model, target.thinkingLevel, marker);
 +			// The session default is the executor's from here on. A failure in the
@@ -506,35 +478,26 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +	agent.onCompletedTurn = async turn => {
 +		if (!armed || turn.message.role !== "assistant") return;
 +		if (turn.toolResults.some(result => result.toolName === TODO_TOOL && !result.isError)) todoSeen = true;
-+
-+		if (planInjected && turn.toolResults.length > 0) {
-+			continuePending = true;
-+		} else if (continuePending) {
-+			continuePending = false;
-+			if (!continueSent) {
-+				continueSent = true;
-+				steer(CONTINUE_MESSAGE_TYPE, PREWALK_CONTINUE);
-+			}
++		// One nudge per session, and only on a turn with no tool results: repeating it
++		// would only re-steer a lane that already chose to stop.
++		if (planInjected && turn.toolResults.length === 0 && !continueSent) {
++			continueSent = true;
++			steer(CONTINUE_MESSAGE_TYPE, PREWALK_CONTINUE);
 +		}
 +
-+		// The gate opens on a successful todo_write, or when the todo tool is not
-+		// active at all. The session activates LANE_STARTUP_TOOLS before the first
-+		// model call and warns when todo_write stays inactive. Before that, an edit
-+		// is still just work: it never arms.
-+		const todoGateOpen = todoSeen || !options.activeToolNames().includes(TODO_TOOL);
-+		let actionTool: string | undefined;
-+		if (todoGateOpen) {
-+			for (const result of turn.toolResults) {
-+				actionTool = implementationTool(result);
-+				if (actionTool) break;
-+			}
-+		}
++		// The gate opens on a successful todo_write, or when the todo tool is inactive:
++		// the session activates LANE_STARTUP_TOOLS before the first model call. Before
++		// that, an edit is still just work and never arms.
++		const actionTool =
++			todoSeen || !options.activeToolNames().includes(TODO_TOOL)
++				? turn.toolResults.find(result => !result.isError && IMPLEMENTATION_TOOLS.has(result.toolName))?.toolName
++				: undefined;
 +		if (!actionTool) {
-+			if (planInjected) return;
-+			planInjected = true;
-+			continuePending = true;
-+			steer(PLAN_MESSAGE_TYPE, PREWALK_PLAN);
-+			options.notify("lane_model_switch injected the plan nudge");
++			if (!planInjected) {
++				planInjected = true;
++				steer(PLAN_MESSAGE_TYPE, PREWALK_PLAN);
++				options.notify("lane_model_switch injected the plan nudge");
++			}
 +			return;
 +		}
 +		await switchOnce(actionTool, turn);
