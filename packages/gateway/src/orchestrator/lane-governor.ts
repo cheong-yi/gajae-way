@@ -472,8 +472,9 @@ export class LaneGovernor {
 	 * Unlike normal retire, this skips attempt-state checks and requires liveness
 	 * proof that the session is gone. If successful, closes as host_lost and rebinds
 	 * the epoch with reason operator_force. For the dead-session sweep (`deadSweep`)
-	 * each proof gets the sweep's queue budget and the proof taken under the lock
-	 * must say dead or disowned, so the sweep never takes the operator-abandonment path.
+	 * each proof gets the sweep's queue budget, the locked recheck evaluates the
+	 * sweep's clock when `now` is given, and the proof taken under the lock must say
+	 * dead or disowned, so the sweep never takes the operator-abandonment path.
 	 */
 	forceRetire(name: string, deadSweep = false, now?: number): Promise<LaneRetireOutcome> {
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
