@@ -2,15 +2,16 @@
 # Restore a swapped release together with its quiesced pre-swap database.
 #
 # A swap migrates gateway.db forward, and the previous binary refuses a newer
-# schema. Restoring the binaries alone leaves a database that release cannot
-# open, so this script stops the units, puts the previous files back, restores
-# the newest backup/gateway.db.preswap-* snapshot, starts the units and fails
-# unless the gateway reports ready.
+# schema. Restoring the files alone leaves a database that release cannot open,
+# so this script stops the units, restores the snapshot named by BACKUP_TS and
+# every replaced file, starts the units and fails unless the gateway reports
+# ready.
 #
-# Every check that can be made without changing anything runs first: the
-# snapshot must exist and open, and every previous file the swap replaced must
-# exist. A failure before the start leaves the units stopped and the evidence
-# in place, and reports RESULT ABORTED with the stage.
+# Nothing changes until the evidence is complete: a snapshot that opens, a
+# validated manifest that covers the executable each unit runs, and a readable
+# regular backup for every entry. A pre-start failure leaves the units stopped
+# and the evidence in place. Exit codes: 0 restored, 2 refused, 1 unhealthy,
+# 6 start failed (PARTIAL_START names the units already up).
 #
 # Usage:
 #   prod-swap-rollback.sh --artifact DIR --previous LABEL [options]
@@ -18,21 +19,22 @@
 #   --home DIR        deployment root (default /home/cheongnet/gajaeway)
 #   --state DIR       directory holding gateway.db and gjc/ (default $home/state)
 #   --units "a b c"   units to stop, then start in this order
-#                     (default gajaeway-broker gajaeway-gateway gajaeway-adapter-discord)
+#                     (default gajaeway-broker gajaeway-gateway gajaeway-adapter-discord gajaeway-admin)
 #   --gjc-restore D   version directory to put back as $state/gjc/0.22.0 when the
 #                     swap replaced the patched prefix
 #   --wait SECONDS    readiness wait after start (default 45)
 set -uo pipefail
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+. "$(dirname -- "${BASH_SOURCE[0]}")/prod-swap-lib.sh"
 
 usage() {
-	sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 	exit 64
 }
 
 HOME_DIR=/home/cheongnet/gajaeway
 STATE_DIR=
-UNITS=(gajaeway-broker gajaeway-gateway gajaeway-adapter-discord)
+UNITS=(gajaeway-broker gajaeway-gateway gajaeway-adapter-discord gajaeway-admin)
 ARTIFACT=
 PREVIOUS=
 GJC_RESTORE=
@@ -60,69 +62,42 @@ abort() {
 	log "RESULT ABORTED reason=$*"
 	exit 2
 }
-opens() {
-	"$BUN" -e 'import { Database } from "bun:sqlite"; const d = new Database(process.argv[1], { readonly: true }); const rows = d.query("PRAGMA quick_check").all(); d.close(); if (!rows.every((row) => row.quick_check === "ok")) process.exit(1);' "$1" >/dev/null 2>&1
-}
-inactive() {
-	local unit=$1 state
-	for _ in $(seq 1 20); do
-		state=$(systemctl --user is-active "$unit")
-		[[ $state == active || $state == activating || $state == deactivating ]] || return 0
-		sleep 0.5
-	done
-	return 1
-}
-health() {
-	local deadline=$((SECONDS + WAIT)) u state status healthy
-	while :; do
-		healthy=1
-		for u in "${UNITS[@]}"; do
-			state=$(systemctl --user show -p ActiveState --value "$u")
-			case $state in
-				active) ;;
-				failed) summary="unit.$u=$state"; return 1 ;;
-				*) healthy=0 ;;
-			esac
-		done
-		status=$(GAJAEWAY_HOME="$STATE_DIR" "$HOME_DIR/bin/gajaeway" status 2>&1)
-		summary=$(printf '%s' "$status" | jq -c '{ready: .readiness.ready, schemaVersion, clients: [.clients[]?.name]}' 2>/dev/null)
-		if ((healthy)) && [[ -n $summary && $(printf '%s' "$status" | jq -r '.readiness.ready') == true ]]; then
-			log "status $summary"
-			return 0
-		fi
-		if ((SECONDS >= deadline)); then
-			summary=${summary:-unreadable}
-			return 1
-		fi
-		sleep 2
-	done
-}
 
-[[ -n $BUN ]] || abort "bun-missing"
-[[ -f $ARTIFACT/BACKUP_TS ]] || abort "backup-ts-missing"
+[[ -n $BUN ]] || abort bun-missing
+[[ ${#UNITS[@]} -gt 0 ]] || abort units-empty
+[[ -f $ARTIFACT/BACKUP_TS ]] || abort backup-ts-missing
 TS=$(cat "$ARTIFACT/BACKUP_TS")
+take_lock "$STATE_DIR" || abort lock-busy
 log "start previous=$PREVIOUS backup_ts=$TS artifact=$ARTIFACT"
 
-# 1. Nothing changes until the snapshot and every previous file are proven.
-mapfile -t PRESWAP < <(ls -1t "$ARTIFACT"/backup/gateway.db.preswap-* 2>/dev/null)
-((${#PRESWAP[@]})) || abort "snapshot-missing"
-preswap=${PRESWAP[0]}
-opens "$preswap" || abort "snapshot-unreadable path=$preswap"
-if [[ -f $ARTIFACT/swap.manifest ]]; then
-	mapfile -t INSTALLED < <(sed -n '/^[A-Za-z0-9._-][A-Za-z0-9._-]*$/p' "$ARTIFACT/swap.manifest")
-else
-	INSTALLED=()
-fi
-mapfile -t REQUIRED < <(printf '%s\n' gajaeway gajaeway-gateway "${INSTALLED[@]}" | awk '!seen[$0]++')
-for f in "${REQUIRED[@]}"; do
-	[[ -e $HOME_DIR/bin/$f.prev-$PREVIOUS-$TS ]] || abort "previous-file-missing bin/$f.prev-$PREVIOUS-$TS"
+# 1. Prove the evidence before changing anything.
+snapshot="$ARTIFACT/backup/gateway.db.preswap-$TS"
+if [[ ! -e $snapshot ]]; then abort "snapshot-missing $snapshot"; fi
+require_file "$snapshot" || abort "snapshot-unreadable $snapshot"
+opens "$snapshot" || abort "snapshot-unreadable $snapshot"
+[[ -f $ARTIFACT/swap.manifest ]] || abort manifest-missing
+if ! MANIFEST_TEXT=$(manifest_entries "$ARTIFACT/swap.manifest"); then abort manifest-entry; fi
+mapfile -t MANIFEST <<<"$MANIFEST_TEXT"
+[[ -n ${MANIFEST[0]:-} ]] || abort manifest-empty
+for u in "${UNITS[@]}"; do
+	exe=$(unit_executable "$u") || abort "exec-query $u"
+	printf '%s\n' "${MANIFEST[@]}" | grep -qxF -- "$exe" || abort "manifest-exec-missing $exe"
 done
-log "preflight ok snapshot=$preswap files=${REQUIRED[*]}"
+mapfile -t REQUIRED < <(printf '%s\n' gajaeway "${MANIFEST[@]}" | awk '!seen[$0]++')
+for f in "${REQUIRED[@]}"; do
+	backup="$HOME_DIR/bin/$f.prev-$PREVIOUS-$TS"
+	if [[ ! -e $backup ]]; then abort "previous-file-missing bin/$f.prev-$PREVIOUS-$TS"; fi
+	require_file "$backup" || abort "previous-file-unreadable bin/$f.prev-$PREVIOUS-$TS"
+done
+if [[ -n $GJC_RESTORE ]]; then
+	[[ -d $GJC_RESTORE && -e $GJC_RESTORE/bin/gjc ]] || abort "gjc-restore-missing $GJC_RESTORE"
+fi
+log "preflight ok snapshot=$snapshot files=${REQUIRED[*]}"
 
 # 2. Quiesce. The restore is only valid with every writer stopped.
 for u in "${UNITS[@]}"; do
 	systemctl --user stop "$u" || abort "stop $u"
-	inactive "$u" || abort "still-active $u"
+	wait_stopped "$u" || abort "still-active $u"
 	log "stopped $u"
 done
 
@@ -135,36 +110,45 @@ for ext in "" "-wal" "-shm"; do
 	mv "$DB$ext" "$FAILED_DB/" || abort "move gateway.db$ext"
 	log "moved gateway.db$ext to $FAILED_DB"
 done
-cp "$preswap" "$DB" || abort "restore-db $preswap"
-chmod 600 "$DB" || abort "chmod db"
+cp "$snapshot" "$DB" || abort "restore-db $snapshot"
+chmod 600 "$DB" || abort "chmod-db $DB"
 opens "$DB" || abort "restored-db-unreadable $DB"
-log "db restored $preswap"
+log "db restored $snapshot"
 
-# 4. Previous files. A missing or unreadable one stops the rollback here.
+# 4. Previous files. A failure here leaves the units stopped.
 for f in "${REQUIRED[@]}"; do
-	cp -a "$HOME_DIR/bin/$f.prev-$PREVIOUS-$TS" "$HOME_DIR/bin/.$f.rollback" ||
-		abort "restore-file $f"
+	cp -a "$HOME_DIR/bin/$f.prev-$PREVIOUS-$TS" "$HOME_DIR/bin/.$f.rollback" || abort "restore-file $f"
 	mv -f "$HOME_DIR/bin/.$f.rollback" "$HOME_DIR/bin/$f" || abort "restore-file $f"
 	log "bin/$f restored"
 done
 
 # 5. A swap that replaced the patched gjc prefix puts the previous one back.
-if [[ -n $GJC_RESTORE && -d $GJC_RESTORE ]]; then
-	mv "$STATE_DIR/gjc/0.22.0" "$ARTIFACT/backup/failed-gjc-0.22.0-$STAMP" || abort "move gjc"
-	mv "$GJC_RESTORE" "$STATE_DIR/gjc/0.22.0" || abort "restore gjc"
+if [[ -n $GJC_RESTORE ]]; then
+	mv "$STATE_DIR/gjc/0.22.0" "$ARTIFACT/backup/failed-gjc-0.22.0-$STAMP" || abort move-gjc
+	mv "$GJC_RESTORE" "$STATE_DIR/gjc/0.22.0" || abort restore-gjc
 	log "gjc 0.22.0 restored"
 fi
 
-# 6. Start in order and fail unless the gateway answers ready.
+# 6. Start in order. A failure after another unit is up is a partial start.
+started=()
 for u in "${UNITS[@]}"; do
-	systemctl --user start "$u" || abort "start $u"
+	if ! systemctl --user start "$u"; then
+		if ((${#started[@]})); then
+			log "RESULT PARTIAL_START started=${started[*]} failed=$u"
+		else
+			log "RESULT START_FAILED failed=$u"
+		fi
+		exit 6
+	fi
+	started+=("$u")
 	log "started $u"
 done
 log "waiting up to ${WAIT}s"
 if ! health; then
-	log "RESULT UNHEALTHY previous=$PREVIOUS state=$summary"
+	log "RESULT UNHEALTHY previous=$PREVIOUS state=${HEALTH_SUMMARY:-unreadable}"
 	exit 1
 fi
+log "status $HEALTH_SUMMARY"
 log "gateway_sha=$(sha256sum "$HOME_DIR/bin/gajaeway-gateway" | cut -d' ' -f1)"
 log "RECONCILE rows written after the snapshot are missing; the migrated copy is $FAILED_DB. Re-drive lanes, assignments, deliveries and approvals created after the snapshot, and re-check the panes they named."
-log "RESULT OK previous=$PREVIOUS db=$preswap"
+log "RESULT OK previous=$PREVIOUS db=$snapshot"

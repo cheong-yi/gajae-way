@@ -562,15 +562,15 @@ An update-triggered restart stops the broker, runs journaled `broker-agent provi
 
 ## Swapping a release and rolling it back
 
-`scripts/prod-swap.sh` is the single swap path for production and the test home:
+`scripts/prod-swap.sh` is the single swap path for production and the test home, with shared checks in `scripts/prod-swap-lib.sh`:
 
 ```sh
 scripts/prod-swap.sh --release DIR --previous LABEL --artifact DIR
 ```
 
-`--release` is a staged tree with `bin/` and `SHA256SUMS` over the installed names. It must carry every filename the units execute; on the test home that is `gajaeway-gateway.new`, not `gajaeway-gateway`. `--previous` labels the backups of the files the swap replaces. `--artifact` is the workspace, `state/artifacts/prod-swap-<commit>` in production, which receives `backup/gateway.db.preswap-<stamp>`, `BACKUP_TS` and `swap.manifest`. `--home`, `--state`, `--units` and `--wait` cover the test home.
+`--release` is a staged tree with `bin/` and `SHA256SUMS` over exactly those files. `bin/` must contain `gajaeway` and the executable each unit in `--units` runs, read from that unit's `ExecStart`: production runs `gajaeway-gateway`, `gajaeway-discord` and `gajaeway-admin`, while the test home runs `gajaeway-gateway.new`. Other staged files are installed too, for example `package.json`. A release that lacks a unit executable, a checksum list that does not cover every staged file, or a staged file the checksums reject stops the swap before the first unit is touched. `--previous` labels the backups of the replaced files. `--artifact` is the workspace, `state/artifacts/prod-swap-<commit>` in production, which receives `backup/gateway.db.preswap-<stamp>`, `BACKUP_TS` and `swap.manifest`. `--home`, `--state`, `--units` and `--wait` cover the test home.
 
-The swap stops every unit, verifies each one is not active, and only then takes the `VACUUM INTO` snapshot. The units stay stopped through the install, then start, then the health checks run. A snapshot taken over a live writer is not a rollback point.
+The swap takes `$state/deploy.lock` before changing anything, stops every unit, and proves each one stopped by its own `LoadState=loaded` and `ActiveState=inactive` or `failed`. An unanswered query, an empty answer, `activating` or `deactivating` is not proof, and nothing is snapshotted until every unit answers. The units stay stopped through the install, then start, then the health gate polls all units and the readiness report until `--wait` runs out.
 
 When a check fails the swap runs `scripts/prod-swap-rollback.sh` with the same artifact:
 
@@ -578,7 +578,9 @@ When a check fails the swap runs `scripts/prod-swap-rollback.sh` with the same a
 scripts/prod-swap-rollback.sh --artifact DIR --previous LABEL
 ```
 
-The helper changes nothing until the newest snapshot opens (`PRAGMA quick_check`) and every file the swap replaced has a `bin/<name>.prev-<LABEL>-<BACKUP_TS>` backup; a missing snapshot or backup aborts before the first stop, and every abort reports `RESULT ABORTED reason=<stage>`. It then stops and verifies the units, moves the migrated `gateway.db`, `-wal` and `-shm` to `backup/failed-db-<stamp>`, restores the snapshot, restores the backups, and starts the units. A failure before the start leaves the units stopped and the evidence in place. The swap logs `RESULT ROLLED_BACK` only when that helper exits 0; otherwise it logs `RESULT ROLLBACK_FAILED` and exits 3.
+The rollback changes nothing until the evidence is complete: the snapshot `backup/gateway.db.preswap-$BACKUP_TS` exists, is a readable regular file and opens (`PRAGMA quick_check`); `swap.manifest` is present and every entry is a plain filename; the manifest covers the executable each unit runs; and every manifest entry or `gajaeway` has a readable regular `bin/<name>.prev-<LABEL>-<BACKUP_TS>` backup. It then stops and proves the units stopped, moves `gateway.db`, `-wal` and `-shm` to `backup/failed-db-<stamp>`, restores the snapshot, restores the backups, and starts the units. A pre-start failure leaves the units stopped and the evidence in place with `RESULT ABORTED reason=<stage>`; a start failure after another unit is up reports `RESULT PARTIAL_START` and one on the first unit `RESULT START_FAILED`; an unready gateway reports `RESULT UNHEALTHY`.
+
+Exit codes: swap `0` swapped, `2` refused, `4` rolled back, `5` rollback failed; rollback `0` restored, `2` refused, `1` unhealthy, `6` start failed. The swap logs `RESULT ROLLED_BACK` only when the helper exits 0, `RESULT ROLLBACK_FAILED` otherwise, and the helper's nested run reuses the swap's lock instead of deadlocking.
 
 The database restore is not optional. A swap migrates the schema (46 to 50 for this release), and the previous binary refuses a newer schema with "database schema 50 is newer than supported schema 47", so restoring the files alone leaves a gateway that cannot open its database.
 
