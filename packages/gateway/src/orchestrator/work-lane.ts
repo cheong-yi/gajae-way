@@ -3663,7 +3663,12 @@ export class WorkLaneManager {
 		const key = workSessionKey(name);
 		const prewalk = this.#db.work.lanePrewalk(key);
 		const binding = this.#db.bindings.getSessionRecord(key);
-		const switchSkip = binding ? await this.#port.laneSwitchSkip?.({ sessionId: binding.sessionId }) : undefined;
+		// A settled attempt keeps the session that ran it; the binding is cleared on settle.
+		const switchSession = job.attempts.at(-1)?.sessionId ?? binding?.sessionId;
+		const switchSkip =
+			switchSession === undefined || switchSession === ""
+				? undefined
+				: await this.#port.laneSwitchSkip?.({ sessionId: switchSession });
 		const attempt = job.attempts.at(-1);
 		const runtime = attempt && this.#db.work.workAttemptGet(attempt.opRef);
 		const provenance = this.#successorProvenance(name);

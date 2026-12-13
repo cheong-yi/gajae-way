@@ -14399,14 +14399,20 @@ test("work.status surfaces the session's last skipped /prewalk switch", async ()
 	const f = await disposableFixture();
 	const started = await f.manager.start({ name: "a", text: "switch to a cheaper model", cwd: f.directory });
 	expect(started).toMatchObject({ started: true });
-	f.port.laneSwitchSkip = async () => ({
-		reason: "same_model_and_level",
-		detail: "opencode-go/x:high",
-		at: "2026-12-13T08:35:23.001Z",
-	});
+	const reads: string[] = [];
+	f.port.laneSwitchSkip = async ({ sessionId }) => {
+		reads.push(sessionId);
+		return {
+			reason: "same_model_and_level",
+			detail: "opencode-go/x:high",
+			at: "2026-12-13T08:35:23.001Z",
+		};
+	};
 	expect(await f.manager.status({ name: "a" })).toMatchObject({
 		modelSwitchSkip: { reason: "same_model_and_level", detail: "opencode-go/x:high" },
 	});
+	// The attempt's session is the one that recorded the skip; a settled binding keeps no id.
+	expect(reads).toEqual([started.sessionId]);
 	f.port.laneSwitchSkip = async () => undefined;
 	expect((await f.manager.status({ name: "a" })).modelSwitchSkip).toBeUndefined();
 });
