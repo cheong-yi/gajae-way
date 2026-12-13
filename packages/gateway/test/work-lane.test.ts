@@ -14394,3 +14394,19 @@ for (const [label, source] of [
 			obligations: [{ id: conclusion.report_id, reason: "lane_report_attribution_unavailable" }],
 		});
 	});
+
+test("work.status surfaces the session's last skipped /prewalk switch", async () => {
+	const f = await disposableFixture();
+	const started = await f.manager.start({ name: "a", text: "switch to a cheaper model", cwd: f.directory });
+	expect(started).toMatchObject({ started: true });
+	f.port.laneSwitchSkip = async () => ({
+		reason: "same_model_and_level",
+		detail: "opencode-go/x:high",
+		at: "2026-12-13T08:35:23.001Z",
+	});
+	expect(await f.manager.status({ name: "a" })).toMatchObject({
+		modelSwitchSkip: { reason: "same_model_and_level", detail: "opencode-go/x:high" },
+	});
+	f.port.laneSwitchSkip = async () => undefined;
+	expect((await f.manager.status({ name: "a" })).modelSwitchSkip).toBeUndefined();
+});

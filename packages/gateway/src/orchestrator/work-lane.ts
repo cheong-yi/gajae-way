@@ -113,6 +113,7 @@ import {
 	type SweepNomination,
 	workSessionKey,
 } from "./lane-governor";
+import type { LaneSwitchSkip } from "./lane-switch-skip";
 import { sanitizeDiagnostic } from "./rebind";
 import {
 	isRefusedAnswer,
@@ -3662,6 +3663,7 @@ export class WorkLaneManager {
 		const key = workSessionKey(name);
 		const prewalk = this.#db.work.lanePrewalk(key);
 		const binding = this.#db.bindings.getSessionRecord(key);
+		const switchSkip = binding ? await this.#port.laneSwitchSkip?.({ sessionId: binding.sessionId }) : undefined;
 		const attempt = job.attempts.at(-1);
 		const runtime = attempt && this.#db.work.workAttemptGet(attempt.opRef);
 		const provenance = this.#successorProvenance(name);
@@ -3727,6 +3729,7 @@ export class WorkLaneManager {
 					}
 				: {}),
 			...(prewalk === undefined ? {} : { prewalk }),
+			...(switchSkip === undefined ? {} : { modelSwitchSkip: switchSkip }),
 		};
 	}
 	/**
@@ -4761,6 +4764,7 @@ export class WorkLaneManager {
 				runtime.terminal?.status,
 				false,
 				runtime.terminal?.refusalCode,
+				await this.#port.laneSwitchSkip?.({ sessionId: runtime.sessionId }),
 			);
 			let decision: "report" | "suppressed" | "no_target" | "wake_unaccepted";
 			let admission: WorkAttemptAdmission | undefined;
@@ -6300,6 +6304,7 @@ export function reportText(
 	status?: PromptStatusBody,
 	pendingOutput = false,
 	refusalCode?: string,
+	switchSkip?: LaneSwitchSkip,
 ): string {
 	const checks = facts?.checkStatus;
 	const checksVerified =
@@ -6349,6 +6354,13 @@ export function reportText(
 			const token = status.outcome?.[key];
 			if (token && (WORK_OUTCOME_TOKENS[key] as readonly string[]).includes(token)) factsLines.push(`${key}=${token}`);
 		}
+	}
+	if (switchSkip) {
+		// A skipped switch is evidence a lane may have to hand back, so it stays in the
+		// reserved suffix instead of competing with a long output excerpt.
+		factsLines.push(
+			`switch=skip reason=${utf8Prefix(switchSkip.reason, 64)}${switchSkip.detail ? ` switchDetail=${utf8Prefix(switchSkip.detail, 120)}` : ""}`,
+		);
 	}
 	if (facts?.headSha) {
 		factsLines.push(`head=${facts.headSha.slice(0, 12)}`);

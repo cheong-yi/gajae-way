@@ -1217,6 +1217,16 @@ export interface WorkStatusResult {
 	 * created before the choice was stored, which follows `work.prewalk`.
 	 */
 	readonly prewalk?: boolean;
+	/**
+	 * The session's last skipped `/prewalk` lane model switch, read from the
+	 * `lane_model_switch_skip` entry gjc already recorded. Absent when the
+	 * session saved no skip.
+	 */
+	readonly modelSwitchSkip?: {
+		readonly reason: string;
+		readonly detail?: string;
+		readonly at?: string;
+	};
 }
 
 /**
