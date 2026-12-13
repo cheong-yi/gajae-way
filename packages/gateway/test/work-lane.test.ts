@@ -538,12 +538,19 @@ test("an explicit prewalk choice is refused once the lane exists", async () => {
 });
 
 /**
- * What a previous binary does to a lane record: parse into known fields, then
- * write the rebuilt object back.
+ * What a previous binary does to a lane record: parse it into the schema-3 known
+ * lane fields, then write the rebuilt object back.
  */
 function oldWriterLaneUpdate(f: Awaited<ReturnType<typeof fixture>>, name = "a"): void {
 	const identity = laneJobIdentity(name);
 	const record = JSON.parse(f.db.work.laneJobJson(identity.jobId)!) as Record<string, any>;
+	const { branch, worktreePath, repository, repositoryPath } = record.lane as Record<string, any>;
+	record.lane = {
+		branch,
+		worktreePath,
+		...(repository === undefined ? {} : { repository }),
+		...(repositoryPath === undefined ? {} : { repositoryPath }),
+	};
 	record.updatedAt = new Date().toISOString();
 	f.db.transaction((tx) =>
 		f.db.work.putLaneJob(tx, {
@@ -577,26 +584,56 @@ test("a rolled-back binary's lane rewrite keeps the stored prewalk choice", asyn
 });
 
 test("a crash after the stored prewalk choice but before the job keeps it on retry", async () => {
-	const f = await fixture({ prewalk: () => true });
-	const bind = f.port.bind.bind(f.port);
-	f.port.bind = async () => {
-		// The gateway dies after the choice is stored and session.create is journaled.
-		throw new Error("gateway exited during bind");
-	};
-	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: false })).rejects.toMatchObject({
-		detail: { reasonCode: "bind_failed" },
-	});
-	// A cwd lane persists no job before its bind, so the retry starts from a clean record.
-	expect(f.db.work.laneJobRows()).toHaveLength(0);
-	expect(f.db.work.lanePrewalk("work/task/a")).toBe(false);
+	for (const retry of [undefined, false] as const) {
+		const f = await fixture({ prewalk: () => true });
+		const bind = f.port.bind.bind(f.port);
+		f.port.bind = async () => {
+			// The gateway dies after the choice is stored and session.create is journaled.
+			throw new Error("gateway exited during bind");
+		};
+		await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: false })).rejects.toMatchObject({
+			detail: { reasonCode: "bind_failed" },
+		});
+		// A cwd lane persists no job before its bind, so the retry starts from a clean record.
+		expect(f.db.work.laneJobRows()).toHaveLength(0);
+		expect(f.db.work.lanePrewalk("work/task/a")).toBe(false);
 
-	await f.manager.stop();
-	f.port.bind = bind;
-	await f.restart({ prewalk: () => true }, true);
+		// An explicit opposite flag cannot overwrite the choice the crashed start left behind.
+		await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory, prewalk: true })).rejects.toMatchObject({
+			detail: { reasonCode: "lane_prewalk_already_bound" },
+		});
+		expect(f.db.work.lanePrewalk("work/task/a")).toBe(false);
+
+		await f.manager.stop();
+		f.port.bind = bind;
+		await f.restart({ prewalk: () => true }, true);
+		const binds = await captureBinds(f);
+		const retried = await f.manager.start({
+			name: "a",
+			text: "work",
+			cwd: f.directory,
+			...(retry === undefined ? {} : { prewalk: retry }),
+		});
+		expect(retried.started).toBe(true);
+		expect((await f.manager.status({ name: "a" })).prewalk).toBe(false);
+		expect(binds.at(-1)?.prewalk).toBe(false);
+	}
+});
+
+test("a resumed job restored without a meta key follows the current config", async () => {
+	const f = await fixture({ prewalk: () => true });
+	const first = await f.manager.start({ name: "a", text: "work", cwd: f.directory });
+	if (!first.started) throw new Error("unexpected hold");
+	f.port.complete(first.opRef, "done");
+	await until(() => f.job("a").attempts[0]?.endedAt !== undefined);
+
+	// A database restored from a pre-swap backup has the job but not the key.
+	f.db.core.metaDelete("work-lane-prewalk/work/task/a");
 	const binds = await captureBinds(f);
-	const retried = await f.manager.start({ name: "a", text: "work", cwd: f.directory });
-	expect(retried.started).toBe(true);
-	expect((await f.manager.status({ name: "a" })).prewalk).toBe(false);
+	await f.restart({ prewalk: () => false }, true);
+	expect((await f.manager.status({ name: "a" })).prewalk).toBeUndefined();
+	const resumed = await f.manager.start({ name: "a", text: "again", cwd: f.directory, resume: true });
+	expect(resumed.started).toBe(true);
 	expect(binds.at(-1)?.prewalk).toBe(false);
 });
 

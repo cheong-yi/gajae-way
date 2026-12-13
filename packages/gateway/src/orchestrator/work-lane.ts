@@ -269,10 +269,24 @@ function sameAuthorizationOwner(
 	);
 }
 function successorRequestFingerprint(input: WorkInput): string {
-	// A replay that changes the prewalk choice is a different request, so it must not inherit the started attempt.
-	return createHash("sha256")
-		.update(JSON.stringify([input.text, input.model ?? null, input.prewalk ?? null]))
-		.digest("hex");
+	// A receipt written before the prewalk flag hashed [text, model]. The flag appends the
+	// choice, so a replay that changes it is a different request and cannot inherit the attempt.
+	const tuple: unknown[] = [input.text, input.model ?? null];
+	if (input.prewalk !== undefined) tuple.push(input.prewalk);
+	return createHash("sha256").update(JSON.stringify(tuple)).digest("hex");
+}
+/** A persisted receipt matches unless a flag that the receipt already answered was changed. */
+function successorRequestMatches(stored: string | undefined, input: WorkInput): boolean {
+	if (stored === undefined) return false;
+	if (stored === successorRequestFingerprint(input)) return true;
+	// The pre-fix build hashed an unflagged request as [text, model, null]; it is the same request.
+	return (
+		input.prewalk === undefined &&
+		stored ===
+			createHash("sha256")
+				.update(JSON.stringify([input.text, input.model ?? null, null]))
+				.digest("hex")
+	);
 }
 function hasDefinitiveTerminal(runtime: WorkAttemptRuntime): boolean {
 	return runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal);
@@ -2975,7 +2989,7 @@ export class WorkLaneManager {
 						reasonCode: "successor_already_authorized",
 						successor: link,
 					});
-				if (existing.successorRequestFingerprint !== successorRequestFingerprint(input))
+				if (!successorRequestMatches(existing.successorRequestFingerprint, input))
 					throw new ProtocolError("invalid_params", "isolated successor refused", {
 						reasonCode: "successor_request_mismatch",
 					});
@@ -3048,6 +3062,15 @@ export class WorkLaneManager {
 				reasonCode: "lane_prewalk_already_bound",
 				name: input.name,
 			});
+		// A crash after the key and before the job leaves a choice; an opposite flag cannot rewrite it.
+		if (!job) {
+			const stored = this.#db.work.lanePrewalk(sessionKey);
+			if (input.prewalk !== undefined && stored !== undefined && input.prewalk !== stored)
+				throw new ProtocolError("invalid_params", "prewalk conflicts with the choice a previous start stored", {
+					reasonCode: "lane_prewalk_already_bound",
+					name: input.name,
+				});
+		}
 		if (!job && input.cwd === undefined && input.repo === undefined)
 			throw new ProtocolError("invalid_params", "work lane requires cwd or repo", {
 				reasonCode: "repo_or_cwd_required",

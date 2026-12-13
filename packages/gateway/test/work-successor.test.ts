@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1042,6 +1043,40 @@ test("an isolated successor replay refuses an opposite prewalk choice", async ()
 		code: "invalid_params",
 		detail: { reasonCode: "successor_request_mismatch" },
 	});
+});
+
+test("an unflagged replay matches a successor receipt written before the prewalk flag", async () => {
+	// A key persisted by an older binary hashed [text, model]; the pre-fix build hashed
+	// [text, model, null]. Both receipts describe the same unflagged request.
+	const receipts = [
+		(text: string) =>
+			createHash("sha256")
+				.update(JSON.stringify([text, null]))
+				.digest("hex"),
+		(text: string) =>
+			createHash("sha256")
+				.update(JSON.stringify([text, null, null]))
+				.digest("hex"),
+	];
+	for (const fingerprint of receipts) {
+		const f = await fixture(8, "M1");
+		const request = f.request();
+		const successor = await f.manager.start(request);
+		if (!successor.started) throw new Error("unexpected hold");
+		const stored = f.db.work.workAttemptGet(successor.opRef)!;
+		const raw = new Database(join(f.dir, "nonproduction.db"));
+		raw.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({ ...stored, successorRequestFingerprint: fingerprint(request.text) }),
+			successor.opRef,
+		]);
+		raw.close();
+		await f.restart();
+		await expect(f.manager.start(request)).resolves.toMatchObject({
+			started: true,
+			alreadyStarted: true,
+			opRef: successor.opRef,
+		});
+	}
 });
 
 test("response-only work with no captured owner cannot infer authorization from a later target", async () => {
