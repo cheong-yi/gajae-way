@@ -55,6 +55,7 @@ interface LaneOptions {
 	currentModel: () => any;
 	currentThinkingLevel: () => string | undefined;
 	activeToolNames: () => readonly string[];
+	renderExecutorGuidance?: () => Promise<string>;
 	notify: (message: string) => void;
 	warn: (message: string) => void;
 }
@@ -125,6 +126,7 @@ interface HarnessOptions {
 	commit?: () => Promise<void>;
 	persist?: () => Promise<void>;
 	activeToolNames?: readonly string[];
+	renderExecutorGuidance?: () => Promise<string>;
 	stateMessages?: any[];
 }
 
@@ -184,6 +186,7 @@ function harness(options: HarnessOptions = {}) {
 		currentModel: options.currentModel ?? (() => model),
 		currentThinkingLevel: options.currentThinkingLevel ?? (() => thinkingLevel),
 		activeToolNames: () => options.activeToolNames ?? ["edit", "write", "apply_patch", "ast_edit", "todo_write"],
+		renderExecutorGuidance: options.renderExecutorGuidance,
 		notify: (message) => notices.push(message),
 		warn: (message) => warns.push(message),
 	});
@@ -322,6 +325,74 @@ test("the checklist carries the upstream verification text and is steered once",
 	for (const toolName of ["write", "edit", "apply_patch", "ast_edit"]) await laneRun.end([result(toolName)]);
 	expect(customTypes(laneRun.steers).filter((type) => type === "prewalk-checklist")).toHaveLength(1);
 	expect(laneRun.commits).toHaveLength(1);
+});
+
+test("the switch message carries the executor plugin guidance after the checklist", async () => {
+	// The renderer is gjc's own, so the test stands in for what it returns for
+	// agent "executor": the installed plugin's delimited appendix blocks.
+	const guidance = [
+		'<gjc-plugin-agent-appendix plugin="practice-role-sets" agent="executor" name="principle-subtract-before-you-add" sha256="abc" authority="appendix-lower-than-agent">',
+		"Prefer the smaller change; delete before you add.",
+		"</gjc-plugin-agent-appendix>",
+	].join("\n");
+	const laneRun = harness({ renderExecutorGuidance: async () => guidance });
+	await laneRun.end([result("todo_write")]);
+	await laneRun.end([result("edit")]);
+
+	const checklists = laneRun.steers.filter((message) => message.customType === "prewalk-checklist");
+	expect(checklists).toHaveLength(1);
+	const content: string = checklists[0]?.content;
+	// Checklist first, then the guidance, in one hidden message.
+	expect(content.startsWith(lane.PREWALK_CHECKLIST)).toBe(true);
+	expect(content).toBe(`${lane.PREWALK_CHECKLIST}\n\n${guidance}`);
+	expect(content.indexOf("Do not claim task complete until all three checks done.")).toBeLessThan(
+		content.indexOf("Prefer the smaller change"),
+	);
+	expect(checklists[0]?.display).toBe(false);
+	expect(laneRun.warns).toEqual([]);
+	expect(laneRun.commits).toHaveLength(1);
+});
+
+test("an executor guidance render failure or empty result injects the checklist alone and still switches", async () => {
+	const failing = harness({
+		renderExecutorGuidance: async () => {
+			throw new Error("hash drift in appendices/executor/principle-model-the-domain.md");
+		},
+	});
+	await failing.end([result("todo_write")]);
+	await failing.end([result("edit")]);
+	const failed = failing.steers.filter((message) => message.customType === "prewalk-checklist");
+	expect(failed).toHaveLength(1);
+	expect(failed[0]?.content).toBe(lane.PREWALK_CHECKLIST);
+	expect(failing.commits).toHaveLength(1);
+	expect(failing.warns).toHaveLength(1);
+	expect(failing.warns[0]?.startsWith("lane_model_switch executor guidance failed to render;")).toBe(true);
+	// A render failure never retries the switch or reports it as failed.
+	expect(failing.warns.some((message) => message.includes("keeping the current model"))).toBe(false);
+
+	const empty = harness({ renderExecutorGuidance: async () => "   \n" });
+	await empty.end([result("todo_write")]);
+	await empty.end([result("edit")]);
+	const blank = empty.steers.filter((message) => message.customType === "prewalk-checklist");
+	expect(blank).toHaveLength(1);
+	expect(blank[0]?.content).toBe(lane.PREWALK_CHECKLIST);
+	expect(empty.commits).toHaveLength(1);
+	expect(empty.warns).toEqual(["lane_model_switch executor guidance is empty; injecting the checklist alone"]);
+});
+
+test("the session renders executor guidance through gjc's agent-name renderer", () => {
+	const session = patchedLines("coding-agent/src/session/agent-session.ts");
+	// Same function task spawn calls with the agent's name, so no appendix text is
+	// copied into this patch and the installed plugin stays the source.
+	expect(session).toContain("\trenderAgentPromptAdditions,");
+	expect(session).toContain("\t\t\trenderExecutorGuidance: async () =>");
+	expect(session).toContain(
+		'\t\t\t\t(await renderAgentPromptAdditions({ cwd: this.sessionManager.getCwd(), agentName: "executor" })).appendix,',
+	);
+	expect(lane.PREWALK_CHECKLIST).not.toContain("gjc-plugin-agent-appendix");
+	for (const line of patchedLines("coding-agent/src/session/lane-model-switch.ts")) {
+		expect(line).not.toContain("principle-");
+	}
 });
 
 test("bash never triggers the switch", async () => {

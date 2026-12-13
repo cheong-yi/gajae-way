@@ -102,7 +102,15 @@ diff --git a/agent-core/src/agent-loop.ts b/agent-core/src/agent-loop.ts
 diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/session/agent-session.ts
 --- a/coding-agent/src/session/agent-session.ts
 +++ b/coding-agent/src/session/agent-session.ts
-@@ -568,6 +568,7 @@
+@@ -362,6 +362,7 @@
+ import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
+ import {
+ 	type LoadedSubskillActivation,
++	renderAgentPromptAdditions,
+ 	resolveSubskillActivationForSkillInvocation,
+ } from "../extensibility/gjc-plugins";
+ import { resolveCurrentPhaseForParent } from "../extensibility/gjc-plugins/injection";
+@@ -568,6 +569,7 @@
  	FoldCoordinator,
  	type ForegroundFoldOutcome,
  } from "./fold-coordinator";
@@ -110,7 +118,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  import type { MemoryGuardRestoreResult } from "./memory-guard-checkpoint-participant";
  import {
  	type BashExecutionMessage,
-@@ -7288,6 +7289,42 @@
+@@ -7288,6 +7290,46 @@
  		// (session persistence, hooks, auto-compaction, retry logic)
  		this.#unsubscribeAgent = this.agent.subscribeCanonicalEvents(this.#trackAgentEvent);
  
@@ -146,6 +154,10 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
 +			currentModel: () => this.model,
 +			currentThinkingLevel: () => this.thinkingLevel,
 +			activeToolNames: () => this.getActiveToolNames(),
++			// Same renderer `task` uses for an executor child, keyed by agent name, so
++			// the lane reads the installed plugin's appendices instead of a copy.
++			renderExecutorGuidance: async () =>
++				(await renderAgentPromptAdditions({ cwd: this.sessionManager.getCwd(), agentName: "executor" })).appendix,
 +			notify: message => logger.info(message),
 +			warn: message => logger.warn(message),
 +		});
@@ -153,7 +165,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  		// Re-evaluate append-only context mode when the setting changes at runtime.
  		this.#unsubscribeAppendOnly = onAppendOnlyModeChanged(_value => this.#syncAppendOnlyContext(this.model));
  		// SDK ToolSession callbacks capture the just-constructed session. Defer the
-@@ -7313,6 +7350,21 @@
+@@ -7313,6 +7355,21 @@
  	}
  
  	#workflowGateToolRestoration: Promise<void> = Promise.resolve();
@@ -175,7 +187,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  
  	/**
  	 * Resolves when constructor-time workflow-gate tool restoration (ask
-@@ -24689,7 +24741,13 @@
+@@ -24689,7 +24746,13 @@
  	async #setSharedSessionDefaultModel(
  		model: Model,
  		thinkingLevel: ThinkingLevel | undefined,
@@ -190,7 +202,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  	): Promise<void> {
  		const operation = "set session model";
  		const assertMode = this.#controlPublicationModeFence(operation);
-@@ -24754,7 +24812,9 @@
+@@ -24754,7 +24817,9 @@
  			);
  			throw new ModelProfileApplyCommittedError(selector, committedOwnership!.version, error);
  		};
@@ -201,7 +213,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  		if (effectiveLevel !== this.#thinkingLevel)
  			entries.push({ type: "thinking_level_change", level: effectiveLevel, operatorIntent: false });
  		const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
-@@ -24952,6 +25012,8 @@
+@@ -24952,6 +25017,8 @@
  			persistAsSessionDefault?: boolean;
  			cause?: ModelChangeCause;
  			reason?: TemporaryModelReason;
@@ -210,7 +222,7 @@ diff --git a/coding-agent/src/session/agent-session.ts b/coding-agent/src/sessio
  			providerSessionScope?: TemporaryProviderSessionScope;
  			signal?: AbortSignal;
  			shouldMutate?: () => boolean;
-@@ -25073,6 +25135,7 @@
+@@ -25073,6 +25140,7 @@
  			this.sessionManager.appendModelChange(
  				`${model.provider}/${model.id}`,
  				options?.persistAsSessionDefault ? "default" : "temporary",
@@ -232,7 +244,7 @@ diff --git a/coding-agent/src/sdk/session.ts b/coding-agent/src/sdk/session.ts
 diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/session/lane-model-switch.ts
 --- a/coding-agent/src/session/lane-model-switch.ts
 +++ b/coding-agent/src/session/lane-model-switch.ts
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,216 @@
 +import type { Agent, AgentMessage, CompletedTurnContext, ThinkingLevel } from "@gajae-code/agent-core";
 +import type { Model, ToolResultMessage } from "@gajae-code/ai/core";
 +
@@ -306,6 +318,11 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +	currentModel: () => Model | undefined;
 +	currentThinkingLevel: () => ThinkingLevel | undefined;
 +	activeToolNames: () => readonly string[];
++	/**
++	 * Renders the executor role's GJC plugin appendices, the same text `task`
++	 * gives an executor child. Empty when no plugin supplies any.
++	 */
++	renderExecutorGuidance?: () => Promise<string>;
 +	/** Info-level report: plan nudge injected, same-model skip, switch landed. */
 +	notify: (message: string) => void;
 +	warn: (message: string) => void;
@@ -355,6 +372,25 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +		agent.removeQueuedMessages(isPlanNudge, "steering");
 +	};
 +
++	/**
++	 * Guidance rides in the checklist message, after the checklist. A render
++	 * failure or an empty result never blocks or undoes the switch: the lane
++	 * still gets the checklist, and the reason lands in the log.
++	 */
++	const executorGuidance = async (): Promise<string> => {
++		if (!options.renderExecutorGuidance) return "";
++		try {
++			const rendered = (await options.renderExecutorGuidance()).trim();
++			if (rendered) return rendered;
++			options.warn("lane_model_switch executor guidance is empty; injecting the checklist alone");
++		} catch (error) {
++			options.warn(
++				`lane_model_switch executor guidance failed to render; injecting the checklist alone: ${String(error)}`,
++			);
++		}
++		return "";
++	};
++
 +	const implementationTool = (result: ToolResultMessage): string | undefined =>
 +		!result.isError && IMPLEMENTATION_TOOLS.has(result.toolName) ? result.toolName : undefined;
 +
@@ -382,7 +418,8 @@ diff --git a/coding-agent/src/session/lane-model-switch.ts b/coding-agent/src/se
 +			}
 +			const marker = laneModelSwitchMarker(target.model, target.thinkingLevel);
 +			await options.commit(target.model, target.thinkingLevel, marker);
-+			steer(CHECKLIST_MESSAGE_TYPE, PREWALK_CHECKLIST);
++			const guidance = await executorGuidance();
++			steer(CHECKLIST_MESSAGE_TYPE, guidance ? `${PREWALK_CHECKLIST}\n\n${guidance}` : PREWALK_CHECKLIST);
 +			options.notify(`${marker.reason}: switched after the first ${actionTool} result`);
 +		} catch (error) {
 +			options.warn(`lane_model_switch failed; keeping the current model: ${String(error)}`);
