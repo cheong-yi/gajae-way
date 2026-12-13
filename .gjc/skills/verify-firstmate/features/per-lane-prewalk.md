@@ -30,3 +30,8 @@ Steps:
 - The installed CLI exited 2 on `--prewalk --no-prewalk` and on `work run --prewalk`.
 - The rollback rewrite, the pre-job crash and the jobs fallback are unit-level: `work-lane.test.ts` (`a rolled-back binary's lane rewrite keeps the stored prewalk choice`, `a crash after the stored prewalk choice but before the job keeps it on retry`) and `server.test.ts` (`work.jobs pages newest-first ...`, which seeds a record whose choice was erased and expects the durable key).
 - The anthropic OAuth credential on this home is expired, so every lane started with an explicit `--model`. The 05:10 UTC attempt on the previous build (`nopw-nopw-20261213T051033Z`) never admitted for that reason and proves nothing about prewalk.
+
+## Observed on the build of `4522be2f1` (2026-12-13)
+
+- The upstream/dev merge kept the per-lane prewalk choice. The chat-driven `plan-and-switch` run (`chat-20261213T072027Z`) started through the pane's ordinary `work start` with `work.prewalk` true: `work status` reported `prewalk: true` and `work jobs` a `prewalk=on` row for lane `smoke-chat-20261213T072027Z`, and the lane took the plan and the switch.
+- The off and skip lanes were not re-driven on this build. Their coverage is the run recorded above on `96453a942`.
