@@ -36,7 +36,7 @@ run "bun install --frozen-lockfile" bun install --frozen-lockfile
 run "biome ci packages/" bunx biome ci packages/
 run "tsc --noEmit" bunx tsc --noEmit -p tsconfig.json
 run "bun test packages/" env GAJAEWAY_E2E_GJC=0 bun test packages/
-run "swap tooling tests" bun test scripts/prod-swap.test.ts
+run "swap tooling tests" bun test scripts/test/prod-swap.test.ts
 if [ "${GAJAEWAY_E2E_GJC:-}" = "1" ]; then
 	run "persistent-session real GJC E2E" env GAJAEWAY_E2E_GJC=1 bun test packages/gateway/test/persistent-session.e2e.test.ts
 else

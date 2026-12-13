@@ -7,7 +7,7 @@ import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const SCRIPTS = import.meta.dir;
+const SCRIPTS = join(import.meta.dir, "..");
 const SWAP = join(SCRIPTS, "prod-swap.sh");
 const ROLLBACK = join(SCRIPTS, "prod-swap-rollback.sh");
 
