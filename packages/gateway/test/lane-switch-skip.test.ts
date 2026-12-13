@@ -6,8 +6,8 @@ import { locateSavedTranscriptSync } from "../src/orchestrator/failed-turn-evide
 import { readLaneSwitchSkip, readLaneSwitchSkipSync } from "../src/orchestrator/lane-switch-skip";
 import { reportText } from "../src/orchestrator/work-lane";
 
-const entry = (customType: string, data: unknown) =>
-	`${JSON.stringify({ type: "custom", customType, data, id: "id", parentId: "parent", timestamp: "2026-12-13T08:35:23.001Z" })}\n`;
+const entry = (customType: string, data: unknown, timestamp = "2026-12-13T08:35:23.001Z") =>
+	`${JSON.stringify({ type: "custom", customType, data, id: "id", parentId: "parent", ...(timestamp === "" ? {} : { timestamp }) })}\n`;
 
 describe("lane model switch skip", () => {
 	test("the saved transcript's last skip entry is surfaced with its reason and detail", async () => {
@@ -46,6 +46,28 @@ describe("lane model switch skip", () => {
 				at: "2026-12-13T08:35:23.001Z",
 			});
 			expect(await readLaneSwitchSkip(join(directory, "missing.jsonl"))).toBeUndefined();
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("a correction sharing its predecessor's session does not inherit the older skip", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "lane-skip-"));
+		try {
+			const transcript = join(directory, "session.jsonl");
+			await writeFile(
+				transcript,
+				entry("lane_model_switch_skip", { reason: "commit_failed" }, "2026-12-13T08:35:23.001Z") +
+					entry("lane_model_switch_skip", { reason: "same_model_and_level" }, ""),
+			);
+			const first = { startedAt: "2026-12-13T08:30:00.000Z", endedAt: "2026-12-13T08:40:00.000Z" };
+			const corrected = { startedAt: "2026-12-13T08:50:00.000Z", endedAt: "2026-12-13T09:00:00.000Z" };
+			expect(await readLaneSwitchSkip(transcript, first)).toMatchObject({ reason: "commit_failed" });
+			expect(await readLaneSwitchSkip(transcript, corrected)).toBeUndefined();
+			expect(readLaneSwitchSkipSync(transcript, corrected)).toBeUndefined();
+			// Without a window the newest entry wins; an open second attempt claims nothing.
+			expect(readLaneSwitchSkipSync(transcript)).toMatchObject({ reason: "same_model_and_level" });
+			expect(readLaneSwitchSkipSync(transcript, { startedAt: "2026-12-13T08:50:00.000Z" })).toBeUndefined();
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}

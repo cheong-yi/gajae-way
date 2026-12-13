@@ -1,6 +1,12 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { open } from "node:fs/promises";
 
+/** The attempt whose turn a skip may be attributed to. */
+export interface LaneSwitchWindow {
+	readonly startedAt: string;
+	readonly endedAt?: string;
+}
+
 /** A `/prewalk` lane model switch that was skipped, as the session recorded it. */
 export interface LaneSwitchSkip {
 	readonly reason: string;
@@ -18,8 +24,13 @@ const CUSTOM_TYPE = "lane_model_switch_skip";
  * is the store; this only surfaces it, so an absent or unreadable file reads as
  * no skip rather than failing a report.
  */
-/** Parses every line and keeps the last skip. */
-function parseSkip(text: string): LaneSwitchSkip | undefined {
+/**
+ * Parses every line and keeps the last skip. With a window, only an entry whose
+ * own timestamp falls inside that attempt's turn counts: a correction resumes
+ * its predecessor's session, so an older skip is not this attempt's evidence.
+ * An entry without a usable timestamp is ambiguous and omitted.
+ */
+function parseSkip(text: string, window?: LaneSwitchWindow): LaneSwitchSkip | undefined {
 	let found: LaneSwitchSkip | undefined;
 	for (const line of text.split("\n")) {
 		if (!line.includes(CUSTOM_TYPE)) continue;
@@ -35,6 +46,13 @@ function parseSkip(text: string): LaneSwitchSkip | undefined {
 		if (entry.data === null || typeof entry.data !== "object") continue;
 		const { reason, detail } = entry.data as { reason?: unknown; detail?: unknown };
 		if (typeof reason !== "string" || reason.length === 0) continue;
+		if (window !== undefined) {
+			const at = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+			const from = Date.parse(window.startedAt);
+			const to = window.endedAt === undefined ? Number.NaN : Date.parse(window.endedAt);
+			if (!Number.isFinite(at) || !Number.isFinite(from) || at < from) continue;
+			if (Number.isFinite(to) && at > to) continue;
+		}
 		found = {
 			reason,
 			...(typeof detail === "string" && detail.length > 0 ? { detail } : {}),
@@ -45,7 +63,7 @@ function parseSkip(text: string): LaneSwitchSkip | undefined {
 }
 
 /** Synchronous reader for the report a force-retired attempt builds inside a synchronous callback. */
-export function readLaneSwitchSkipSync(path: string): LaneSwitchSkip | undefined {
+export function readLaneSwitchSkipSync(path: string, window?: LaneSwitchWindow): LaneSwitchSkip | undefined {
 	let fd: number;
 	try {
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -62,7 +80,7 @@ export function readLaneSwitchSkipSync(path: string): LaneSwitchSkip | undefined
 			if (!read) break;
 			length += read;
 		}
-		return parseSkip(buffer.subarray(0, length).toString("utf8"));
+		return parseSkip(buffer.subarray(0, length).toString("utf8"), window);
 	} catch {
 		return undefined;
 	} finally {
@@ -70,7 +88,7 @@ export function readLaneSwitchSkipSync(path: string): LaneSwitchSkip | undefined
 	}
 }
 
-export async function readLaneSwitchSkip(path: string): Promise<LaneSwitchSkip | undefined> {
+export async function readLaneSwitchSkip(path: string, window?: LaneSwitchWindow): Promise<LaneSwitchSkip | undefined> {
 	let handle: Awaited<ReturnType<typeof open>>;
 	try {
 		handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -87,7 +105,7 @@ export async function readLaneSwitchSkip(path: string): Promise<LaneSwitchSkip |
 			if (!read.bytesRead) break;
 			length += read.bytesRead;
 		}
-		return parseSkip(buffer.subarray(0, length).toString("utf8"));
+		return parseSkip(buffer.subarray(0, length).toString("utf8"), window);
 	} catch {
 		return undefined;
 	} finally {

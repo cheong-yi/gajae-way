@@ -823,7 +823,13 @@ export class WorkLaneManager {
 			terminal.status,
 			pendingOutput,
 			terminal.refusalCode,
-			runtime.sessionId ? this.#port.laneSwitchSkipSync?.({ sessionId: runtime.sessionId }) : undefined,
+			runtime.sessionId
+				? this.#port.laneSwitchSkipSync?.({
+						sessionId: runtime.sessionId,
+						startedAt: runtime.startedAt,
+						endedAt,
+					})
+				: undefined,
 		);
 		// Note: settleForceRetiredAttempt is synchronous, so we don't have repo facts here
 		let decision: "report" | "suppressed" | "no_target" | "wake_unaccepted";
@@ -3664,12 +3670,18 @@ export class WorkLaneManager {
 		const key = workSessionKey(name);
 		const prewalk = this.#db.work.lanePrewalk(key);
 		const binding = this.#db.bindings.getSessionRecord(key);
-		// A settled attempt keeps the session that ran it; the binding is cleared on settle.
-		const switchSession = job.attempts.at(-1)?.sessionId ?? binding?.sessionId;
+		// A settled attempt keeps the session that ran it; the binding is cleared on
+		// settle, and a correction may share its predecessor's session, so the turn's
+		// window decides which skip belongs to this attempt.
+		const newest = job.attempts.at(-1);
 		const switchSkip =
-			switchSession === undefined || switchSession === ""
+			newest === undefined
 				? undefined
-				: await this.#port.laneSwitchSkip?.({ sessionId: switchSession });
+				: await this.#port.laneSwitchSkip?.({
+						sessionId: newest.sessionId,
+						startedAt: newest.startedAt,
+						...(newest.endedAt === undefined ? {} : { endedAt: newest.endedAt }),
+					});
 		const attempt = job.attempts.at(-1);
 		const runtime = attempt && this.#db.work.workAttemptGet(attempt.opRef);
 		const provenance = this.#successorProvenance(name);
@@ -4770,7 +4782,11 @@ export class WorkLaneManager {
 				runtime.terminal?.status,
 				false,
 				runtime.terminal?.refusalCode,
-				await this.#port.laneSwitchSkip?.({ sessionId: runtime.sessionId }),
+				await this.#port.laneSwitchSkip?.({
+					sessionId: runtime.sessionId,
+					startedAt: runtime.startedAt,
+					...(runtime.terminal?.observedAt === undefined ? {} : { endedAt: runtime.terminal.observedAt }),
+				}),
 			);
 			let decision: "report" | "suppressed" | "no_target" | "wake_unaccepted";
 			let admission: WorkAttemptAdmission | undefined;

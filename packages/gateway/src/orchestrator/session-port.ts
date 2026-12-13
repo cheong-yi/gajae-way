@@ -55,7 +55,12 @@ import {
 	searchSavedTranscript,
 } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
-import { type LaneSwitchSkip, readLaneSwitchSkip, readLaneSwitchSkipSync } from "./lane-switch-skip";
+import {
+	type LaneSwitchSkip,
+	type LaneSwitchWindow,
+	readLaneSwitchSkip,
+	readLaneSwitchSkipSync,
+} from "./lane-switch-skip";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
 import {
 	isRelayTransportFailure,
@@ -193,10 +198,13 @@ export interface SessionPort {
 	failedTurnEvidence?(input: FailedTurnEvidenceInput): Promise<FailedTurnEvidence | undefined>;
 	/** Transport failure cause from the same session transcript. */
 	failedTransportCause?(input: FailedTurnEvidenceInput): Promise<FailedTransportCause | undefined>;
-	/** The session's last skipped `/prewalk` switch, read from its saved transcript. */
-	laneSwitchSkip?(input: { sessionId: string }): Promise<LaneSwitchSkip | undefined>;
-	/** The same read for a synchronous report; undefined when the transcript cannot be located. */
-	laneSwitchSkipSync?(input: { sessionId: string }): LaneSwitchSkip | undefined;
+	/**
+	 * The skipped `/prewalk` switch recorded inside this attempt's turn, read from
+	 * the session's saved transcript. Undefined once no entry falls in the window.
+	 */
+	laneSwitchSkip?(input: { sessionId: string } & LaneSwitchWindow): Promise<LaneSwitchSkip | undefined>;
+	/** The same read for a synchronous report; undefined when it cannot be located. */
+	laneSwitchSkipSync?(input: { sessionId: string } & LaneSwitchWindow): LaneSwitchSkip | undefined;
 	/** Restores a saved, non-deleted session through `session.resume`; it never creates a replacement. */
 	resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding>;
 	send(input: SessionSendInput): Promise<SendReceipt>;
@@ -742,14 +750,14 @@ export class BrokerSessionPort implements SessionPort {
 		return evidence;
 	}
 
-	async laneSwitchSkip(input: { sessionId: string }): Promise<LaneSwitchSkip | undefined> {
+	async laneSwitchSkip(input: { sessionId: string } & LaneSwitchWindow): Promise<LaneSwitchSkip | undefined> {
 		const path = await locateSavedTranscript(this.#authority.canonicalAgentDir, input.sessionId);
-		return path === undefined ? undefined : readLaneSwitchSkip(path);
+		return path === undefined ? undefined : readLaneSwitchSkip(path, input);
 	}
 
-	laneSwitchSkipSync(input: { sessionId: string }): LaneSwitchSkip | undefined {
+	laneSwitchSkipSync(input: { sessionId: string } & LaneSwitchWindow): LaneSwitchSkip | undefined {
 		const path = locateSavedTranscriptSync(this.#authority.canonicalAgentDir, input.sessionId);
-		return path === undefined ? undefined : readLaneSwitchSkipSync(path);
+		return path === undefined ? undefined : readLaneSwitchSkipSync(path, input);
 	}
 
 	async #safe<T>(work: () => Promise<T>): Promise<T> {

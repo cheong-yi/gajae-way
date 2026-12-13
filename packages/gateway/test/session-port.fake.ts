@@ -9,7 +9,7 @@ import {
 import type { GjcModelSelection, GjcServiceTier } from "../src/config";
 import { RelayStreamUnwrittenError, type SessionRelayStream } from "../src/orchestrator/broker";
 import type { FailedTurnEvidence } from "../src/orchestrator/failed-turn-evidence";
-import type { LaneSwitchSkip } from "../src/orchestrator/lane-switch-skip";
+import type { LaneSwitchSkip, LaneSwitchWindow } from "../src/orchestrator/lane-switch-skip";
 import type {
 	RunningHostJob,
 	SessionActivity,
@@ -136,8 +136,8 @@ export function steerRefused(message = "no running turn"): GjcCliError {
 
 export class ScriptedSessionPort implements SessionPort {
 	/** The skip `work.status` surfaces; undefined means the session saved none. */
-	laneSwitchSkip?: (input: { sessionId: string }) => Promise<LaneSwitchSkip | undefined>;
-	laneSwitchSkipSync?: (input: { sessionId: string }) => LaneSwitchSkip | undefined;
+	laneSwitchSkip?: (input: { sessionId: string } & LaneSwitchWindow) => Promise<LaneSwitchSkip | undefined>;
+	laneSwitchSkipSync?: (input: { sessionId: string } & LaneSwitchWindow) => LaneSwitchSkip | undefined;
 	readonly sends: SessionSendInput[] = [];
 	readonly sendAttempts: SessionSendInput[] = [];
 	readonly steers: SessionSteerInput[] = [];
