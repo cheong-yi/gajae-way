@@ -72,6 +72,31 @@ inactive() {
 	done
 	return 1
 }
+health() {
+	local deadline=$((SECONDS + WAIT)) u state status healthy
+	while :; do
+		healthy=1
+		for u in "${UNITS[@]}"; do
+			state=$(systemctl --user show -p ActiveState --value "$u")
+			case $state in
+				active) ;;
+				failed) summary="unit.$u=$state"; return 1 ;;
+				*) healthy=0 ;;
+			esac
+		done
+		status=$(GAJAEWAY_HOME="$STATE_DIR" "$HOME_DIR/bin/gajaeway" status 2>&1)
+		summary=$(printf '%s' "$status" | jq -c '{ready: .readiness.ready, schemaVersion, clients: [.clients[]?.name]}' 2>/dev/null)
+		if ((healthy)) && [[ -n $summary && $(printf '%s' "$status" | jq -r '.readiness.ready') == true ]]; then
+			log "status $summary"
+			return 0
+		fi
+		if ((SECONDS >= deadline)); then
+			summary=${summary:-unreadable}
+			return 1
+		fi
+		sleep 2
+	done
+}
 
 [[ -n $BUN ]] || abort "bun-missing"
 [[ -f $ARTIFACT/BACKUP_TS ]] || abort "backup-ts-missing"
@@ -88,7 +113,7 @@ if [[ -f $ARTIFACT/swap.manifest ]]; then
 else
 	INSTALLED=()
 fi
-REQUIRED=(gajaeway gajaeway-gateway "${INSTALLED[@]}")
+mapfile -t REQUIRED < <(printf '%s\n' gajaeway gajaeway-gateway "${INSTALLED[@]}" | awk '!seen[$0]++')
 for f in "${REQUIRED[@]}"; do
 	[[ -e $HOME_DIR/bin/$f.prev-$PREVIOUS-$TS ]] || abort "previous-file-missing bin/$f.prev-$PREVIOUS-$TS"
 done
@@ -135,17 +160,11 @@ for u in "${UNITS[@]}"; do
 	systemctl --user start "$u" || abort "start $u"
 	log "started $u"
 done
-log "waiting ${WAIT}s"
-sleep "$WAIT"
-for u in "${UNITS[@]}"; do
-	state=$(systemctl --user show -p ActiveState --value "$u")
-	[[ $state == active ]] || abort "unit-$u state=$state"
-done
-status=$(GAJAEWAY_HOME="$STATE_DIR" "$HOME_DIR/bin/gajaeway" status 2>&1)
-summary=$(printf '%s' "$status" | jq -c '{ready: .readiness.ready, schemaVersion, clients: [.clients[]?.name]}' 2>/dev/null)
-[[ -n $summary ]] || abort "status-unreadable $(printf '%s' "$status" | head -c 300)"
-log "status $summary"
-[[ $(printf '%s' "$status" | jq -r '.readiness.ready') == true ]] || abort "not-ready $summary"
+log "waiting up to ${WAIT}s"
+if ! health; then
+	log "RESULT UNHEALTHY previous=$PREVIOUS state=$summary"
+	exit 1
+fi
 log "gateway_sha=$(sha256sum "$HOME_DIR/bin/gajaeway-gateway" | cut -d' ' -f1)"
 log "RECONCILE rows written after the snapshot are missing; the migrated copy is $FAILED_DB. Re-drive lanes, assignments, deliveries and approvals created after the snapshot, and re-check the panes they named."
 log "RESULT OK previous=$PREVIOUS db=$preswap"

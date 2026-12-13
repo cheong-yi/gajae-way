@@ -74,6 +74,31 @@ inactive() {
 	done
 	return 1
 }
+health() {
+	local deadline=$((SECONDS + WAIT)) u state status healthy
+	while :; do
+		healthy=1
+		for u in "${UNITS[@]}"; do
+			state=$(systemctl --user show -p ActiveState --value "$u")
+			case $state in
+				active) ;;
+				failed) summary="unit.$u=$state"; return 1 ;;
+				*) healthy=0 ;;
+			esac
+		done
+		status=$(GAJAEWAY_HOME="$STATE_DIR" "$HOME_DIR/bin/gajaeway" status 2>&1)
+		summary=$(printf '%s' "$status" | jq -c '{ready: .readiness.ready, schemaVersion, clients: [.clients[]?.name]}' 2>/dev/null)
+		if ((healthy)) && [[ -n $summary && $(printf '%s' "$status" | jq -r '.readiness.ready') == true ]]; then
+			log "status $summary"
+			return 0
+		fi
+		if ((SECONDS >= deadline)); then
+			summary=${summary:-unreadable}
+			return 1
+		fi
+		sleep 2
+	done
+}
 
 [[ -n $BUN ]] || abort "bun-missing"
 [[ -d $RELEASE/bin ]] || abort "release-bin-missing $RELEASE/bin"
@@ -123,27 +148,8 @@ for u in "${UNITS[@]}"; do
 	systemctl --user start "$u" || break
 	log "started $u"
 done
-log "waiting ${WAIT}s"
-sleep "$WAIT"
-healthy=1
-for u in "${UNITS[@]}"; do
-	state=$(systemctl --user show -p ActiveState --value "$u")
-	[[ $state == active ]] || {
-		log "FAIL unit.$u state=$state"
-		healthy=0
-	}
-done
-status=$(GAJAEWAY_HOME="$STATE_DIR" "$HOME_DIR/bin/gajaeway" status 2>&1)
-summary=$(printf '%s' "$status" | jq -c '{ready: .readiness.ready, schemaVersion, clients: [.clients[]?.name]}' 2>/dev/null)
-if [[ -n $summary ]]; then
-	log "status $summary"
-	[[ $(printf '%s' "$status" | jq -r '.readiness.ready') == true ]] || healthy=0
-else
-	log "FAIL status unreadable: $(printf '%s' "$status" | head -c 300)"
-	healthy=0
-fi
-
-if ((healthy == 0)); then
+log "waiting up to ${WAIT}s"
+if ! health; then
 	log "health failed; running $HERE/prod-swap-rollback.sh"
 	RESULT=$R "$HERE/prod-swap-rollback.sh" \
 		--home "$HOME_DIR" --state "$STATE_DIR" --artifact "$ARTIFACT" \
