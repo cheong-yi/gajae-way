@@ -22,10 +22,11 @@ Steps:
 - **Skip record.** Start a lane whose startup model equals the executor model and level (`--model <executor>:<level>`). The first edit after a successful `todo_write` writes one custom entry `{"customType":"lane_model_switch_skip","data":{"reason":"same_model_and_level",...}}` and no `model_change`.
 - **Evidence.** `live-evidence.sh --since SINCE` checks the switch shape for the on lane. It exits 4 when the lane was started with `--cwd` instead of `--repo`, because it expects a `wt-` public end, and the four-part NUDGES order needs a continue nudge the model may never need. Read those two lines by hand.
 
-## Observed on the build of `bed828101` (2026-12-13)
+## Observed on the build of `96453a942` (2026-12-13)
 
-- Off lane `nopw-nopw-20261213T051624Z`, run `nopw-20261213T051624Z`: zero nudges, zero switch markers, zero skip entries, `prewalk: false`.
-- On lane `pw2-pw2-20261213T052752Z`, run `pw2-20261213T052752Z`: one `prewalk-plan`, one `model_change` reason `lane_model_switch opencode-go/deepseek-v4.1-flash:high` with `thinkingLevel "high"`. `live-evidence.sh` printed PASS model_change, PASS thinking level, PASS first edit on the planning model (zero edits on the executor afterwards), then exit 4 on the public end only.
-- Skip lane `skip2-skip2-20261213T052252Z`, run `skip2-20261213T052252Z`: `lane_model_switch_skip` with reason `same_model_and_level`, detail `opencode-go/deepseek-v4.1-flash:high`, no checklist and no `model_change`.
-- The earlier off-lane attempt at 05:10 UTC (`nopw-nopw-20261213T051033Z`) never admitted: `session.create` failed with `Model profile "gajaeway" requires credentials for: anthropic`, so it proves nothing about prewalk.
-- The off lane's own `work jobs` row was not captured in that pass; the re-drive on the next build records it.
+- Off lane `off2-off2-20261213T061903Z`, run `off2-20261213T061903Z`: zero nudges, zero switch markers, zero skip entries, `prewalk: false`, and its own row in `work jobs` printed `prewalk=off`.
+- On lane `on2-on2-20261213T061927Z`, run `on2-20261213T061927Z`: one `prewalk-plan`, one `model_change` reason `lane_model_switch opencode-go/deepseek-v4.1-flash:high` with `thinkingLevel "high"`. `live-evidence.sh` printed PASS model_change, PASS thinking level, PASS first edit on the planning model (zero edits on the executor afterwards), then exit 4 on the public end only.
+- Skip lane `skip3-skip3-20261213T062128Z`, run `skip3-20261213T062128Z`: `lane_model_switch_skip` with reason `same_model_and_level`, detail `opencode-go/deepseek-v4.1-flash:high`, no checklist and no `model_change`; `work jobs` printed `prewalk=on`.
+- The installed CLI exited 2 on `--prewalk --no-prewalk` and on `work run --prewalk`.
+- The rollback rewrite, the pre-job crash and the jobs fallback are unit-level: `work-lane.test.ts` (`a rolled-back binary's lane rewrite keeps the stored prewalk choice`, `a crash after the stored prewalk choice but before the job keeps it on retry`) and `server.test.ts` (`work.jobs pages newest-first ...`, which seeds a record whose choice was erased and expects the durable key).
+- The anthropic OAuth credential on this home is expired, so every lane started with an explicit `--model`. The 05:10 UTC attempt on the previous build (`nopw-nopw-20261213T051033Z`) never admitted for that reason and proves nothing about prewalk.
