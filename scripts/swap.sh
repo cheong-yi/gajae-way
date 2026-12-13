@@ -217,9 +217,11 @@ if [[ -n $GJC ]]; then
 	fi
 	mkdir -p "$STATE/gjc" || fail gjc-home
 	mv "$GJC" "$STATE/gjc/$PIN" || fail "install-gjc $PIN"
+	# Record the link's prior state even when it already names the pin: the
+	# rollback must put the same link back, not remove it.
 	current=$(readlink "$STATE/gjc/current" 2>/dev/null || true)
+	[[ -n $current ]] && { printf '%s\n' "$current" >"$B/current.prev" || fail current-prev; }
 	if [[ $current != "$PIN" ]]; then
-		[[ -n $current ]] && { printf '%s\n' "$current" >"$B/current.prev" || fail current-prev; }
 		ln -sfn "$PIN" "$STATE/gjc/.current.swap" && mv -T "$STATE/gjc/.current.swap" "$STATE/gjc/current" ||
 			fail "flip-gjc $PIN"
 	fi

@@ -99,7 +99,14 @@ interface Home {
 }
 
 function makeHome(
-	options: { releaseReady?: string; jobs?: string; coLocated?: boolean; prefix?: boolean; sticky?: boolean } = {},
+	options: {
+		releaseReady?: string;
+		jobs?: string;
+		coLocated?: boolean;
+		prefix?: boolean;
+		sticky?: boolean;
+		current?: string;
+	} = {},
 ): Home {
 	const root = mkdtempSync(join(tmpdir(), "swap-test-"));
 	const state = options.coLocated ? join(root, "home") : join(root, "state");
@@ -118,7 +125,7 @@ function makeHome(
 	writeFileSync(join(state, "gateway.db"), "live-db-after-swap\n");
 	if (options.prefix !== false) {
 		writeFileSync(join(state, "gjc", "0.22.0", "marker"), "old-gjc\n");
-		symlinkSync("0.21.1", join(state, "gjc", "current"));
+		symlinkSync(options.current ?? "0.21.1", join(state, "gjc", "current"));
 	}
 	writeFileSync(join(stage, "marker"), "new-gjc\n");
 
@@ -200,7 +207,8 @@ describe("swap.sh", () => {
 	});
 
 	test("failed health restores the old binaries, database, prefix and current link", () => {
-		const h = makeHome({ releaseReady: "false" });
+		// The link already names the pin, so the swap must restore it rather than remove it.
+		const h = makeHome({ releaseReady: "false", current: "0.22.0" });
 		const result = swap(h, ["--gjc", h.stage]);
 		if (result.exitCode !== 1) console.log("DBG3", output(result));
 		expect(result.exitCode).toBe(1);
@@ -209,7 +217,7 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
 		expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("old-discord\n");
 		expect(readFileSync(join(h.state, "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
-		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.21.1");
+		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.22.0");
 		expect(readdirSync(join(backupDir(h), "gjc")).some((name) => name.startsWith("failed-0.22.0-"))).toBe(true);
 		const restoredFrom = readFileSync(join(h.bin, ".restored"), "utf8").trim();
 		expect(restoredFrom).toBe(join(h.state, "backups", restoredFrom.split("/").pop() ?? ""));
