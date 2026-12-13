@@ -57,7 +57,7 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 B=$H/backups/swap-$STAMP
 R=$B/swap.log
 
-log() { echo "$(date -u +%FT%TZ) swap: $*" | tee -a "$R"; }
+log() { echo "$(date -u +%FT%TZ) swap: $*" | tee -a "$R" 2>/dev/null || true; }
 refuse() {
 	log "RESULT REFUSED reason=$*"
 	exit 2
@@ -67,8 +67,6 @@ refuse() {
 RELEASE=$(realpath -m -- "$RELEASE")
 [[ -d $RELEASE ]] || refuse "release-missing $RELEASE"
 [[ -x $CLI ]] || refuse "cli-missing $CLI"
-mkdir -p "$B/bin" || refuse "backup-dir $B"
-: >"$R"
 
 PIN=$(jq -r '.gjc.version // empty' "$RELEASE/package.json" 2>/dev/null)
 if [[ -n $GJC ]]; then
@@ -97,6 +95,8 @@ parked=$(awk '$2=="awaiting_operator"||$2=="stalled" { if (match($0, / session=[
 [[ -z $parked ]] || log "parked lanes are not running: ${parked//$'\n'/ }"
 
 # 2. Restore point from the running gateway.
+mkdir -p "$B/bin" || refuse "backup-dir $B"
+: >"$R"
 BACKUP=$H/backups/swap-$STAMP.db
 GAJAEWAY_HOME=$H "$CLI" ops backup "$BACKUP" >>"$R" 2>&1 || refuse "ops-backup-failed"
 log "backup $BACKUP"
