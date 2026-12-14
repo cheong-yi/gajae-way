@@ -84,7 +84,13 @@ function fakeMv(dir: string): void {
 		path,
 		`#!/usr/bin/env bash
 set -u
-[[ -n "\${FAIL_MV_SOURCE:-}" && "\${1:-}" == "$FAIL_MV_SOURCE" ]] && { echo "injected mv failure" >&2; exit 1; }
+if [[ -n "\${FAIL_MV_SOURCE:-}" && "\${1:-}" == "$FAIL_MV_SOURCE" ]]; then
+  if [[ -n "\${BREAK_PRIOR:-}" ]]; then
+    for f in "$SWAP_STATE"/backups/swap-*/prior; do [ -e "$f" ] && chmod 000 "$f"; done
+  fi
+  echo "injected mv failure" >&2
+  exit 1
+fi
 if [[ -n "\${BREAK_APPEND_SOURCE:-}" && "\${1:-}" == "$BREAK_APPEND_SOURCE" ]]; then
   for f in "$SWAP_STATE"/backups/swap-*/moved.txt; do [ -e "$f" ] && chmod 000 "$f"; done
 fi
@@ -115,6 +121,7 @@ interface Home {
 	state: string;
 	release: string;
 	stage: string;
+	units: string;
 	env: Record<string, string>;
 }
 
@@ -170,6 +177,7 @@ function makeHome(
 		state,
 		release,
 		stage,
+		units: unitState,
 		env: {
 			FAKE_UNIT_STATE: unitState,
 			SWAP_STATE: state,
@@ -282,6 +290,51 @@ describe("swap.sh", () => {
 		expect(text).toContain("manual: stop");
 		expect(text).not.toContain("gjc");
 	}, 30_000);
+
+	test("a symlinked bin entry is refused before any stop", () => {
+		const h = makeHome();
+		rmSync(join(h.bin, "gajaeway-admin"));
+		symlinkSync("/bin/true", join(h.bin, "gajaeway-admin"));
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("bin-not-regular");
+		expect(readFileSync(join(h.state, "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+	});
+
+	test("a non-directory at the pin is refused before any stop", () => {
+		const h = makeHome();
+		rmSync(join(h.state, "gjc", "0.22.0"), { recursive: true });
+		writeFileSync(join(h.state, "gjc", "0.22.0"), "not a directory\n");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("gjc-not-directory");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+	});
+
+	test("a current link that cannot be recorded is refused", () => {
+		for (const target of ["-", "a\nb"]) {
+			const h = makeHome();
+			rmSync(join(h.state, "gjc", "current"));
+			symlinkSync(target, join(h.state, "gjc", "current"));
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(2);
+			expect(output(result)).toContain("current-bad-target");
+			expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+		}
+	});
+
+	test("an unreadable prior record during rollback prints no removal steps", () => {
+		const h = makeHome();
+		h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway");
+		h.env.BREAK_PRIOR = "1";
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(3);
+		const text = output(result);
+		expect(text).toContain("RESULT ROLLBACK_FAILED");
+		expect(text).toContain("inspect");
+		expect(text).not.toContain("remove");
+	});
 
 	test("refuses while a lane is running and touches nothing", () => {
 		const h = makeHome({ jobs: "spot run\nalpha running session=abc accepted=x op=- prewalk=on last=- head=- /w\n" });

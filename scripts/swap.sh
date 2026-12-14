@@ -119,18 +119,19 @@ read_prior() {
 # Lists only work that may still be in the failed state: a binary-only swap
 # never mentions the gjc pin or the current link.
 manual() {
-	read_prior
 	log "manual: stop ${UNITS[*]}"
-	log "manual: move each file in $B/bin back to $BIN"
-	if [[ -n $GJC ]] && { [[ -e $B/gjc/$PIN ]] || [[ $PRIOR_GJC == 0 && -e $STATE/gjc/$PIN ]] || [[ $PRIOR_CURRENT != "-" && $(readlink "$STATE/gjc/current" 2>/dev/null) != "$PRIOR_CURRENT" ]]; }; then
+	if ! read_prior; then
+		log "manual: inspect $B and the prior record $PRIOR by hand"
+	else
+		log "manual: move each file in $B/bin back to $BIN"
 		if [[ -e $B/gjc/$PIN ]]; then
 			log "manual: move $STATE/gjc/$PIN aside and move $B/gjc/$PIN back"
 		elif [[ $PRIOR_GJC == 0 && -e $STATE/gjc/$PIN ]]; then
 			log "manual: remove $STATE/gjc/$PIN (none existed before the swap)"
 		fi
 		if [[ $PRIOR_CURRENT == "-" ]]; then
-			log "manual: remove $STATE/gjc/current (none existed before the swap)"
-		else
+			[[ -L $STATE/gjc/current ]] && log "manual: remove $STATE/gjc/current (none existed before the swap)"
+		elif [[ $(readlink "$STATE/gjc/current" 2>/dev/null) != "$PRIOR_CURRENT" ]]; then
 			log "manual: point $STATE/gjc/current at $PRIOR_CURRENT"
 		fi
 	fi
@@ -199,7 +200,7 @@ for name in gajaeway gajaeway-gateway gajaeway-discord gajaeway-admin package.js
 	[[ -f $RELEASE/$name ]] || refuse "release-file-missing $name"
 	dest=$name
 	[[ $name == gajaeway-gateway ]] && dest=$GW
-	[[ -e $BIN/$dest ]] || refuse "bin-missing $BIN/$dest"
+	[[ -f $BIN/$dest && ! -L $BIN/$dest ]] || refuse "bin-not-regular $BIN/$dest"
 	FILES+=("$RELEASE/$name")
 	DESTS+=("$dest")
 done
@@ -207,12 +208,26 @@ while IFS= read -r name; do
 	dest=$name
 	[[ $name == gajaeway-gateway ]] && dest=$GW
 	case $name in gajaeway | gajaeway-gateway | gajaeway-discord | gajaeway-admin | package.json) continue ;; esac
-	[[ -f $RELEASE/$name && -e $BIN/$dest ]] && FILES+=("$RELEASE/$name") && DESTS+=("$dest")
+	if [[ -f $RELEASE/$name && -e $BIN/$dest ]]; then
+		[[ -f $BIN/$dest && ! -L $BIN/$dest ]] || refuse "bin-not-regular $BIN/$dest"
+		FILES+=("$RELEASE/$name")
+		DESTS+=("$dest")
+	fi
 done < <(cd "$RELEASE" && find . -maxdepth 1 -type f -printf '%f\n' | sort)
 if [[ -n $GJC ]]; then
 	[[ -n $PIN ]] || refuse "release-pin-missing $RELEASE/package.json"
 	GJC=$(realpath -m -- "$GJC")
 	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
+	# Only the shapes this swap knows how to move: a directory or nothing at the
+	# pin, and a symlink with a recordable target (or nothing) at current.
+	[[ -d $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN || ! -e $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN ]] ||
+		refuse "gjc-not-directory $STATE/gjc/$PIN"
+	if [[ -L $STATE/gjc/current ]]; then
+		[[ $(readlink "$STATE/gjc/current") != "-" && $(readlink "$STATE/gjc/current") != *$'\n'* ]] ||
+			refuse "current-bad-target $STATE/gjc/current"
+	elif [[ -e $STATE/gjc/current ]]; then
+		refuse "current-not-symlink $STATE/gjc/current"
+	fi
 fi
 
 # 2. No lane may be running. A job is running while its state is running and it
@@ -243,11 +258,11 @@ log "backup $BACKUP"
 # 4. Record the prior state in one checked write, before any unit stops, so the
 # rollback never has to guess whether a missing marker means "did not exist".
 current=$(readlink "$STATE/gjc/current" 2>/dev/null || true)
-{
-	for dest in "${DESTS[@]}"; do printf 'bin %s\n' "$dest"; done
-	[[ -d $STATE/gjc/$PIN ]] && printf 'gjc 1\n' || printf 'gjc 0\n'
-	printf 'current %s\n' "${current:--}"
-} >"$PRIOR" || refuse "prior-record $PRIOR"
+prior=''
+for dest in "${DESTS[@]}"; do prior+="bin $dest"$'\n'; done
+[[ -d $STATE/gjc/$PIN ]] && prior+="gjc 1"$'\n' || prior+="gjc 0"$'\n'
+prior+="current ${current:--}"$'\n'
+printf '%s' "$prior" >"$PRIOR" || refuse "prior-record $PRIOR"
 
 # 5. From here every failure runs the rollback. Stop and prove stopped.
 for u in "${UNITS[@]}"; do systemctl --user stop "$u" || fail "stop $u"; done
