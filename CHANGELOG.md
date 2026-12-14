@@ -16,6 +16,29 @@
 - **gateway**: A lane report now records the child attempt it came from in `lane_reports.source_op_ref`, apart from its event identity. A FirstMate release validates that attempt, so a parent that consumed a nested child's checks conclusion or retirement report can be released. Schema 49 adds the column and fills it for an attempt's own outcome report. A checks or retirement report written before schema 49 names no attempt and keeps holding its parent's release.
 - **gateway**: Retiring a lane that sits past `work.idleRetireMs` while parked for its operator (`awaiting_operator` or `stalled`) now ends the job `aborted` with the reason, frees the slot, and sends the parent one report naming the worktree, branch and head. The worktree, branch and assignment are kept. `work retire <name>` keeps the worktree of a bound parked lane too, and an unbound parked obligation is ended by `work dispose` with a decision key rather than by a generic retire. The report goes to the parent that started the lane even when the lane parked on a continuation, names the checkout's real HEAD, and records `parent report undeliverable` on the job when a parent lane cannot take it. A FirstMate parent that consumed a child's retirement report can be released. FirstMate-mapped lanes keep their owner path.
 - **merge**: Adopt the upstream fixes that do the same job as this fork's: the dead-session sweep probe queue budget (#928), the Discord MEDIA upload hint (#923), failed-turn reauthoring (#910, #918), and the session.create rotation hold (#909). FirstMate is now one migration at schema 46, after upstream schema 44 and 45. Schema 47 and 48 keep the `images_json` and `session.close_if_idle` object checks, schema 49 adds `source_op_ref`, and schema 50 rebuilds `lane_jobs` and `conversation_context` on a database that recorded 44 or 45 under the fork's earlier layout.
+- **merge**: Merge upstream 0.5.4 with #960 and #961. `gajaeway ops cycle --wait SECONDS` (#960) is upstream's; the fork had no post-restart cycle wait of its own, and `scripts/swap.sh` does not call `ops cycle`, so it is unchanged. The CLI usage keeps `setup [--owner ID] [--discord-app-id ID]`, which `setup.ts` parses, instead of #960's `[--owner ID|--owner ID]`.
+
+## [0.5.4] - 2026-12-13
+
+### Features
+- **work**: `gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]` (and the `work.dispose` RPC) records an audited terminal disposition for an unbound `awaiting_operator` lane with a settled attempt. It is accounting, not task success or report delivery, and never closes a session; an identical retry returns the original disposition. Migrates the database to schema 44 (#941, #944)
+- **monitors**: An importable producer recipe for change-driven webhooks (`scripts/change-driven-monitor.ts`): it skips a run only on complete trusted proof that nothing changed since a verified processed checkpoint, and records every skip (#940, #948)
+
+### Fixes
+- **gateway**: Reclaim free database pages with incremental vacuum (one-time `VACUUM` on first open, then bounded steps while more than 25% of pages are free), report page and freelist counts in the census, and keep context row ids stable through it, which migrates the database to schema 45; routine retention progress is logged at info level (#678, #680)
+- **gateway**: Once an origin's poisoned-create rotation budget is spent, hold `session.create` (`session_create_held`) instead of sending a new create on every retry (#909)
+- **gateway**: Judge the broker heartbeat by its observed advance on the monotonic clock, so a stepping wall clock no longer makes a healthy broker look stale (#912, #913)
+- **gateway**: Give the dead-session sweep probe its own pool queue budget, so a busy gjc command pool no longer times the probe out before it runs, and keep sweeps from overlapping (#928)
+- **gateway**: Tell Discord sessions which directories the adapter uploads `MEDIA:` files from; the adapter reports its `mediaDirectories` in the hello (#731, #923)
+- **monitors**: Opt-in `Idempotency-Key` for webhooks with a durable admission receipt: a duplicate returns the original event, a changed payload answers 409, and `GET` on the same route reads the receipt (#947, #952)
+- **monitors**: After a binding moved, author a failed turn again only when every member of the original batch has durable no-send evidence for the old session and operation (#910, #918)
+- **monitors**: Validate a cron schedule on write, and skip an invalid stored monitor at start instead of exiting (#724, #726)
+- **memory**: Capture up to 16,000 code points of user and reply text in the daily log and mark any cut with `[cut: N more characters]` (#906)
+- **cli**: `gajaeway work retire <name>` exits 1 when the retirement is refused (#666, #954)
+
+### Docs
+- **monitors**: Evaluate the safety and resident cost of reclaiming idle monitor hosts (#953)
+
 ## [0.5.3] - 2026-11-29
 
 ### Fixes
