@@ -45,7 +45,18 @@ else
 	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) stamp=${recorded:-missing} patch+policy=${expected:-missing} ($PATCH, $POLICY)"
 fi
 
-# 3. The deployed gateway binary carries the flag and the env names it forwards;
+# 3. The installed policy module points the executor guidance import at a real file
+#    in the prefix. The host copies extensions into a temp directory, so a path
+#    relative to the module breaks and the checklist silently ships without them.
+INSTALLED_POLICY=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/sdk/gajaeway-lane.ts
+adapters=$(sed -n 's/^const RUNTIME_ADAPTERS = "\(.*\)";$/\1/p' "$INSTALLED_POLICY" 2>/dev/null)
+if [[ -n $adapters && -f $adapters ]]; then
+	pass "installed policy imports guidance from $adapters"
+else
+	fail "installed policy does not name a readable guidance module ($INSTALLED_POLICY)"
+fi
+
+# 4. The deployed gateway binary carries the flag and the env names it forwards;
 #    the CLI binary carries the policy module it installs beside the pinned host.
 for needle in prewalk GAJAEWAY_LANE_POLICY; do
 	if grep -a -q -F -- "$needle" "$BINARY" 2>/dev/null; then
@@ -61,7 +72,7 @@ else
 	fail "$CLI_BINARY does not contain the lane policy module"
 fi
 
-# 4. The running gateway daemon for this home is that binary. The broker for the
+# 5. The running gateway daemon for this home is that binary. The broker for the
 #    same home runs bin/gajaeway-gateway; only the daemon serves work lanes.
 daemons=()
 for proc in /proc/[0-9]*; do
