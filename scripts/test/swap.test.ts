@@ -74,6 +74,26 @@ esac
 	writeFileSync(join(path, "..", ".jobs"), jobs);
 }
 
+/**
+ * A fake `mv`: fails for `FAIL_MV_SOURCE`, and can make the moved-file manifest
+ * unwritable before a chosen move so the append after it fails.
+ */
+function fakeMv(dir: string): void {
+	const path = join(dir, "mv");
+	writeFileSync(
+		path,
+		`#!/usr/bin/env bash
+set -u
+[[ -n "\${FAIL_MV_SOURCE:-}" && "\${1:-}" == "$FAIL_MV_SOURCE" ]] && { echo "injected mv failure" >&2; exit 1; }
+if [[ -n "\${BREAK_APPEND_SOURCE:-}" && "\${1:-}" == "$BREAK_APPEND_SOURCE" ]]; then
+  for f in "$SWAP_STATE"/backups/swap-*/moved.txt; do [ -e "$f" ] && chmod 000 "$f"; done
+fi
+exec /bin/mv "$@"
+`,
+	);
+	chmodSync(path, 0o755);
+}
+
 /** A fake gateway: `restore <backup>` records the call and installs the backup. */
 function fakeGateway(path: string): void {
 	writeFileSync(
@@ -83,7 +103,7 @@ set -u
 here=$(dirname "$0")
 [[ $1 == restore ]] || exit 1
 echo "$2" >"$here/.restored"
-cp "$2" "$here/../gateway.db"
+cp "$2" "$GAJAEWAY_HOME/gateway.db"
 `,
 	);
 	chmodSync(path, 0o755);
@@ -110,7 +130,7 @@ function makeHome(
 ): Home {
 	const root = mkdtempSync(join(tmpdir(), "swap-test-"));
 	const state = options.coLocated ? join(root, "home") : join(root, "state");
-	const bin = join(state, "bin");
+	const bin = options.coLocated ? join(state, "bin") : join(root, "bin");
 	const release = join(root, "release");
 	const stage = join(root, "stage");
 	const dirs = [bin, release, stage, join(state, "backups"), join(root, "fakes")];
@@ -121,6 +141,7 @@ function makeHome(
 	fakeGateway(join(bin, "gajaeway-gateway"));
 	writeFileSync(join(bin, "gajaeway-admin"), "old-admin\n");
 	writeFileSync(join(bin, "gajaeway-discord"), "old-discord\n");
+	writeFileSync(join(bin, "gajaeway-slack"), "old-slack\n");
 	writeFileSync(join(bin, "package.json"), '{"name":"old"}\n');
 	writeFileSync(join(state, "gateway.db"), "live-db-after-swap\n");
 	if (options.prefix !== false) {
@@ -133,9 +154,11 @@ function makeHome(
 	fakeGateway(join(release, "gajaeway-gateway"));
 	writeFileSync(join(release, "gajaeway-admin"), "new-admin\n");
 	writeFileSync(join(release, "gajaeway-discord"), "new-discord\n");
+	writeFileSync(join(release, "gajaeway-slack"), "new-slack\n");
 	writeFileSync(join(release, "package.json"), '{"gjc":{"version":"0.22.0"}}\n');
 
 	fakeSystemctl(join(root, "fakes"));
+	fakeMv(join(root, "fakes"));
 	const unitState = join(root, "units");
 	writeFileSync(
 		unitState,
@@ -149,6 +172,7 @@ function makeHome(
 		stage,
 		env: {
 			FAKE_UNIT_STATE: unitState,
+			SWAP_STATE: state,
 			FAKE_STICKY: options.sticky ? join(root, "sticky") : "",
 			PATH: `${join(root, "fakes")}:${process.env.PATH ?? ""}`,
 			// An inherited socket would redirect every CLI call unless the script wins.
@@ -223,6 +247,41 @@ describe("swap.sh", () => {
 		expect(restoredFrom).toBe(join(h.state, "backups", restoredFrom.split("/").pop() ?? ""));
 		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
 	});
+
+	test("a failed binary move before any gjc work leaves the prefix and link alone", () => {
+		const h = makeHome();
+		h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(1);
+		expect(output(result)).toContain("RESULT ROLLED_BACK");
+		expect(readFileSync(join(h.state, "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.21.1");
+		expect(readFileSync(join(h.bin, "gajaeway"), "utf8")).toContain("status");
+	});
+
+	test("moved binaries come back from the backup dir after a later move fails", () => {
+		const h = makeHome();
+		// The old manifest append breaks, then a later move fails: no append log survives
+		// to tell the rollback what moved, so it must read the backup directory.
+		h.env.BREAK_APPEND_SOURCE = join(h.bin, "gajaeway-discord");
+		h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway-admin");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(1);
+		expect(output(result)).toContain("RESULT ROLLED_BACK");
+		expect(readFileSync(join(h.bin, "gajaeway"), "utf8")).toContain("status");
+		expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("old-discord\n");
+		expect(readdirSync(join(backupDir(h), "bin"))).toHaveLength(0);
+	});
+
+	test("a binary-only rollback failure never tells the operator to remove the gjc pin", () => {
+		const h = makeHome({ releaseReady: "false", sticky: true });
+		const result = swap(h, []);
+		expect(result.exitCode).toBe(3);
+		const text = output(result);
+		expect(text).toContain("RESULT ROLLBACK_FAILED");
+		expect(text).toContain("manual: stop");
+		expect(text).not.toContain("gjc");
+	}, 30_000);
 
 	test("refuses while a lane is running and touches nothing", () => {
 		const h = makeHome({ jobs: "spot run\nalpha running session=abc accepted=x op=- prewalk=on last=- head=- /w\n" });

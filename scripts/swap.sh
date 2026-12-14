@@ -64,7 +64,7 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 B=$STATE/backups/swap-$STAMP
 R=$B/swap.log
 BACKUP=$STATE/backups/swap-$STAMP.db
-MANIFEST=$B/moved.txt
+PRIOR=$B/prior
 S=
 
 nex() { env GAJAEWAY_HOME="$STATE" GAJAEWAY_SOCKET="$STATE/gateway.sock" "$@"; }
@@ -104,9 +104,42 @@ health() {
 		sleep 2
 	done
 }
+read_prior() {
+	PRIOR_BINS=() PRIOR_GJC=0 PRIOR_CURRENT=-
+	[[ -r $PRIOR ]] || return 1
+	local kind name
+	while read -r kind name; do
+		case $kind in
+			bin) PRIOR_BINS+=("$name") ;;
+			gjc) PRIOR_GJC=$name ;;
+			current) PRIOR_CURRENT=$name ;;
+		esac
+	done <"$PRIOR"
+}
+# Lists only work that may still be in the failed state: a binary-only swap
+# never mentions the gjc pin or the current link.
+manual() {
+	read_prior
+	log "manual: stop ${UNITS[*]}"
+	log "manual: move each file in $B/bin back to $BIN"
+	if [[ -n $GJC ]] && { [[ -e $B/gjc/$PIN ]] || [[ $PRIOR_GJC == 0 && -e $STATE/gjc/$PIN ]] || [[ $PRIOR_CURRENT != "-" && $(readlink "$STATE/gjc/current" 2>/dev/null) != "$PRIOR_CURRENT" ]]; }; then
+		if [[ -e $B/gjc/$PIN ]]; then
+			log "manual: move $STATE/gjc/$PIN aside and move $B/gjc/$PIN back"
+		elif [[ $PRIOR_GJC == 0 && -e $STATE/gjc/$PIN ]]; then
+			log "manual: remove $STATE/gjc/$PIN (none existed before the swap)"
+		fi
+		if [[ $PRIOR_CURRENT == "-" ]]; then
+			log "manual: remove $STATE/gjc/current (none existed before the swap)"
+		else
+			log "manual: point $STATE/gjc/current at $PRIOR_CURRENT"
+		fi
+	fi
+	log "manual: env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP"
+	log "manual: start ${UNITS[*]}"
+}
 rollback_failed() {
 	log "RESULT ROLLBACK_FAILED stage=$1 backup=$BACKUP moved=$B"
-	log "manual: stop ${UNITS[*]}; move $B/bin/<name> back to $BIN; if $B/gjc.prev exists move $B/gjc/$PIN to $STATE/gjc/$PIN, else remove $STATE/gjc/$PIN; restore $STATE/gjc/current from $B/current.prev or remove it; env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP; start ${UNITS[*]}"
+	manual
 	exit 3
 }
 rollback() {
@@ -114,21 +147,29 @@ rollback() {
 	log "rolling back reason=$reason status=${S:-unreadable}"
 	for u in "${UNITS[@]}"; do systemctl --user stop "$u" || rollback_failed "stop $u"; done
 	stopped || rollback_failed still-active
-	while IFS= read -r entry; do
-		mv -f "$B/bin/$entry" "$BIN/$entry" || rollback_failed "restore-bin $entry"
-	done <"$MANIFEST"
+	read_prior || rollback_failed prior-unreadable
+	for entry in "${PRIOR_BINS[@]}"; do
+		if [[ -e $B/bin/$entry ]]; then
+			mv -f "$B/bin/$entry" "$BIN/$entry" || rollback_failed "restore-bin $entry"
+		elif [[ ! -e $BIN/$entry ]]; then
+			rollback_failed "missing-bin $entry"
+		fi
+	done
 	if [[ -n $GJC ]]; then
-		if [[ -e $B/gjc.prev ]]; then
-			[[ -d $STATE/gjc/$PIN ]] && { mv "$STATE/gjc/$PIN" "$B/gjc/failed-$PIN-$STAMP" || rollback_failed move-failed-gjc; }
+		if [[ -e $B/gjc/$PIN ]]; then
+			# The live prefix was moved into the backup, so it comes back.
+			[[ -e $STATE/gjc/$PIN ]] && { mv "$STATE/gjc/$PIN" "$B/gjc/failed-$PIN-$STAMP" || rollback_failed move-failed-gjc; }
 			mv "$B/gjc/$PIN" "$STATE/gjc/$PIN" || rollback_failed "restore-gjc $PIN"
-		else
+		elif [[ $PRIOR_GJC == 1 && ! -e $STATE/gjc/$PIN ]]; then
+			rollback_failed "missing-gjc $PIN"
+		elif [[ $PRIOR_GJC == 0 && -e $STATE/gjc/$PIN ]]; then
 			rm -rf "$STATE/gjc/$PIN" || rollback_failed "remove-new-gjc $PIN"
 		fi
-		if [[ -e $B/current.prev ]]; then
-			ln -sfn "$(cat "$B/current.prev")" "$STATE/gjc/.current.rb" &&
+		if [[ $PRIOR_CURRENT == "-" ]]; then
+			[[ -L $STATE/gjc/current ]] && { rm -f "$STATE/gjc/current" || rollback_failed remove-current; }
+		elif [[ $(readlink "$STATE/gjc/current" 2>/dev/null) != "$PRIOR_CURRENT" ]]; then
+			ln -sfn "$PRIOR_CURRENT" "$STATE/gjc/.current.rb" &&
 				mv -T "$STATE/gjc/.current.rb" "$STATE/gjc/current" || rollback_failed restore-current
-		else
-			rm -f "$STATE/gjc/current" || rollback_failed remove-current
 		fi
 	fi
 	# A release may have migrated the schema; the previous binary refuses a
@@ -199,28 +240,31 @@ mkdir -p "$B/bin" || refuse "backup-dir $B"
 nex "$CLI" ops backup "$BACKUP" >>"$R" 2>&1 || refuse "ops-backup-failed"
 log "backup $BACKUP"
 
-# 4. From here every failure runs the rollback. Stop and prove stopped.
+# 4. Record the prior state in one checked write, before any unit stops, so the
+# rollback never has to guess whether a missing marker means "did not exist".
+current=$(readlink "$STATE/gjc/current" 2>/dev/null || true)
+{
+	for dest in "${DESTS[@]}"; do printf 'bin %s\n' "$dest"; done
+	[[ -d $STATE/gjc/$PIN ]] && printf 'gjc 1\n' || printf 'gjc 0\n'
+	printf 'current %s\n' "${current:--}"
+} >"$PRIOR" || refuse "prior-record $PRIOR"
+
+# 5. From here every failure runs the rollback. Stop and prove stopped.
 for u in "${UNITS[@]}"; do systemctl --user stop "$u" || fail "stop $u"; done
 stopped || fail still-active
 
-# 5. Move the previous binaries and prefix aside, then install.
-: >"$MANIFEST" || fail manifest
+# 6. Move the previous binaries and prefix aside, then install.
 for i in "${!DESTS[@]}"; do
+	[[ -e $BIN/${DESTS[i]} ]] || fail "bin-vanished ${DESTS[i]}"
 	mv "$BIN/${DESTS[i]}" "$B/bin/${DESTS[i]}" || fail "keep-bin ${DESTS[i]}"
-	printf '%s\n' "${DESTS[i]}" >>"$MANIFEST" || fail manifest
 done
 if [[ -n $GJC ]]; then
 	mkdir -p "$B/gjc" || fail gjc-dir
 	if [[ -d $STATE/gjc/$PIN ]]; then
 		mv "$STATE/gjc/$PIN" "$B/gjc/$PIN" || fail "keep-gjc $PIN"
-		: >"$B/gjc.prev" || fail gjc-prev
 	fi
 	mkdir -p "$STATE/gjc" || fail gjc-home
 	mv "$GJC" "$STATE/gjc/$PIN" || fail "install-gjc $PIN"
-	# Record the link's prior state even when it already names the pin: the
-	# rollback must put the same link back, not remove it.
-	current=$(readlink "$STATE/gjc/current" 2>/dev/null || true)
-	[[ -n $current ]] && { printf '%s\n' "$current" >"$B/current.prev" || fail current-prev; }
 	if [[ $current != "$PIN" ]]; then
 		ln -sfn "$PIN" "$STATE/gjc/.current.swap" && mv -T "$STATE/gjc/.current.swap" "$STATE/gjc/current" ||
 			fail "flip-gjc $PIN"
@@ -233,7 +277,7 @@ for i in "${!DESTS[@]}"; do
 done
 log "installed ${DESTS[*]}"
 
-# 6. Start, then poll the units and the gateway readiness.
+# 7. Start, then poll the units and the gateway readiness.
 for u in "${UNITS[@]}"; do systemctl --user start "$u" && log "started $u"; done
 
 health && { log "RESULT OK status=$S"; exit 0; }
