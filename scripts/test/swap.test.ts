@@ -313,7 +313,7 @@ describe("swap.sh", () => {
 	});
 
 	test("a current link that cannot be recorded is refused", () => {
-		for (const target of ["-", "a\nb"]) {
+		for (const target of ["-", "a\nb", "\n", " -", "0.22.0\n"]) {
 			const h = makeHome();
 			rmSync(join(h.state, "gjc", "current"));
 			symlinkSync(target, join(h.state, "gjc", "current"));
@@ -385,5 +385,19 @@ describe("swap.sh", () => {
 		expect(text).toContain("manual: stop");
 		expect(text).not.toContain("ROLLED_BACK");
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("new-admin\n");
+	}, 30_000);
+
+	test("a binary-only failed rollback never advises touching the gjc pin or current link", () => {
+		const h = makeHome({ releaseReady: "false", sticky: true });
+		rmSync(join(h.state, "gjc", "0.22.0"), { recursive: true });
+		writeFileSync(join(h.state, "gjc", "0.22.0"), "untouched file\n");
+		rmSync(join(h.state, "gjc", "current"));
+		symlinkSync("-", join(h.state, "gjc", "current"));
+		const result = swap(h, []);
+		expect(result.exitCode).toBe(3);
+		const text = output(result);
+		expect(text).toContain("RESULT ROLLBACK_FAILED");
+		expect(text).not.toMatch(/manual: (remove|point|move) [^\n]*gjc/);
+		expect(readFileSync(join(h.state, "gjc", "0.22.0"), "utf8")).toBe("untouched file\n");
 	}, 30_000);
 });

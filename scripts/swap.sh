@@ -32,7 +32,7 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
 BIN=/home/cheongnet/gajaeway/bin
 STATE=/home/cheongnet/gajaeway/state
-RELEASE= GJC= TEST=0 WAIT=60
+RELEASE= GJC= TEST=0 WAIT=60 CURRENT=-
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
@@ -124,6 +124,8 @@ manual() {
 		log "manual: inspect $B and the prior record $PRIOR by hand"
 	else
 		log "manual: move each file in $B/bin back to $BIN"
+	fi
+	if [[ -n $GJC ]] && read_prior; then
 		if [[ -e $B/gjc/$PIN ]]; then
 			log "manual: move $STATE/gjc/$PIN aside and move $B/gjc/$PIN back"
 		elif [[ $PRIOR_GJC == 0 && -e $STATE/gjc/$PIN ]]; then
@@ -223,8 +225,11 @@ if [[ -n $GJC ]]; then
 	[[ -d $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN || ! -e $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN ]] ||
 		refuse "gjc-not-directory $STATE/gjc/$PIN"
 	if [[ -L $STATE/gjc/current ]]; then
-		[[ $(readlink "$STATE/gjc/current") != "-" && $(readlink "$STATE/gjc/current") != *$'\n'* ]] ||
-			refuse "current-bad-target $STATE/gjc/current"
+		# Capture the exact target (a trailing x keeps trailing newlines) and allow
+		# only plain names the record can hold, so it never decodes as absence.
+		CURRENT=$(readlink "$STATE/gjc/current" && printf x) || refuse "current-bad-target $STATE/gjc/current"
+		CURRENT=${CURRENT%x} CURRENT=${CURRENT%$'\n'}
+		[[ $CURRENT =~ ^[A-Za-z0-9._+/][A-Za-z0-9._+/-]*$ ]] || refuse "current-bad-target $STATE/gjc/current"
 	elif [[ -e $STATE/gjc/current ]]; then
 		refuse "current-not-symlink $STATE/gjc/current"
 	fi
@@ -257,11 +262,10 @@ log "backup $BACKUP"
 
 # 4. Record the prior state in one checked write, before any unit stops, so the
 # rollback never has to guess whether a missing marker means "did not exist".
-current=$(readlink "$STATE/gjc/current" 2>/dev/null || true)
 prior=''
 for dest in "${DESTS[@]}"; do prior+="bin $dest"$'\n'; done
 [[ -d $STATE/gjc/$PIN ]] && prior+="gjc 1"$'\n' || prior+="gjc 0"$'\n'
-prior+="current ${current:--}"$'\n'
+prior+="current $CURRENT"$'\n'
 printf '%s' "$prior" >"$PRIOR" || refuse "prior-record $PRIOR"
 
 # 5. From here every failure runs the rollback. Stop and prove stopped.
@@ -280,7 +284,7 @@ if [[ -n $GJC ]]; then
 	fi
 	mkdir -p "$STATE/gjc" || fail gjc-home
 	mv "$GJC" "$STATE/gjc/$PIN" || fail "install-gjc $PIN"
-	if [[ $current != "$PIN" ]]; then
+	if [[ $CURRENT != "$PIN" ]]; then
 		ln -sfn "$PIN" "$STATE/gjc/.current.swap" && mv -T "$STATE/gjc/.current.swap" "$STATE/gjc/current" ||
 			fail "flip-gjc $PIN"
 	fi
