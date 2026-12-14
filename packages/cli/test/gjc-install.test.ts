@@ -1,9 +1,16 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import { type GjcInstallRunner, installPinnedGjc } from "../src/gjc-install";
+
+async function combinedDigest(): Promise<string> {
+	const patch = await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.22.0-lane-switch.patch"), "utf8");
+	const policy = await readFile(join(import.meta.dir, "../src/patches/gajae-code/gajaeway-lane.ts"), "utf8");
+	return createHash("sha256").update(`${patch}\0${policy}`).digest("hex");
+}
 
 async function home(): Promise<string> {
 	return await mkdtemp(join(tmpdir(), "gajaeway-gjc-install-"));
@@ -78,6 +85,23 @@ test("installPinnedGjc applies the 0.22.0 lane-switch patch after bun install an
 		expect(cwds[patchIndex]).toMatch(/\/\.staging-[^/]+$/);
 		const layout = homeLayout(directory);
 		expect(await readdir(join(layout.gjcPrefix, "0.22.0"))).not.toContain(".gjc-lane-switch.patch");
+		// The policy module the patched host loads sits beside the session host it was
+		// installed for, and the receipt covers the patch and the module together.
+		const policyPath = join(
+			layout.gjcPrefix,
+			"0.22.0",
+			"node_modules",
+			"@gajae-code",
+			"coding-agent",
+			"src",
+			"sdk",
+			"gajaeway-lane.ts",
+		);
+		expect(await readFile(policyPath, "utf8")).toBe(
+			await readFile(join(import.meta.dir, "../src/patches/gajae-code/gajaeway-lane.ts"), "utf8"),
+		);
+		const receipt = await readFile(join(layout.gjcPrefix, "0.22.0", ".lane-switch-patch.sha256"), "utf8");
+		expect(receipt).toBe(await combinedDigest());
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -101,6 +125,7 @@ test("the embedded 0.22.0 lane-switch patch applies to pristine sources with GNU
 			"agent-core/src/agent-loop.ts",
 			"agent-core/src/agent.ts",
 			"agent-core/src/types.ts",
+			"coding-agent/src/extensibility/extensions/types.ts",
 			"coding-agent/src/session/agent-session.ts",
 			"coding-agent/src/sdk/session.ts",
 		];
@@ -132,20 +157,29 @@ test("the embedded 0.22.0 lane-switch patch applies to pristine sources with GNU
 			join(directory, "node_modules", "@gajae-code", "coding-agent", "src", "session", "agent-session.ts"),
 			"utf8",
 		);
-		expect(session).toContain("installLaneModelSwitch({");
-		expect(session).toContain('process.env.GAJAEWAY_LANE_SWITCH === "1"');
+		// The policy moved out of the patch: the core keeps only the two loop hooks,
+		// the fixed module path, the bind seam and the marker metadata.
+		expect(session).not.toContain("installLaneModelSwitch");
+		expect(session).not.toContain("activateLaneModelSwitchTools");
+		expect(session).toContain('type: "gajaeway_lane_bind"');
+		expect(session).toContain('process.env.GAJAEWAY_LANE_POLICY !== "1"');
 		// The switch's marker, with the executor's thinking level, reaches the shared-session model_change.
-		expect(session).toContain("metadata: marker,");
 		expect(session).toContain('{ type: "model_change", model: selector, role: "default", metadata: options.metadata }');
 		expect(session).toContain("metadata?: { reason?: string; thinkingLevel?: string | null };");
-		// A prewalk lane activates todo_write before the SDK factory returns the session.
-		expect(session).toContain("await this.activateDiscoveredTools([...LANE_STARTUP_TOOLS]);");
 		const factory = await readFile(
 			join(directory, "node_modules", "@gajae-code", "coding-agent", "src", "sdk", "session.ts"),
 			"utf8",
 		);
-		expect(factory).toContain(
-			"await session.workflowGateToolRestoration;\n\t\tawait session.activateLaneModelSwitchTools();\n",
+		expect(factory).toContain('process.env.GAJAEWAY_LANE_POLICY === "1"');
+		expect(factory).toContain('path.join(import.meta.dir, "gajaeway-lane.ts")');
+		expect(factory).toContain("await session.workflowGateToolRestoration;\n\t\tawait session.bindLanePolicy();\n");
+		const loop = await readFile(
+			join(directory, "node_modules", "@gajae-code", "agent-core", "src", "agent-loop.ts"),
+			"utf8",
+		);
+		expect(loop).toContain("const liveModel = config.getModel?.();");
+		expect(loop).toContain(
+			"await config.onCompletedTurn({ message, toolResults, messages: currentContext.messages });",
 		);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -228,17 +262,19 @@ test("a failed isolated install leaves the active current link unchanged and rem
 	}
 });
 
-test("an existing unpatched pin is refused without patching it in place", async () => {
+test("an existing pin with a stale receipt is replaced, not reused", async () => {
 	const directory = await home();
 	const { runner, commands } = installRunner();
 	try {
 		const layout = homeLayout(directory);
 		await mkdir(join(layout.gjcPrefix, "0.22.0"), { recursive: true });
-		await expect(installPinnedGjc({ home: directory, version: "0.22.0", runner })).rejects.toThrow(
-			"lacks the required lane-switch patch",
+		await installPinnedGjc({ home: directory, version: "0.22.0", runner });
+		// The prefix is rebuilt from the current patch and policy bytes.
+		expect(commands.map((command) => command[0])).toEqual(["bun", "patch", expect.stringMatching(/gjc$/)]);
+		expect(await readFile(join(layout.gjcPrefix, "0.22.0", ".lane-switch-patch.sha256"), "utf8")).toBe(
+			await combinedDigest(),
 		);
-		expect(commands).toEqual([]);
-		expect(await readdir(join(layout.gjcPrefix, "0.22.0"))).toEqual([]);
+		expect(await readdir(join(layout.gjcPrefix, "0.22.0"))).toContain(".lane-switch-patch.sha256");
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -277,7 +313,10 @@ test("the gateway's GJC pin carries the only lane-switch patch, and installing t
 		gjc: { version: string };
 	};
 	const pin = manifest.gjc.version;
-	expect(await readdir(join(import.meta.dir, "../src/patches/gajae-code"))).toEqual([`${pin}-lane-switch.patch`]);
+	expect((await readdir(join(import.meta.dir, "../src/patches/gajae-code"))).sort()).toEqual([
+		`${pin}-lane-switch.patch`,
+		"gajaeway-lane.ts",
+	]);
 	const directory = await home();
 	const { runner, commands } = installRunner();
 	try {
