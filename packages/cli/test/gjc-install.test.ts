@@ -97,9 +97,22 @@ test("installPinnedGjc applies the 0.22.0 lane-switch patch after bun install an
 			"sdk",
 			"gajaeway-lane.ts",
 		);
-		expect(await readFile(policyPath, "utf8")).toBe(
-			await readFile(join(import.meta.dir, "../src/patches/gajae-code/gajaeway-lane.ts"), "utf8"),
+		const installedPolicy = await readFile(policyPath, "utf8");
+		const adaptersPath = join(
+			layout.gjcPrefix,
+			"0.22.0",
+			"node_modules",
+			"@gajae-code",
+			"coding-agent",
+			"src",
+			"extensibility",
+			"gjc-plugins",
+			"runtime-adapters.ts",
 		);
+		// The host copies extensions into a temp directory, so the guidance module is
+		// imported by an absolute path the installer substitutes.
+		expect(installedPolicy).toContain(`const RUNTIME_ADAPTERS = ${JSON.stringify(adaptersPath)};`);
+		expect(installedPolicy).not.toContain("__GAJAEWAY_RUNTIME_ADAPTERS__");
 		const receipt = await readFile(join(layout.gjcPrefix, "0.22.0", ".lane-switch-patch.sha256"), "utf8");
 		expect(receipt).toBe(await combinedDigest());
 	} finally {

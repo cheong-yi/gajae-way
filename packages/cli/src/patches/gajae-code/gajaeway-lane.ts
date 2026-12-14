@@ -15,6 +15,7 @@
  * Structural types only: this file is copied into the gjc package and executed by
  * gjc, and is also imported directly by `packages/cli/test/lane-extension.test.ts`.
  */
+import { pathToFileURL } from "node:url";
 
 export const PREWALK_PLAN = `STOP: In NEXT reply, before further exploration, write complete plan. Enough known; do not defer.
 
@@ -428,16 +429,22 @@ function digest(result: unknown, isError: boolean): string {
 	return (hash >>> 0).toString(16);
 }
 
+/**
+ * Absolute path of the installed package's adapters module, substituted by
+ * gjc-install.ts. The host copies extensions into a temp directory before loading
+ * them, so a path relative to this file would point outside the package.
+ */
+const RUNTIME_ADAPTERS = "__GAJAEWAY_RUNTIME_ADAPTERS__";
+
 /** gjc extension entry point. `pi` is the extension API; the factory registers here. */
 export default async function lanePolicyExtension(pi: LanePi): Promise<void> {
 	const extension = createLaneExtension({
 		env: process.env,
 		renderGuidance: async (cwd: string) => {
-			// Resolved at runtime from the package this file was installed into, through a
-			// URL so the package's export map cannot hide it. A computed specifier also
-			// keeps the host's own module out of this repo's typecheck.
-			const specifier = new URL("../extensibility/gjc-plugins/runtime-adapters.ts", import.meta.url).href;
-			const module = (await import(specifier)) as {
+			// The installer substitutes the absolute file path: the host mirrors extensions
+			// into a temp directory before loading them, so import.meta.url here is not the
+			// package path. Importing the file by path also bypasses the package export map.
+			const module = (await import(pathToFileURL(RUNTIME_ADAPTERS).href)) as {
 				renderAgentPromptAdditions(input: { cwd: string; agentName: string }): Promise<{ appendix: string }>;
 			};
 			return (await module.renderAgentPromptAdditions({ cwd, agentName: "executor" })).appendix;
