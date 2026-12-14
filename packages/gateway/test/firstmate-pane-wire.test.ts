@@ -1150,11 +1150,6 @@ test("FirstMate lane closed without abandonment: approval recorded, closeout clo
 		expect(port.steers).toHaveLength(0);
 		await checkout.intact(keptHead);
 
-		expect((await send(thread, "merge-class", "Merge once green and reviewed.", "owner")).engaged).toBe(true);
-		await turnDone(thread, "merge-class");
-		const authorized = await client.request("work.merge.authorize", { name: "closed", messageId: "merge-class" });
-		expect(authorized).toEqual({ recorded: true, messageId: "merge-class" });
-
 		// The clean released checkout is free for a new assignment; while that task is live,
 		// another task still conflicts.
 		expect(git("-C", path, "status", "--porcelain", "--untracked-files=all")).toBe("");
@@ -1167,15 +1162,6 @@ test("FirstMate lane closed without abandonment: approval recorded, closeout clo
 		const nextStart = await client.workStart({ firstmate: next });
 		expect(nextStart).toMatchObject({ started: false, personaOpened: true, name: "next", taskId: "next-task" });
 		expect(owner.assignment("next")?.worktree.path).toBe(path);
-		// The released task's review and merge never read the checkout the live next task owns.
-		const caller = db.bindings.getSessionRecord(originKey(thread))?.sessionId;
-		expect(caller).toBeTruthy();
-		const review = { name: "closed", sessionId: caller, headSha: keptHead, verdict: "fail" };
-		expect(await client.request("work.review", review)).toMatchObject({ reason: "review_checkout_reassigned" });
-		expect(owner.reviews("closed")).toEqual([]);
-		const merge = await client.request("work.merge", { name: "closed", sessionId: caller });
-		expect(merge).toMatchObject({ merged: false, held: true, reason: "merge_checkout_reassigned" });
-		expect(owner.merges("closed")).toEqual([]);
 		await expect(
 			client.workStart({
 				firstmate: {

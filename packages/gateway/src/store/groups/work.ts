@@ -84,54 +84,7 @@ export interface FirstmateFinishHold {
 	readonly messageId?: string;
 }
 
-/**
- * The owner's one stored class authorization for a task. Class `merge` lets the gateway merge
- * the task's pull request itself, and only once every merge gate holds at merge time.
- */
-export interface FirstmateMergeAuthorization {
-	readonly kind: "merge-authorization";
-	readonly key: string;
-	readonly taskId: string;
-	readonly class: "merge";
-	readonly ownerId: string;
-	readonly messageId: string;
-	readonly body: string;
-	readonly recordedAt: string;
-}
-
-/**
- * A review verdict, pass or fail only, from a session that did not write the change. A pass is
- * recorded only after the gateway's live check read was green at that exact head.
- */
-export interface FirstmateReview {
-	readonly kind: "review";
-	readonly key: string;
-	readonly taskId: string;
-	readonly sessionId: string;
-	readonly headSha: string;
-	readonly verdict: "pass" | "fail";
-	readonly recordedAt: string;
-}
-
-/** The gateway's own merge of one exact pull request head. */
-export interface FirstmateMerge {
-	readonly kind: "merge";
-	readonly key: string;
-	readonly taskId: string;
-	readonly prNumber: number;
-	readonly headSha: string;
-	readonly authorizationMessageId: string;
-	readonly reviewSessionId: string;
-	readonly requestedBy: string;
-	readonly mergedAt: string;
-}
-
-type FirstmateHoldRecord =
-	| FirstmateApprovalHold
-	| FirstmateFinishHold
-	| FirstmateMergeAuthorization
-	| FirstmateReview
-	| FirstmateMerge;
+type FirstmateHoldRecord = FirstmateApprovalHold | FirstmateFinishHold;
 
 /** Lanes with a confirmed preserving release: the one definition every released-lane read uses. */
 const RELEASED_LANES =
@@ -204,55 +157,6 @@ export class FirstmateStore {
 		this.#core.metaSet(hold.key, receiptJson(hold));
 	}
 
-	mergeAuthorizations(name: string): FirstmateMergeAuthorization[] {
-		return this.#holds<FirstmateMergeAuthorization>("merge-authorization", name);
-	}
-
-	/** One class authorization per task: the same owner message is idempotent, another is refused. */
-	recordMergeAuthorization(
-		tx: WriteTx,
-		name: string,
-		input: Omit<FirstmateMergeAuthorization, "kind" | "key" | "class">,
-	): FirstmateMergeAuthorization {
-		const existing = this.mergeAuthorizations(name);
-		const same = existing.find((authorization) => authorization.messageId === input.messageId);
-		if (same) return same;
-		firstmateAssert(existing.length === 0, "merge_authorization_conflict");
-		const authorization: FirstmateMergeAuthorization = {
-			...input,
-			kind: "merge-authorization",
-			class: "merge",
-			key: `${holdPrefix("merge-authorization", name)}${input.messageId}`,
-		};
-		this.#putHold(tx, authorization);
-		return authorization;
-	}
-
-	reviews(name: string): FirstmateReview[] {
-		return this.#holds<FirstmateReview>("review", name);
-	}
-
-	/** A session's later verdict on the same head replaces its earlier one. */
-	recordReview(tx: WriteTx, name: string, input: Omit<FirstmateReview, "kind" | "key">): FirstmateReview {
-		const review: FirstmateReview = {
-			...input,
-			kind: "review",
-			key: `${holdPrefix("review", name)}${input.headSha}/${input.sessionId}`,
-		};
-		this.#putHold(tx, review);
-		return review;
-	}
-
-	merges(name: string): FirstmateMerge[] {
-		return this.#holds<FirstmateMerge>("merge", name);
-	}
-
-	recordMerge(tx: WriteTx, name: string, input: Omit<FirstmateMerge, "kind" | "key">): FirstmateMerge {
-		const merge: FirstmateMerge = { ...input, kind: "merge", key: `${holdPrefix("merge", name)}${input.headSha}` };
-		this.#putHold(tx, merge);
-		return merge;
-	}
-
 	approvalHolds(name: string): FirstmateApprovalHold[] {
 		return this.#holds<FirstmateApprovalHold>("approval", name);
 	}
@@ -286,16 +190,6 @@ export class FirstmateStore {
 				.prepare(`SELECT 1 FROM firstmate_assignments WHERE lane_name = ? AND lane_name IN (${RELEASED_LANES})`)
 				.get(name) !== null
 		);
-	}
-
-	/** The lane of the live (neither abandoned nor released) assignment that reserves `path`, if any. */
-	liveWorktreeOwner(path: string): string | undefined {
-		const row = this.#db
-			.prepare(
-				`SELECT lane_name FROM firstmate_assignments WHERE worktree_path = ? AND lane_name NOT IN (SELECT lane_name FROM firstmate_abandonments) AND lane_name NOT IN (${RELEASED_LANES})`,
-			)
-			.get(path) as { lane_name: string } | null;
-		return row?.lane_name;
 	}
 
 	approval(approvalId: string): FirstmateApproval | undefined {

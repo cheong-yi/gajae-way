@@ -2167,59 +2167,6 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
-		case "work.merge.authorize": {
-			const params = request.params;
-			const fields = ["name", "messageId"];
-			if (
-				!workObject(params) ||
-				Object.keys(params).some((key) => !fields.includes(key)) ||
-				fields.some((key) => !workString(params[key]))
-			)
-				invalidWorkWire("merge_authorize");
-			const result = await runtime.work.authorizeFirstmateMerge({
-				name: params.name as string,
-				messageId: params.messageId as string,
-			});
-			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
-			return;
-		}
-		case "work.review": {
-			// Verdict only: no free text, command or credential crosses this verb.
-			const params = request.params;
-			const fields = ["name", "sessionId", "headSha", "verdict"];
-			if (
-				!workObject(params) ||
-				Object.keys(params).some((key) => !fields.includes(key)) ||
-				fields.some((key) => !workString(params[key])) ||
-				(params.verdict !== "pass" && params.verdict !== "fail")
-			)
-				invalidWorkWire("review");
-			const result = await runtime.work.reviewFirstmate({
-				name: params.name as string,
-				sessionId: params.sessionId as string,
-				headSha: params.headSha as string,
-				verdict: params.verdict,
-			});
-			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
-			return;
-		}
-		case "work.merge": {
-			// No auto, queue or method field: the gateway merges now at the exact green head or refuses.
-			const params = request.params;
-			const fields = ["name", "sessionId"];
-			if (
-				!workObject(params) ||
-				Object.keys(params).some((key) => !fields.includes(key)) ||
-				fields.some((key) => !workString(params[key]))
-			)
-				invalidWorkWire("merge");
-			const result = await runtime.work.mergeFirstmate({
-				name: params.name as string,
-				sessionId: params.sessionId as string,
-			});
-			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
-			return;
-		}
 		case "work.inspect": {
 			const params = request.params;
 			if (
