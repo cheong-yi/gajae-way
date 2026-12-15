@@ -2,13 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
 	type ChatMessagePayload,
-	type FirstmateApproval,
 	type FirstmateReleaseIntent,
-	type FirstmateReleaseReceipt,
 	isSilentOutput,
 	isWorkRefusalCause,
 	type OriginRef,
@@ -18,10 +16,8 @@ import {
 	parseOriginKey,
 	WORK_REFUSAL_CODES as refusalCodes,
 	validateOriginRef,
-	type WorkApproveDecisionParams,
 	type WorkApproveParams,
 	type WorkApproveResult,
-	type WorkCloseoutDecisionParams,
 	type WorkDirective,
 	type WorkDirectiveResult,
 	type WorkDisposeResult,
@@ -1422,14 +1418,6 @@ export class WorkLaneManager {
 
 	/** Separate explicit preserving release; the governor alone owns the native lane lock. */
 	async retireFirstmate(input: WorkFirstmateRetireParams): Promise<WorkFirstmateRetireResult> {
-		return this.#retireFirstmate(input);
-	}
-
-	/** `closeout` is the owner's closeout message answering the approval's open finish hold. */
-	async #retireFirstmate(
-		input: WorkFirstmateRetireParams,
-		closeout?: { readonly body: string },
-	): Promise<WorkFirstmateRetireResult> {
 		let obligations: { id: string; reason: string }[] = [];
 		const held = (reason: string): WorkFirstmateRetireResult => ({
 			retired: false,
@@ -1487,10 +1475,7 @@ export class WorkLaneManager {
 			const owner = this.#db.work.firstmate;
 			const previous = owner.releaseForMessage(request.ownerId, request.messageId);
 			if (previous) {
-				firstmateAssert(
-					isDeepStrictEqual(previous.request, request) && previous.body === closeout?.body,
-					"release_conflict",
-				);
+				firstmateAssert(isDeepStrictEqual(previous.request, request), "release_conflict");
 				const completed = owner.releaseReceipt(previous.releaseId);
 				if (completed) {
 					const paneHeld = await this.#closePane(request.name);
@@ -1505,7 +1490,6 @@ export class WorkLaneManager {
 				releaseId: newOpRef("firstmate-release"),
 				request,
 				requestedAt: this.#at(),
-				...(closeout ? { body: closeout.body } : {}),
 			};
 			const sessionKey = workSessionKey(request.name);
 			const check = () => {
@@ -1579,14 +1563,6 @@ export class WorkLaneManager {
 						runtime.output.disposition !== "pending",
 					"release_execution_unsettled",
 				);
-				if (closeout) {
-					// The closeout answers exactly this approval's finish hold, still open.
-					const open = owner.finishHolds(request.name).filter((hold) => hold.state === "open");
-					firstmateAssert(
-						open.length === 1 && open[0]!.approvalId === request.approvalId,
-						"release_finish_hold_changed",
-					);
-				}
 				obligations = this.#firstmateReleaseObligations(assignment, attempts);
 				firstmateAssert(obligations.length === 0, "release_obligations_unsettled");
 			};
@@ -1783,11 +1759,6 @@ export class WorkLaneManager {
 
 	/** Records owner policy only; never recovers, sends, settles or closes native work. */
 	async approveFirstmate(input: WorkApproveParams): Promise<WorkApproveResult> {
-		return this.#approveFirstmate(input);
-	}
-
-	/** `holdKey` names the open approval hold the owner's message answers; it must still be open when recorded. */
-	async #approveFirstmate(input: WorkApproveParams, holdKey?: string): Promise<WorkApproveResult> {
 		try {
 			this.#live();
 			input = structuredClone(input);
@@ -1889,13 +1860,6 @@ export class WorkLaneManager {
 				};
 				const recorded = this.#db.transaction((tx) => {
 					firstmateAssert(isDeepStrictEqual(before, snapshot()), "approval_binding_changed");
-					if (holdKey !== undefined) {
-						const open = owner.approvalHolds(input.name).filter((hold) => hold.state === "open");
-						firstmateAssert(
-							open.length === 1 && open[0]!.key === holdKey && open[0]!.opRef === input.identity.opRef,
-							"approval_hold_changed",
-						);
-					}
 					// Store rechecks latest prepared identity (including uncertain successors),
 					// settled execution, quarantine, live binding and exact owner authority.
 					owner.recordApproval(tx, approval);
@@ -1917,114 +1881,6 @@ export class WorkLaneManager {
 				),
 			};
 		}
-	}
-	/**
-	 * Resolves the lane's one open approval hold from the owner's own message in the assignment
-	 * thread. The message body is the recorded scope; the caller never repeats it.
-	 */
-	async approveFirstmateDecision(input: WorkApproveDecisionParams): Promise<WorkApproveResult> {
-		const held = (reason: string): WorkApproveResult => ({ recorded: false, held: true, reason });
-		const owner = this.#db.work.firstmate;
-		const assignment = owner.assignment(input.name);
-		const message = this.#db.inbox.decisionMessage(input.messageId);
-		if (!assignment || !message || message.authorId !== assignment.ownerId) return held("approval_authority_mismatch");
-		if (message.originKey !== originKey(assignment.thread)) return held("approval_origin_mismatch");
-		const scope = message.body;
-		if (!scope.trim()) return held("approval_scope_missing");
-		const previous = owner.approvalForMessage(assignment.ownerId, input.messageId);
-		if (previous)
-			return previous.decision === input.decision && previous.scope === scope
-				? { recorded: true, approval: previous }
-				: held("approval_conflict");
-		if (owner.abandoned(input.name)) return held("approval_abandoned");
-		const open = owner.approvalHolds(input.name).filter((hold) => hold.state === "open");
-		if (open.length > 1) return held("approval_hold_ambiguous");
-		const hold = open[0];
-		if (!hold) return held("approval_hold_missing");
-		const observed = await this.inspectFirstmate({
-			allowClosed: true,
-			name: input.name,
-			taskId: assignment.taskId,
-			opRef: hold.opRef,
-		});
-		if (!observed.identity) return held(observed.reasons.at(-1) ?? "approval_target_unavailable");
-		const { sessionKey: _key, ...identity } = observed.identity;
-		if (
-			identity.opRef !== hold.opRef ||
-			identity.ordinal !== hold.ordinal ||
-			identity.sessionId !== hold.sessionId ||
-			identity.epoch !== hold.epoch
-		)
-			return held("approval_hold_mismatch");
-		const evidence =
-			observed.evidence.completeness === "unavailable"
-				? { completeness: "unavailable" as const, reasons: observed.reasons }
-				: { ...observed.evidence, reasons: observed.reasons };
-		if (input.decision === "accept_outcome" && evidence.completeness === "unavailable")
-			return held("approval_evidence_unsupported");
-		if (input.decision === "acknowledge_unavailable" && evidence.completeness !== "unavailable")
-			return held("approval_evidence_unsupported");
-		return this.#approveFirstmate(
-			{
-				name: input.name,
-				identity,
-				ownerId: assignment.ownerId,
-				messageId: input.messageId,
-				thread: assignment.thread,
-				mandateId: assignment.mandate.id,
-				scope,
-				decision: input.decision,
-				evidence,
-			} as WorkApproveParams,
-			hold.key,
-		);
-	}
-	/**
-	 * Resolves the lane's one open finish hold, opened by an outcome approval, from a later owner
-	 * message in the assignment thread. The closeout message body is stored on the release.
-	 */
-	async closeoutFirstmateDecision(input: WorkCloseoutDecisionParams): Promise<WorkFirstmateRetireResult> {
-		const held = (reason: string): WorkFirstmateRetireResult => ({ retired: false, held: true, reason });
-		const owner = this.#db.work.firstmate;
-		const assignment = owner.assignment(input.name);
-		const message = this.#db.inbox.decisionMessage(input.messageId);
-		if (!assignment || !message || message.authorId !== assignment.ownerId) return held("release_authority_mismatch");
-		if (message.originKey !== originKey(assignment.thread)) return held("release_origin_mismatch");
-		if (!message.body.trim()) return held("release_body_missing");
-		const request = (approval: FirstmateApproval): WorkFirstmateRetireParams => ({
-			firstmate: {
-				name: input.name,
-				identity: approval.identity,
-				ownerId: assignment.ownerId,
-				messageId: input.messageId,
-				thread: assignment.thread,
-				mandateId: assignment.mandate.id,
-				scope: approval.scope,
-				approvalId: approval.approvalId,
-				action: "release_session_preserve_work",
-			},
-		});
-		// Exact retry of a closeout this message already recorded.
-		const previous = owner.releaseForMessage(assignment.ownerId, input.messageId);
-		if (previous) {
-			const approval = owner.approval(previous.request.approvalId);
-			if (!approval) return held("release_approval_missing");
-			return this.#retireFirstmate(request(approval), { body: message.body });
-		}
-		const open = owner.finishHolds(input.name).filter((hold) => hold.state === "open");
-		if (open.length > 1) return held("release_finish_hold_ambiguous");
-		const hold = open[0];
-		if (!hold) return held("release_finish_hold_missing");
-		const approval = owner.approval(hold.approvalId);
-		if (!approval || approval.messageId !== hold.approvalMessageId || approval.identity.opRef !== hold.opRef)
-			return held("release_approval_missing");
-		if (input.messageId === approval.messageId) return held("release_message_reused");
-		// The closeout answers the approval, so it must have been received after the approval message.
-		const approvalMessage = this.#db.inbox.decisionMessage(approval.messageId);
-		if (!approvalMessage) return held("release_approval_message_missing");
-		if (!(Date.parse(message.receivedAt) > Date.parse(approvalMessage.receivedAt)))
-			return held("release_message_not_later");
-		return this.#retireFirstmate(request(approval), { body: message.body });
 	}
 	/**
 	 * Trusted local protocol composition; not Discord author ingress. Records the immutable

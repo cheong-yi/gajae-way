@@ -1251,46 +1251,6 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					}
 					break;
 				}
-				if (command === "retire" && args[0] === "--decision") {
-					const [, name, messageId] = args;
-					if (args.length !== 3 || !name || !messageId?.trim()) throw new Error(usage);
-					const client = await connectGatewaySocket(parsed.socket, { requestTimeoutMs: 120_000 });
-					try {
-						const result = await client.request<WorkFirstmateRetireResult>("work.retire.decision", {
-							name,
-							messageId,
-						});
-						console.log(JSON.stringify(result));
-						if (!result.retired) process.exitCode = 1;
-					} finally {
-						await client.close();
-					}
-					break;
-				}
-				if (command === "approve" && args[0] === "--decision") {
-					const [, name, messageId, decision] = args;
-					if (
-						args.length !== 4 ||
-						!name ||
-						!messageId?.trim() ||
-						!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) ||
-						(decision !== "accept" && decision !== "acknowledge")
-					)
-						throw new Error(usage);
-					const client = await connectGatewaySocket(parsed.socket);
-					try {
-						const result = await client.request<WorkApproveResult>("work.approve.decision", {
-							name,
-							messageId,
-							decision: decision === "accept" ? "accept_outcome" : "acknowledge_unavailable",
-						});
-						console.log(JSON.stringify(result));
-						if (!result.recorded) process.exitCode = 1;
-					} finally {
-						await client.close();
-					}
-					break;
-				}
 				if (command === "approve") {
 					const [flag, file] = args;
 					if (args.length !== 2 || flag !== "--firstmate" || !file?.trim() || file.startsWith("--"))

@@ -16,6 +16,7 @@ import {
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
 	type WorkApproveParams,
+	type WorkApproveResult,
 	type WorkFirstmateAssignmentParams,
 	type WorkFirstmateCorrectionParams,
 	type WorkInspectResult,
@@ -1500,7 +1501,9 @@ for (const { output, state, unavailable } of [
 			const approved = JSON.parse(approvedCli.stdout);
 			expect(approved).toMatchObject({ recorded: true, approval });
 			expect(owner.approval(approved.approval.approvalId)).toEqual(approved.approval);
-			expect(await approvalEffects(() => sdk.workApprove(approval), approval)).toEqual(approved);
+			expect(await approvalEffects(() => sdk.request<WorkApproveResult>("work.approve", approval), approval)).toEqual(
+				approved,
+			);
 			await heldApproval({ ...approval, scope: "changed same-message scope" });
 			const conflict = { ...approval, scope: "conflicting CLI scope" };
 			await writeFile(approvalFile, JSON.stringify(conflict));
@@ -1588,7 +1591,9 @@ for (const { output, state, unavailable } of [
 				},
 			};
 			const crossTaskReceipts = sql().prepare("SELECT * FROM firstmate_approvals").all();
-			expect(await approvalEffects(() => sdk.workApprove(crossTask), crossTask)).toMatchObject({
+			expect(
+				await approvalEffects(() => sdk.request<WorkApproveResult>("work.approve", crossTask), crossTask),
+			).toMatchObject({
 				recorded: false,
 				held: true,
 			});
@@ -1607,7 +1612,9 @@ for (const { output, state, unavailable } of [
 			});
 			await sdk.close();
 			sdk = await GajaewayClient.connectSocket(config.socketPath);
-			expect(await approvalEffects(() => sdk.workApprove(approval), approval)).toEqual(approved);
+			expect(await approvalEffects(() => sdk.request<WorkApproveResult>("work.approve", approval), approval)).toEqual(
+				approved,
+			);
 			expect(await observe(() => sdk.workInspect(selectors))).toEqual(retained);
 			expect(await observe(() => sdk.workInspect(correctedSelectors))).toEqual(second);
 			expect(await noEffects(() => sdk.workStart({ firstmateCorrection: correction }))).toEqual(corrected);
@@ -1641,7 +1648,14 @@ for (const { output, state, unavailable } of [
 				startupRecovery.mockRestore();
 			}
 			sdk = await GajaewayClient.connectSocket(config.socketPath);
-			expect(await approvalEffects(() => sdk.workApprove(approval), approval, "sdk", restartedPort)).toEqual(approved);
+			expect(
+				await approvalEffects(
+					() => sdk.request<WorkApproveResult>("work.approve", approval),
+					approval,
+					"sdk",
+					restartedPort,
+				),
+			).toEqual(approved);
 			expect(database.work.firstmate.approval(approved.approval.approvalId)).toEqual(approved.approval);
 			await writeFile(approvalFile, JSON.stringify(approval));
 			const restartedApproval = await approvalEffects(
@@ -1744,11 +1758,23 @@ for (const { output, state, unavailable } of [
 				{ identity: uncertainAttribution, repo: path },
 			];
 			expect(
-				await approvalEffects(() => sdk.workApprove(approval), approval, "sdk", restartedPort, uncertainObservers),
+				await approvalEffects(
+					() => sdk.request<WorkApproveResult>("work.approve", approval),
+					approval,
+					"sdk",
+					restartedPort,
+					uncertainObservers,
+				),
 			).toEqual(approved);
 			const superseded = { ...approval, messageId: "approval-after-uncertain-successor" };
 			expect(
-				await approvalEffects(() => sdk.workApprove(superseded), superseded, "sdk", restartedPort, uncertainObservers),
+				await approvalEffects(
+					() => sdk.request<WorkApproveResult>("work.approve", superseded),
+					superseded,
+					"sdk",
+					restartedPort,
+					uncertainObservers,
+				),
 			).toMatchObject({
 				recorded: false,
 				held: true,

@@ -50,9 +50,7 @@ import {
 	validateOriginRef,
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
-	type WorkApproveDecisionParams,
 	type WorkApproveParams,
-	type WorkCloseoutDecisionParams,
 	type WorkFirstmateAssignmentParams,
 	type WorkFirstmateCorrectionParams,
 	type WorkFirstmateRetireParams,
@@ -2128,42 +2126,6 @@ async function handleRequest(
 			// The manager validates the exact explicit envelope and returns held on
 			// invalid authority/evidence. Never infer identity or recover execution here.
 			const result = await runtime.work.approveFirstmate(request.params as WorkApproveParams);
-			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
-			return;
-		}
-		case "work.approve.decision": {
-			const params = request.params;
-			const fields = ["name", "messageId", "decision"];
-			if (
-				!workObject(params) ||
-				Object.keys(params).some((key) => !fields.includes(key)) ||
-				fields.some((key) => !workString(params[key])) ||
-				(params.decision !== "accept_outcome" && params.decision !== "acknowledge_unavailable")
-			)
-				invalidWorkWire("decision");
-			const decision: WorkApproveDecisionParams = {
-				name: params.name as string,
-				messageId: params.messageId as string,
-				decision: params.decision,
-			};
-			const result = await runtime.work.approveFirstmateDecision(decision);
-			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
-			return;
-		}
-		case "work.retire.decision": {
-			const params = request.params;
-			const fields = ["name", "messageId"];
-			if (
-				!workObject(params) ||
-				Object.keys(params).some((key) => !fields.includes(key)) ||
-				fields.some((key) => !workString(params[key]))
-			)
-				invalidWorkWire("closeout");
-			const closeout: WorkCloseoutDecisionParams = {
-				name: params.name as string,
-				messageId: params.messageId as string,
-			};
-			const result = await runtime.work.closeoutFirstmateDecision(closeout);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}

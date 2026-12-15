@@ -118,7 +118,7 @@ test("SDK retirement union forwards exact native and FirstMate envelopes and pre
 	await withResponses([nativeResult, held, released], async (client, requests) => {
 		const retire = (
 			params: WorkRetireParams | WorkFirstmateRetireParams,
-		): Promise<WorkRetireResult | WorkFirstmateRetireResult> => client.workRetire(params);
+		): Promise<WorkRetireResult | WorkFirstmateRetireResult> => client.request("work.retire", params);
 		expect(await retire(native)).toEqual(nativeResult);
 		const heldResult = await retire(firstmate);
 		expect(heldResult).toEqual(held);

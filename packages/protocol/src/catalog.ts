@@ -1020,23 +1020,6 @@ export type WorkApproveResult =
 	| { readonly recorded: false; readonly held: true; readonly reason: string };
 
 /**
- * Owner decision only. The gateway resolves the lane's one open approval hold from the
- * owner's message in the assignment thread; that message's body is the recorded scope.
- */
-export interface WorkApproveDecisionParams {
-	readonly name: string;
-	readonly messageId: string;
-	readonly decision: "accept_outcome" | "acknowledge_unavailable";
-}
-/**
- * Closeout decision only. The gateway resolves the lane's one open finish hold, opened by an
- * outcome approval, from a later owner message in the assignment thread and stores its body.
- */
-export interface WorkCloseoutDecisionParams {
-	readonly name: string;
-	readonly messageId: string;
-}
-/**
  * Separate downstream preserving action. Runtime must resolve approvalId to a current
  * FirstmateOutcomeApproval with this exact identity and authority, and check obligations.
  * Acknowledgement-only abandonment/closeout is not supported.
@@ -1802,8 +1785,6 @@ export interface VerbCatalogV01 {
 	"work.start": { params: WorkStartParams; result: WorkStartResult };
 	"work.inspect": { params: WorkInspectParams; result: WorkInspectResult };
 	"work.approve": { params: WorkApproveParams; result: WorkApproveResult };
-	"work.approve.decision": { params: WorkApproveDecisionParams; result: WorkApproveResult };
-	"work.retire.decision": { params: WorkCloseoutDecisionParams; result: WorkFirstmateRetireResult };
 	"work.status": { params: WorkStatusParams; result: WorkStatusResult };
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
@@ -1874,8 +1855,6 @@ export const VERBS_V01 = [
 	"work.start",
 	"work.inspect",
 	"work.approve",
-	"work.approve.decision",
-	"work.retire.decision",
 	"work.status",
 	"work.steer",
 	"work.jobs",
