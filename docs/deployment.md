@@ -89,7 +89,7 @@ With `--no-restart`, stale service definitions for missing binaries are left alo
 
 A source checkout upgrades through `git`, `bun run build`, and `gajaeway services repair --bin-dir "$PWD/dist"` (the build writes `dist/package.json` beside the binaries); when running under Bun, pass `--bin-dir DIR` to update. The release update requires Bun to install the pinned GJC package.
 
-Installing GJC 0.22.0 also requires GNU `patch`. The installer applies `patches/gajae-code/0.22.0-lane-switch.patch` to the staged npm tree before version verification, without changing the version string. It refuses an existing 0.22.0 prefix without that patch receipt rather than modifying the prefix in place. Such an installation requires a fresh private prefix.
+Installing GJC 0.22.0 also requires GNU `patch`. The installer applies `packages/cli/src/patches/gajae-code/0.22.0-lane-switch.patch` to the staged npm tree before version verification, without changing the version string. It refuses an existing 0.22.0 prefix without that patch receipt rather than modifying the prefix in place. Such an installation requires a fresh private prefix.
 
 ### Gateway and adapter rollout for `chat.images`
 

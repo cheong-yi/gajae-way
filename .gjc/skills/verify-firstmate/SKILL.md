@@ -141,7 +141,7 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 
 ## Upstream renewal
 
-GJC pin on an upstream merge: the merged pin in `packages/gateway/package.json` (`gjc.version`) is the newer of the fork's pin and upstream's pin by semver. Never keep the older one from either side. When upstream's pin is newer, the renewal is not done until four things hold. The lane-switch patch exists as `packages/cli/src/patches/gajae-code/<pin>-lane-switch.patch` and the lane policy as `packages/cli/src/patches/gajae-code/gajaeway-lane.ts`; the patch applies to that release with `patch --fuzz=0`, or both are dropped because that release ships the same lane switch. The install receipt `.lane-switch-patch.sha256` is the sha256 of the patch, a NUL byte, then the policy module, so a changed policy also needs a fresh prefix. No doc, test, or skill still names the old pin as current. `/verify-firstmate` passes again on the test home with the new pin installed. A renewal that moved the pin and skipped that rerun has not verified this path.
+GJC pin on an upstream merge: the rule is stated once, in `AGENTS.md` under `GJC pin on an upstream merge`; this skill does not repeat it. The patch and the lane policy this skill verifies live in `packages/cli/src/patches/gajae-code/`, and the patch must apply to the pin with `patch --fuzz=0`.
 
 ## Maintenance
 
