@@ -164,6 +164,12 @@ function makeHome(
 	writeFileSync(join(release, "gajaeway-slack"), "new-slack\n");
 	writeFileSync(join(release, "package.json"), '{"gjc":{"version":"0.22.0"}}\n');
 
+	// The untested-build gate: Promy runs this release's CLI and gateway, which
+	// the tests point at directly instead of a live Promy process.
+	const promy = join(root, "promy");
+	mkdirSync(join(promy, "bin"), { recursive: true });
+	writeFileSync(join(promy, "bin", "gajaeway"), readFileSync(join(release, "gajaeway")));
+
 	fakeSystemctl(join(root, "fakes"));
 	fakeMv(join(root, "fakes"));
 	const unitState = join(root, "units");
@@ -181,6 +187,8 @@ function makeHome(
 		env: {
 			FAKE_UNIT_STATE: unitState,
 			SWAP_STATE: state,
+			PROMY_STATE: promy,
+			PROMY_GATEWAY_EXE: join(release, "gajaeway-gateway"),
 			FAKE_STICKY: options.sticky ? join(root, "sticky") : "",
 			PATH: `${join(root, "fakes")}:${process.env.PATH ?? ""}`,
 			// An inherited socket would redirect every CLI call unless the script wins.
@@ -400,4 +408,33 @@ describe("swap.sh", () => {
 		expect(text).not.toMatch(/manual: (remove|point|move) [^\n]*gjc/);
 		expect(readFileSync(join(h.state, "gjc", "0.22.0"), "utf8")).toBe("untouched file\n");
 	}, 30_000);
+
+	test("a release Promy has not run is refused before anything changes, with both hashes", () => {
+		const h = makeHome();
+		// Promy runs a different gateway and CLI: the release is untested.
+		writeFileSync(h.env.PROMY_GATEWAY_EXE, "#!/usr/bin/env bash\nexit 0\n");
+		writeFileSync(join(h.env.PROMY_STATE, "bin", "gajaeway"), "#!/usr/bin/env bash\nexit 0\n");
+		const before = readFileSync(join(h.bin, "gajaeway-admin"), "utf8");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		const text = output(result);
+		expect(text).toContain("RESULT REFUSED reason=build-not-tested-on-promy");
+		const hash = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
+		expect(text).toContain(`gateway release=${hash(join(h.release, "gajaeway-gateway"))}`);
+		expect(text).toContain(`promy=${hash(h.env.PROMY_GATEWAY_EXE)}`);
+		expect(text).toContain(`cli release=${hash(join(h.release, "gajaeway"))}`);
+		expect(text).toContain(`promy=${hash(join(h.env.PROMY_STATE, "bin", "gajaeway"))}`);
+		// Nothing moved: no backup, no stop, no install.
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe(before);
+		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+		expect(existsSync(join(h.bin, ".envs"))).toBe(false);
+	});
+
+	test("a CLI Promy has not run is refused even when the gateway matches", () => {
+		const h = makeHome();
+		writeFileSync(join(h.env.PROMY_STATE, "bin", "gajaeway"), "#!/usr/bin/env bash\nexit 0\n");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("RESULT REFUSED reason=build-not-tested-on-promy");
+	});
 });

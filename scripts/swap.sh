@@ -235,6 +235,24 @@ if [[ -n $GJC ]]; then
 	fi
 fi
 
+# 1b. Production may only take a build Promy has already run: the release's
+# gateway and CLI must be byte-identical to the ones the test install runs.
+# PROMY_STATE and PROMY_GATEWAY_EXE exist so tests can point at fixtures; they
+# are unset in production, where the gateway hash comes from its running image.
+if ((!TEST)); then
+	PROMY=${PROMY_STATE:-/home/cheongnet/gajaeway/test-state-firstmate-20261015}
+	pid=$(systemctl --user show -p MainPID --value gajaeway-test-gateway 2>/dev/null)
+	promy_gw=${PROMY_GATEWAY_EXE:-/proc/${pid:-0}/exe}
+	hash() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+	want_gw=$(hash "$RELEASE/gajaeway-gateway") want_cli=$(hash "$RELEASE/gajaeway")
+	has_gw=$(hash "$(readlink -f "$promy_gw")") has_cli=$(hash "$PROMY/bin/gajaeway")
+	if [[ -z $has_gw || -z $has_cli || $has_gw != "$want_gw" || $has_cli != "$want_cli" ]]; then
+		log "build-not-tested gateway release=${want_gw} promy=${has_gw:-missing}"
+		log "build-not-tested cli release=${want_cli} promy=${has_cli:-missing}"
+		refuse build-not-tested-on-promy
+	fi
+fi
+
 # 2. No lane may be running. A job is running while its state is running and it
 # has a stored session id; parked, stalled and checks-waiting lanes hold no
 # process, and rows with no session are reported, not treated as running.
