@@ -241,7 +241,7 @@ fi
 # are ignored for the production home, where the gateway hash comes from the
 # running process image and MainPID must be positive.
 if ((!TEST)); then
-	if [[ $STATE == /home/cheongnet/gajaeway/state || $STATE == /home/cheongnet/gajaeway/state/ ]]; then
+	if [[ $STATE -ef /home/cheongnet/gajaeway/state ]]; then
 		PROMY=/home/cheongnet/gajaeway/test-state-firstmate-20261015
 		promy_gw=
 	else

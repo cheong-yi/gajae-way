@@ -51,7 +51,7 @@ fi
 INSTALLED_POLICY=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/sdk/gajaeway-lane.ts
 HOST_SESSION=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/session/agent-session.ts
 ADAPTERS=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/extensibility/gjc-plugins/runtime-adapters.ts
-if ! grep -q -F '__GAJAEWAY_RUNTIME_ADAPTERS__' "$INSTALLED_POLICY" 2>/dev/null &&
+if cmp -s "$INSTALLED_POLICY" "$POLICY" &&
 	grep -q -F 'runtimeAdapters: new URL("../extensibility/gjc-plugins/runtime-adapters.ts", import.meta.url).href' "$HOST_SESSION" 2>/dev/null &&
 	[[ -r $ADAPTERS ]]; then
 	pass "installed policy resolves guidance from the host-relative adapters module ($ADAPTERS)"
