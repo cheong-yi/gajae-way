@@ -10827,6 +10827,37 @@ test("#308 streamed turn frames advance lane activity past the attempt start", a
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 });
 
+test("a stuck submit keeps the transition code in the attempt record and notice", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		summaryCompleted: true,
+		status: {
+			status: "failed",
+			receiptState: "missing",
+			clientRef: input.opRef,
+			error: { code: "agent_busy_auto-compaction" },
+			outcome: {
+				kind: "failed",
+				code: "prompt_failed",
+				provenance: "agent_failed",
+				phase: "submission",
+				category: "unknown",
+			},
+		},
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.fail(result.opRef, "Prompt submission failed.", {
+		code: "agent_busy_auto-compaction",
+		outcome: { code: "prompt_failed", provenance: "agent_failed", phase: "submission", category: "unknown" },
+	});
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	const attempt = f.db.work.workAttemptGet(result.opRef);
+	expect(attempt?.terminal?.status?.error?.code).toBe("agent_busy_auto-compaction");
+	expect(attempt?.terminal?.reasonCode).toBe("agent_busy_auto-compaction");
+});
+
 test("transport failure ECONNRESET without errorStatus yields transport cause in lane notice", async () => {
 	const f = await fixture();
 	const result = await started(f, "a", origin);

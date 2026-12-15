@@ -1369,6 +1369,11 @@ export function workAttemptNeverSubmitted(runtime: WorkAttemptRuntime): boolean 
 	return terminal.refusalCode === undefined || WORK_REFUSAL_NEVER_ADMITTED.has(terminal.refusalCode);
 }
 
+/** The patched gjc names a held session transition; only that bounded prefix is accepted. */
+function isAgentBusyCode(code: unknown): boolean {
+	return typeof code === "string" && /^agent_busy_[A-Za-z0-9._-]+$/.test(code);
+}
+
 const WORK_REASON_CODES = new Set([
 	"end_turn",
 	"prompt_deadline_exceeded",
@@ -1507,7 +1512,9 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	if (value.terminal !== null) {
 		const terminal = value.terminal;
 		workAssert(["broker", "local"].includes(terminal.kind) && workTime(terminal.observedAt));
-		workAssert(WORK_REASON_CODES.has(terminal.reasonCode));
+		// The patched gjc names a stuck session transition as agent_busy_<kind>;
+		// those bounded tokens are recorded beside the fixed reason codes.
+		workAssert(WORK_REASON_CODES.has(terminal.reasonCode) || isAgentBusyCode(terminal.reasonCode));
 		if (terminal.refusalCode !== undefined) {
 			workAssert(terminal.kind === "local" && terminal.reasonCode === "send_rejected" && terminal.status === undefined);
 			workAssert(isWorkRefusalCause(terminal.refusalCode));
@@ -1527,7 +1534,9 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 			workAssert(
 				status.error === undefined ||
 					(Object.keys(status.error).every((key) => key === "code") &&
-						(status.error.code === "agent_error" || WORK_REASON_CODES.has(status.error.code ?? ""))),
+						(status.error.code === "agent_error" ||
+							WORK_REASON_CODES.has(status.error.code ?? "") ||
+							isAgentBusyCode(status.error.code))),
 			);
 			if (status.outcome) {
 				workAssert(status.outcome.reason === undefined || WORK_REASON_CODES.has(status.outcome.reason));

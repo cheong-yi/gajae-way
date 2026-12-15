@@ -5814,11 +5814,17 @@ function safeStatus(status: PromptStatusBody): PromptStatusBody {
 					.map((key) => [key, status.outcome![key]]),
 			),
 		};
-	if (status.error)
+	if (status.error) {
+		// The patched gjc names the session transition that held a submit as
+		// agent_busy_<kind>; keep that bounded token so the record shows which step stuck.
+		const busy = typeof status.error.code === "string" && /^agent_busy_[A-Za-z0-9._-]+$/.test(status.error.code);
 		result.error = {
 			code:
-				status.error.code === "agent_error" || reasons.has(status.error.code ?? "") ? status.error.code : "sdk_failed",
+				status.error.code === "agent_error" || reasons.has(status.error.code ?? "") || busy
+					? status.error.code
+					: "sdk_failed",
 		};
+	}
 	return result;
 }
 /** Called only after #query has validated the operation and client reference. */
