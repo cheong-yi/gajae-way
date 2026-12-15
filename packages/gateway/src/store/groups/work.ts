@@ -1177,12 +1177,17 @@ export function terminalEvidence(
 	if (status.status !== "terminal_ok" && status.status !== "failed") return undefined;
 	let reasonCode: string;
 	if (status.status === "failed") {
+		const code = status.error?.code ?? status.outcome?.code;
 		reasonCode =
-			status.error?.code === "prompt_deadline_exceeded" || status.outcome?.code === "prompt_deadline_exceeded"
+			code === "prompt_deadline_exceeded"
 				? "prompt_deadline_exceeded"
 				: status.outcome?.category === "provider_transport"
 					? "provider_transport"
-					: "sdk_failed";
+					: // The patched gjc names the session transition that held a submit:
+						// keep it, so the record says which step was stuck.
+						typeof code === "string" && /^agent_busy_[A-Za-z0-9._-]+$/.test(code)
+						? code
+						: "sdk_failed";
 	} else if (status.receiptState === "missing") reasonCode = "terminal_missing_receipt";
 	else if (status.receiptState === "unknown") reasonCode = "terminal_uncertain";
 	else if (status.receiptState === "present" && status.outcome?.reason === "end_turn") reasonCode = "end_turn";

@@ -196,6 +196,26 @@
  			);
  			// A run-scoped CLI override and a rollback to a captured model are not usage
  			// choices. A profile activation records its DEFAULT only once the whole
+@@ -33486,7 +33486,18 @@
+ 					throw err;
+ 				}
+ 				if (Date.now() >= deadline) {
+-					throw new Error("Timed out waiting for prior agent run to finish before prompting.");
++					// Name the busy reason. The SDK publishes only a safe code and a fixed
++					// sentence, so the held transition travels as part of that code and the
++					// caller can tell a stuck session apart from any other submit failure.
++					const busy = err.message
++						.replace(/^Cannot start a turn while /, "")
++						.replace(/ is in progress\.$/, "")
++						.replace(/[^A-Za-z0-9._-]+/g, "-")
++						.replace(/^-+|-+$/g, "");
++					throw Object.assign(
++						new Error(`Timed out waiting for prior agent run to finish before prompting: ${err.message}`),
++						{ code: `agent_busy_${busy || "unknown"}`.slice(0, 64) },
++					);
+ 				}
+ 				await this.agent.waitForIdle();
+ 				preSubmit.reset();
 --- a/coding-agent/src/sdk/session.ts
 +++ b/coding-agent/src/sdk/session.ts
 @@ -4549,7 +4549,17 @@

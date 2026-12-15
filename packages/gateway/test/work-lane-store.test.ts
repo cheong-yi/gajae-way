@@ -2122,6 +2122,21 @@ describe("work attempt durable transactions", () => {
 			);
 		});
 	}
+	test("#promy-wedge a stuck submit names the session transition in the lane record", () => {
+		const failed = (code: string) => ({
+			status: "failed" as const,
+			receiptState: "missing" as const,
+			error: { code },
+			outcome: { kind: "failed", code, phase: "submission", provenance: "agent_failed", category: "agent_runtime" },
+		});
+		expect(terminalEvidence(failed("agent_busy_auto-compaction"), END)?.reasonCode).toBe(
+			"agent_busy_auto-compaction",
+		);
+		// Only the patched gjc's bounded tokens qualify; anything else stays the generic code.
+		expect(terminalEvidence(failed("agent_busy_auto compaction"), END)?.reasonCode).toBe("sdk_failed");
+		expect(terminalEvidence(failed("internal"), END)?.reasonCode).toBe("sdk_failed");
+	});
+
 	for (const [field, token] of [
 		["kind", "arbitrary"],
 		["code", "private-token"],
