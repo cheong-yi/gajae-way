@@ -356,6 +356,18 @@ test("FirstMate work.retire dispatch holds a steered native report until its par
 		await until(() => port.steers.length === 1);
 		expect(port.steers[0]).toMatchObject({ sessionId: paneSend.sessionId });
 		expect(port.steers[0]!.text).toContain(database.inbox.messageDisposition(paneKey, runtime.reportId)!.message.body);
+		// The first mate gets its own copy of the same pointer, once, in the assignment thread.
+		const pointer = database.inbox.messageDisposition(paneKey, runtime.reportId)!.message.body;
+		expect(database.inbox.messageDisposition(parent, `${runtime.reportId}:firstmate`)?.message).toMatchObject({
+			origin_key: parent,
+			body: pointer,
+			source: "lane_report",
+		});
+		const firstmateWakes = () =>
+			port.sends.filter((send) => send.text.includes(pointer) && send.sessionId !== paneSend.sessionId);
+		await until(() => firstmateWakes().length > 0);
+		expect(firstmateWakes()).toHaveLength(1);
+		port.complete(firstmateWakes()[0]!.opRef, "[SILENT]");
 		const observed = await request("inspect", "work.inspect", {
 			name: assignment.name,
 			taskId: assignment.taskId,
@@ -776,40 +788,81 @@ for (const { output, state, unavailable } of [
 				source: "lane_report",
 			});
 			// The idle secondmate is woken once with the reported outcome; settle that turn before read-only checks.
-			await until(() => port.sends.some((send) => send.text.includes(initialReport!.message.body)));
-			const reportWake = port.sends.filter((send) => send.text.includes(initialReport!.message.body));
+			// The first mate gets one copy of the same pointer in its own thread; it is woken once as well.
+			const firstmateKey = originKey(assignment.thread);
+			const paneSession = database.bindings.getSessionRecord(paneKey)!.sessionId;
+			await until(() => port.sends.filter((send) => send.text.includes(initialReport!.message.body)).length === 2);
+			const reportWakes = port.sends.filter((send) => send.text.includes(initialReport!.message.body));
+			expect(reportWakes).toHaveLength(2);
+			const reportWake = reportWakes.filter((send) => send.sessionId === paneSession);
 			expect(reportWake).toHaveLength(1);
 			expect(reportWake[0]!.text).toContain("[Internal report from another Gajae session");
-			expect(reportWake[0]!.sessionId).toBe(database.bindings.getSessionRecord(paneKey)!.sessionId);
+			const firstmateWake = reportWakes.find((send) => send.sessionId !== paneSession)!;
+			expect(firstmateWake.sessionId).toBe(database.bindings.getSessionRecord(firstmateKey)!.sessionId);
+			expect(
+				database.inbox.messageDisposition(firstmateKey, `${initialRuntime.reportId}:firstmate`)?.message.body,
+			).toBe(initialReport!.message.body);
 			port.complete(reportWake[0]!.opRef, "Secondmate absorbed the report.");
+			port.complete(firstmateWake.opRef, "First mate saw the outcome.");
 			await until(() => database.inbox.messageDisposition(paneKey, initialRuntime.reportId)?.message.state === "done");
+			await until(
+				() =>
+					database.inbox.messageDisposition(firstmateKey, `${initialRuntime.reportId}:firstmate`)?.message.state ===
+					"done",
+			);
 			await port.runExclusive(paneKey, async () => {});
+			await port.runExclusive(firstmateKey, async () => {});
 			// A checks outcome is also one native persona report; the secondmate absorbs it like any lane_report.
 			let checksWakes = 0;
+			// Each checks outcome also reaches the first mate's thread once, as its own copy.
+			let firstmateChecksCopies = 0;
 			const absorbChecksReports = async () => {
-				const parentKey = paneKey;
-				const open = () =>
+				for (const parentKey of [paneKey, firstmateKey]) {
+					const latest = database.work.workAttemptGet(job().attempts.at(-1)!.opRef)!.reportId;
+					const open = () =>
+						sql()
+							.prepare(
+								"SELECT message_id, body FROM inbound_messages WHERE origin_key = ? AND source = 'lane_report' AND message_id NOT IN (?, ?, ?, ?) AND state != 'done'",
+							)
+							.all(
+								parentKey,
+								initialRuntime.reportId,
+								latest,
+								`${initialRuntime.reportId}:firstmate`,
+								`${latest}:firstmate`,
+							) as {
+							message_id: string;
+							body: string;
+						}[];
+					for (const row of open()) {
+						expect(row.body).toContain("checks=passed");
+						if (parentKey === firstmateKey) expect(row.message_id.endsWith(":firstmate")).toBe(true);
+						const session = database.bindings.getSessionRecord(parentKey)!.sessionId;
+						const wakes = () => port.sends.filter((send) => send.sessionId === session && send.text.includes(row.body));
+						await until(() => wakes().length > 0);
+						expect(wakes()).toHaveLength(1);
+						port.complete(wakes()[0]!.opRef, "Parent absorbed the checks report.");
+						if (parentKey === paneKey) checksWakes++;
+						await until(() => database.inbox.messageDisposition(parentKey, row.message_id)?.message.state === "done");
+						await port.runExclusive(parentKey, async () => {});
+					}
+				}
+				firstmateChecksCopies = (
 					sql()
 						.prepare(
-							"SELECT message_id, body FROM inbound_messages WHERE origin_key = ? AND source = 'lane_report' AND message_id NOT IN (?, ?) AND state != 'done'",
+							"SELECT message_id FROM inbound_messages WHERE origin_key = ? AND source = 'lane_report' AND body LIKE '%checks=passed%'",
 						)
-						.all(
-							parentKey,
-							initialRuntime.reportId,
-							database.work.workAttemptGet(job().attempts.at(-1)!.opRef)!.reportId,
-						) as {
-						message_id: string;
-						body: string;
-					}[];
-				for (const row of open()) {
-					expect(row.body).toContain("checks=passed");
-					await until(() => port.sends.some((send) => send.text.includes(row.body)));
-					const wake = port.sends.find((send) => send.text.includes(row.body))!;
-					port.complete(wake.opRef, "Parent absorbed the checks report.");
-					checksWakes++;
-					await until(() => database.inbox.messageDisposition(parentKey, row.message_id)?.message.state === "done");
-					await port.runExclusive(parentKey, async () => {});
-				}
+						.all(firstmateKey) as { message_id: string }[]
+				).filter((row) => row.message_id.endsWith(":firstmate")).length;
+				expect(firstmateChecksCopies).toBe(
+					(
+						sql()
+							.prepare(
+								"SELECT 1 FROM inbound_messages WHERE origin_key = ? AND source = 'lane_report' AND body LIKE '%checks=passed%'",
+							)
+							.all(paneKey) as unknown[]
+					).length,
+				);
 			};
 			await absorbChecksReports();
 			const confirmOutcomes = () =>
@@ -1238,19 +1291,29 @@ for (const { output, state, unavailable } of [
 				origin_key: paneKey,
 				source: "lane_report",
 			});
-			await until(() => port.sends.some((send) => send.text.includes(correctedReport!.message.body)));
-			const correctedWake = port.sends.filter((send) => send.text.includes(correctedReport!.message.body));
+			const correctedCopy = `${correctedRuntime.reportId}:firstmate`;
+			expect(database.inbox.messageDisposition(firstmateKey, correctedCopy)?.message.body).toBe(
+				correctedReport!.message.body,
+			);
+			await until(() => port.sends.filter((send) => send.text.includes(correctedReport!.message.body)).length === 2);
+			const correctedWakes = port.sends.filter((send) => send.text.includes(correctedReport!.message.body));
+			const correctedWake = correctedWakes.filter((send) => send.sessionId === paneSession);
 			expect(correctedWake).toHaveLength(1);
 			expect(correctedWake[0]!.opRef).not.toBe(reportWake[0]!.opRef);
 			port.complete(correctedWake[0]!.opRef, "Secondmate absorbed the corrected report.");
+			port.complete(correctedWakes.find((send) => send.sessionId !== paneSession)!.opRef, "First mate saw it.");
 			await until(
 				() => database.inbox.messageDisposition(paneKey, correctedRuntime.reportId)?.message.state === "done",
 			);
+			await until(() => database.inbox.messageDisposition(firstmateKey, correctedCopy)?.message.state === "done");
 			await port.runExclusive(paneKey, async () => {});
+			await port.runExclusive(firstmateKey, async () => {});
 			await absorbChecksReports();
 			// The opening kickoff is one internal report. It is not a chat message from the assignment author.
 			expect(
-				port.sends.filter((send) => send.text.includes("[Internal report from another Gajae session")),
+				port.sends.filter(
+					(send) => send.sessionId === paneSession && send.text.includes("[Internal report from another Gajae session"),
+				),
 			).toHaveLength(3 + checksWakes);
 			confirmOutcomes();
 			expect(database.outbox.get(originalRuntime.deliveryId)).toBeUndefined();
@@ -1554,11 +1617,25 @@ for (const { output, state, unavailable } of [
 				origin_key: independentParentKey,
 				source: "lane_report",
 			});
-			await until(() => port.sends.some((send) => send.text.includes(independentReport!.message.body)));
-			const independentWake = port.sends.filter((send) => send.text.includes(independentReport!.message.body));
+			// Its first mate's copy goes to the independent assignment's own thread.
+			const independentFirstmateKey = originKey(independentAssignment.thread);
+			const independentCopy = `${independentRuntime.reportId}:firstmate`;
+			expect(database.inbox.messageDisposition(independentFirstmateKey, independentCopy)?.message.body).toBe(
+				independentReport!.message.body,
+			);
+			await until(() => port.sends.filter((send) => send.text.includes(independentReport!.message.body)).length === 2);
+			const independentWakes = port.sends.filter((send) => send.text.includes(independentReport!.message.body));
+			const independentWake = independentWakes.filter((send) => send.sessionId === independentParentSession);
 			expect(independentWake).toHaveLength(1);
-			expect(independentWake[0]!.sessionId).toBe(independentParentSession!);
 			port.complete(independentWake[0]!.opRef, "Independent parent absorbed the report.");
+			port.complete(
+				independentWakes.find((send) => send.sessionId !== independentParentSession)!.opRef,
+				"Independent first mate saw it.",
+			);
+			await until(
+				() => database.inbox.messageDisposition(independentFirstmateKey, independentCopy)?.message.state === "done",
+			);
+			await port.runExclusive(independentFirstmateKey, async () => {});
 			await until(
 				() =>
 					database.inbox.messageDisposition(independentParentKey, independentRuntime.reportId)?.message.state ===
@@ -1848,8 +1925,19 @@ for (const { output, state, unavailable } of [
 				personaOpened: true,
 				name: assignment.name,
 			});
-			expect(finalPort.sendAttempts).toHaveLength(0);
-			expect(finalPort.binds).toHaveLength(0);
+			// The restart's recovery settles the held task's open attempt; the only prompt after it is
+			// that task's first mate getting its one copy of the outcome in its own thread.
+			const heldCopies = sql()
+				.prepare(
+					"SELECT message_id, origin_key FROM inbound_messages WHERE message_id LIKE '%:firstmate' AND origin_key = ?",
+				)
+				.all(originKey(heldAssignment.thread)) as { message_id: string; origin_key: string }[];
+			expect(heldCopies).toHaveLength(1);
+			await until(() => finalPort.sendAttempts.length > 0);
+			expect(finalPort.sendAttempts).toHaveLength(1);
+			expect(finalPort.sendAttempts[0]!.text).toContain(`[FirstMate held] task=${heldAssignment.taskId}`);
+			expect(finalPort.binds.map((bind) => bind.originKey)).toEqual([originKey(heldAssignment.thread)]);
+			finalPort.complete(finalPort.sendAttempts[0]!.opRef, "[SILENT]");
 			expect(database.work.firstmate.attempt(uncertain.opRef)).toEqual(uncertainAttribution);
 			expect(job().attempts).toHaveLength(3);
 			for (const [selector, answer] of [

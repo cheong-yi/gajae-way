@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
 	type ChatMessagePayload,
@@ -593,7 +593,9 @@ export class WorkLaneManager {
 		patch: WorkAttemptSettlement,
 		admission?: WorkAttemptAdmission,
 	): WorkAttemptSettleResult | undefined {
-		return this.#db.transaction((tx) => {
+		let firstmate: string | undefined;
+		const result = this.#db.transaction((tx) => {
+			firstmate = undefined;
 			const current = this.#db.work.workAttemptGet(opRef);
 			if (!current || current.version !== expectedVersion || current.settledAt !== null) return undefined;
 			const attribution = this.#db.work.firstmate.attempt(opRef);
@@ -635,6 +637,14 @@ export class WorkLaneManager {
 			// that never settled the receipt (force retirement with output still pending) opens none.
 			if (attribution && current.output.disposition !== "pending")
 				this.#db.work.firstmate.openApprovalHold(tx, current.sessionKey.slice("work/task/".length), attribution);
+			if (attribution && admission?.kind === "persona")
+				firstmate = this.#copyToFirstmate(
+					tx,
+					current.sessionKey.slice("work/task/".length),
+					settled.runtime.reportId,
+					admission.row.body,
+					settled.runtime.settledAt!,
+				);
 			this.#refreshWorkSession(tx, settled.runtime, settled.runtime.settledAt!);
 			if (settled.runtime.decision === "reported" && admission?.kind === "persona") {
 				workAssert(
@@ -660,6 +670,27 @@ export class WorkLaneManager {
 			}
 			return settled;
 		});
+		if (result && firstmate) void this.#dispatchParentReport({ firstmate });
+		return result;
+	}
+
+	/**
+	 * The first mate's own copy of a FirstMate outcome pointer, in the assignment's thread, beside
+	 * the copy its pane gets. The message id is fixed by the report id, so a replay adds nothing.
+	 */
+	#copyToFirstmate(tx: WriteTx, name: string, reportId: string, text: string, at: string): string {
+		const assignment = this.#db.work.firstmate.assignment(name);
+		workAssert(assignment !== undefined);
+		const key = originKey(assignment.thread);
+		this.#db.inbox.enqueue(tx, {
+			messageId: `${reportId}:firstmate`,
+			originKey: key,
+			originRefJson: JSON.stringify(assignment.thread),
+			body: text,
+			receivedAt: at,
+			source: "lane_report",
+		});
+		return key;
 	}
 
 	#touchAttemptActivity(opRef: string, at: string): boolean {
@@ -4547,11 +4578,12 @@ export class WorkLaneManager {
 				console.error(`work_fallback_delivery_failed deliveryId=${effects.fallback.deliveryId}`);
 			}
 		}
-		if (effects.persona) {
+		for (const persona of [effects.persona, effects.firstmate]) {
+			if (!persona) continue;
 			try {
-				this.#options.notifyPersona?.(effects.persona);
+				this.#options.notifyPersona?.(persona);
 			} catch {
-				console.error(`work_persona_nudge_failed origin=${effects.persona}`);
+				console.error(`work_persona_nudge_failed origin=${persona}`);
 			}
 		}
 		if (effects.laneParent) await this.#drainLaneReports(effects.laneParent);
@@ -4663,7 +4695,8 @@ export class WorkLaneManager {
 					}),
 				);
 			}
-			return route;
+			if (!assignment) return route;
+			return { ...route, firstmate: this.#copyToFirstmate(tx, name, reportId, fallbackText, at) };
 		});
 		console.error(
 			`awaiting_checks_settled jobId=${job.jobId} pr=${cycle.prNumber} outcome=${outcome.kind}${outcome.kind === "passed" ? "" : ` reason=${outcome.reason}`}`,
@@ -6052,6 +6085,8 @@ function checksHeadNotCurrent(
 interface ParentReportEffects {
 	readonly fallback?: ChatMessagePayload;
 	readonly persona?: string;
+	/** The first mate's thread, holding its copy of a FirstMate outcome. */
+	readonly firstmate?: string;
 	readonly laneParent?: string;
 	readonly undeliverable?: string;
 }

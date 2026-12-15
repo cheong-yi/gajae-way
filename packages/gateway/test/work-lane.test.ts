@@ -4204,6 +4204,93 @@ test("FirstMate red checks report PR evidence to the secondmate and start no att
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 });
 
+/** Every row in the first mate's thread that copies a FirstMate outcome. */
+function firstmateCopies(f: Awaited<ReturnType<typeof firstmateFixture>>) {
+	return f.db.core
+		.groupDb("work")
+		.prepare(
+			"SELECT message_id, body, source, origin_key FROM inbound_messages WHERE origin_key = ? AND message_id LIKE '%:firstmate' ORDER BY rowid",
+		)
+		.all(originKey(f.assignment.thread)) as { message_id: string; body: string; source: string; origin_key: string }[];
+}
+
+test("a FirstMate attempt outcome reaches the first mate's thread once, beside the pane's pointer", async () => {
+	const nudges: string[] = [];
+	const f = await firstmateFixture({ notifyPersona: (key) => nudges.push(key) });
+	const original = await startWorker(f);
+	await settleFirstmateSetup(f, original.opRef);
+	const runtime = f.db.work.workAttemptGet(original.opRef)!;
+	expect(runtime.decision).toBe("reported");
+	const pane = f.db.inbox.messageDisposition(workerParentKey(f.assignment), runtime.reportId)!.message;
+	expect(pane.body).toStartWith(`[FirstMate ${f.assignment.name}] task=${f.assignment.taskId} op=${original.opRef}`);
+	expect(firstmateCopies(f)).toEqual([
+		{
+			message_id: `${runtime.reportId}:firstmate`,
+			body: pane.body,
+			source: "lane_report",
+			origin_key: originKey(f.assignment.thread),
+		},
+	]);
+	await until(() => nudges.includes(originKey(f.assignment.thread)));
+	expect(nudges.filter((key) => key === originKey(f.assignment.thread))).toHaveLength(1);
+	// A restart replays recovery over the settled attempt; the copy is not doubled.
+	await f.restart();
+	expect(firstmateCopies(f)).toHaveLength(1);
+});
+
+test("a FirstMate copy still reaches the first mate when the pane is gone and its pointer falls back", async () => {
+	const f = await firstmateFixture();
+	const original = await startWorker(f);
+	unbindWorkerParent(f, f.assignment);
+	await settleFirstmateSetup(f, original.opRef);
+	const runtime = f.db.work.workAttemptGet(original.opRef)!;
+	expect(runtime.decision).toBe("fallback");
+	const fallback = JSON.parse(f.db.outbox.get(runtime.deliveryId)!.payloadJson);
+	expect(firstmateCopies(f).map((row) => [row.message_id, row.body])).toEqual([
+		[`${runtime.reportId}:firstmate`, fallback.text],
+	]);
+});
+
+test("a FirstMate checks outcome reaches the first mate once, without the pane's correction identity", async () => {
+	const checks = scriptedChecks({ prNumber: 614, status: "pending", failingChecks: [] });
+	const nudges: string[] = [];
+	const f = await firstmateFixture({ checkStatusClient: checks.client, notifyPersona: (key) => nudges.push(key) });
+	const original = await startWorker(f);
+	await settleFirstmateSetup(f, original.opRef);
+	expect(f.job().state).toBe("awaiting_checks");
+	const cycle = f.job().awaitingChecks!;
+	const attemptCopies = firstmateCopies(f).length;
+	checks.set({ prNumber: 614, status: "red", failingChecks: ["parser-test"] });
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	const reportRef = `firstmate-checks-${createHash("sha256").update(`${f.assignment.taskId}\0${original.opRef}\0${cycle.since}\0${cycle.headSha}`).digest("hex")}`;
+	const reportId = workAttemptReportId(f.db.instanceId, f.job().jobId, reportRef);
+	const pane = f.db.inbox.messageDisposition(workerParentKey(f.assignment), reportId)!.message;
+	expect(pane.body).toContain(`messageId=${reportId}`);
+	const copies = firstmateCopies(f).slice(attemptCopies);
+	expect(copies.map((row) => row.message_id)).toEqual([`${reportId}:firstmate`]);
+	expect(copies[0]!.body).toContain("state=attempt_ended checks=failed");
+	expect(copies[0]!.body).toContain("pr=614");
+	// Only the pane may answer a red report with a correction, so only its copy names one.
+	expect(copies[0]!.body).not.toContain(`messageId=${reportId}`);
+	await until(() => nudges.filter((key) => key === originKey(f.assignment.thread)).length === 2);
+	await f.restart();
+	expect(firstmateCopies(f).slice(attemptCopies)).toHaveLength(1);
+});
+
+test("an ordinary lane's outcome makes no first mate copy", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "done");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("reported");
+	const rows = f.db.core
+		.groupDb("work")
+		.prepare("SELECT message_id FROM inbound_messages WHERE source = 'lane_report'")
+		.all() as { message_id: string }[];
+	expect(rows.map((row) => row.message_id)).toEqual([f.db.work.workAttemptGet(result.opRef)!.reportId]);
+});
+
 test("the pane corrects a red cycle with the red report's id, and only that report authorizes it", async () => {
 	const checks = scriptedChecks({ prNumber: 613, status: "pending", failingChecks: [] });
 	const f = await firstmateFixture({ checkStatusClient: checks.client });
