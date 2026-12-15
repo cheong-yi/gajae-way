@@ -1,0 +1,42 @@
+# First mate wake
+
+## What it is (user POV)
+
+A FirstMate lane's outcome reaches the first mate without anyone waking it. When the attempt settles, and again when its pull-request checks settle, the gateway writes the pane's state-and-pointer line and, in the same transaction, a copy of that line into the assignment thread: the first mate's own conversation. The copy's message id is the report id plus `:firstmate`, so a replay or a restart adds nothing. The first mate opens the next gate (review, install, production) itself. A secondmate may run a checklist inside one gate but never crosses into the next gate, and it no longer wakes the first mate when the lane finishes.
+
+## Sub-features
+
+- `wake-attempt` copies the attempt outcome once, beside the pane's pointer.
+- `wake-checks` copies the checks outcome once, and the copy does not name the pane's correction `messageId`/`priorOpRef`.
+- `wake-replay` adds no second copy after a gateway restart or a replayed settlement.
+- `wake-fallback` still copies the outcome when the pane is gone and its pointer takes the fallback delivery.
+- `wake-gates` tells the reader, in the runtime guidance, that the first mate opens each gate and the secondmate does not.
+
+## How to get to it (user POV)
+
+- A first mate assigns a task and its secondmate runs it. When the lane's attempt ends, the first mate sees the outcome in its own thread without being told to look.
+- When the checks finish, the first mate sees that outcome too.
+
+## Driving it with verify-firstmate
+
+Preconditions:
+
+- `doctor-test-home.sh` exits 0.
+- The installed build contains this feature.
+- One FirstMate assignment in a fresh thread, driven as in `plan-and-switch`.
+
+Steps:
+
+- Note the assignment thread id and the pane thread id.
+- Let the lane finish, or force a cheap end. Read the gateway database read-only (a `.backup` copy under `/tmp`): `inbound_messages` must hold one row with `message_id = <report id>:firstmate`, `origin_key` the assignment thread, `source = lane_report`, whose `body` equals the pane's row for the same report id.
+- Post nothing into the assignment thread. Watch the thread: the first mate's turn starts from that copy, and its answer opens the next gate or reports to the captain.
+- Restart `gajaeway-test-gateway` only, then count the rows again. The count stays one.
+- For a checks outcome, drive `awaiting-checks`; its `:firstmate` copy must exist once and must not contain `messageId=` correction identity.
+- A copy with a different id, a second copy after the restart, or a pane-only outcome is not a pass. Record the lane, the report id, the copy id and the count.
+
+## Gotchas
+
+- The copy is text, not a chat message from the owner. It is an internal report; the persona must not treat it as an instruction from a human.
+- Only the pane's copy of a red checks report admits a correction. The first mate's copy names the outcome without that identity.
+- The nudge is in-memory after the commit. A crash between commit and nudge is covered by the persona's pending-inbox sweep; the row is durable either way.
+- The TLA+ model and TLC result are under `docs/models/firstmate-wake/`. They are the design proof; this file is the live proof, and they are not interchangeable.

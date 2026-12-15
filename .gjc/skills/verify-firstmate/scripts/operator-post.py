@@ -45,7 +45,9 @@ def api(method: str, path: str, body: dict | None = None, allow: tuple[int, ...]
 
 
 def mention(path: str) -> str:
-    return f"<@{TEST_BOT}> " + open(path).read().strip()
+    text = open(path).read().strip()
+    # The drive file holds the text without a mention; add it only when it is missing.
+    return text if text.startswith(f"<@{TEST_BOT}>") else f"<@{TEST_BOT}> {text}"
 
 
 def main(argv: list[str]) -> int:
