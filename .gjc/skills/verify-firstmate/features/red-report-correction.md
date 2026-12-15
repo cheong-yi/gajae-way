@@ -88,3 +88,9 @@ The stub's failing check asks for `red: <run>` instead, so the correction has on
 - A correction while the job is `awaiting_checks` is still refused with `correction_predecessor_not_settled`, as in `awaiting-checks`. Answer the red cycle only after its report, when the attempt ended.
 - The red head is the first head the stub answers for. A lane that commits after its first red settlement but before the correction moves the head, and the new head is answered green; that settles `done` without a correction and proves nothing about this file.
 - The correction attempt runs on the lane's recorded model, as in `secondmate-correction`.
+
+## Observed in the full sweep 2026-12-15
+
+- Run `rfr-20261215T114543Z` used a local origin and `fake-red-checks-gh.sh`. The first attempt `gw-work-rfr-20261215t114543z-01m9wrgphk9d41cx8c4916hkq4` ended `attempt_ended` with `checks=failed` in session `43f13657-57d9-41f7-80b4-c15bdc2f69e0`; the pane inbox report carried `pr=1`, the full head sha, `verify-notes-check`, the sanitized log tail, `messageId=`, and `priorOpRef=`. The pane corrected once with that id; the new attempt `gw-work-rfr-20261215t114543z-01m9wrj21rw1wchhjmknqaw87s` ran in the same session and ended completed at 11:49:30.862Z; the lane settled `done`. `correction-evidence.sh` exited 0. The pane copy carried `messageId=`; the firstmate copy did not.
+- Run `rfbound-20261215T115229Z`, session `2acaa8f7-4010-450c-b19f-3afb25fe19e4`, spent one correction from its red report; a second correction reached count 2, and the third attempt through the CLI exited 1 with `FirstMate admission refused: checks_correction_bound` while the count stayed 2.
+- `refused-send-refund` was not driven live; its unit tests are named in the feature file.

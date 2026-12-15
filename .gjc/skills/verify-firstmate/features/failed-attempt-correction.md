@@ -28,3 +28,8 @@ Preconditions:
 
 - Do not use a failed attempt, or a completed `end_turn` that is still `awaiting_checks`, as the accepted predecessor.
 - Observed refusal: `smoke-live-20261111T083049Z` at 08:59:11 UTC, exit 1, `correction_predecessor_not_settled`. The job was `awaiting_checks`.
+
+## Observed in the full sweep 2026-12-15
+
+- Refusal: run `psw1-20261215T131933Z` submitted a correction with prior op `gw-work-psw1-20261215t131933z-01m9wxs9pjyanzk8d4fe0kv9fc` while the job was `awaiting_checks`; `work start --firstmate-correction` exited 1 with `FirstMate admission refused: correction_predecessor_not_settled`.
+- Acceptance: run `fmc2-20261215T134058Z` submitted a correction after predecessor `gw-work-fmc2-20261215t134058z-01m9wz00mvv5reqe2py87dtcz0` ended completed with state `done`. The new attempt `gw-work-fmc2-20261215t134058z-01m9wz76h8wna9b2dqrc0x2smq` kept task `fmc2-20261215T134058Z` and assignment thread `1582392031508955258`; it ended completed at 13:45:44.070Z.

@@ -58,3 +58,8 @@ Add NOTES.md with the exact line "pane-parent: <run>". Commit it. Stop after tha
 - The recorded pane child parent is the channel the adapter fetched, not the assignment thread's parent.
 - Driven on `pane-parent-20261113T062237Z` by an operator-bot stand-in, before this channel was the expected match and while the test adapter still lacked the new id. Pane thread `1570688678936842280` has `parent_id` `1511208447939706972`, not `1570682840037728449`. Not a pass.
 - On 2026-11-19 the no-remote plan-and-switch drive opened pane thread `1572822853169184789` under fallback channel `1511673764574793798`. That is the missing-slug parent, not the matched `repo-gajae-way` proof.
+
+## Observed in the full sweep 2026-12-15
+
+- Run `pp2-20261215T133701Z`, operator-bot stand-in: local origin `gajae-way`; assignment thread `1582391085236486159`; the first mate's reply opened pane thread `1582391210868478034`. `operator-post.py channel 1582391210868478034` returned `parent_id=1570682840037728449`, the expected live channel.
+- Lane `pp2-20261215T133701Z` ended `attempt_ended` in session `d90b8865-9313-4e35-913c-17e8313ab5cd`; its worktree committed `c580914` (`NOTES.md` with the `pane-parent:` line) on `e6c87fb`. `release-lane.py` exited 0 and the repository was destroyed after release.

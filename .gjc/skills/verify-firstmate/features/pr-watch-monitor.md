@@ -46,3 +46,7 @@ Steps:
 - Monitor `09454e7c-4898-44ee-b80f-0cd3366650e8` watched PR 966 on 2026-12-15. The first two notes restated the watcher line and were suppressed: events `69989e21` (10:06:48Z) and `9c3c9988` (10:12:06Z) ended `contract_unmet`. After the instruction asked for a sentence in the persona's own words, event `58997c84` delivered at 10:13:44Z and the message appeared at 10:13:49Z with one mention, the review bot. A quiet tick left the event count at three. The monitor is removed.
 - On the final build `38dac789` (installed 11:05Z) monitor `ad892240-5bf6-4e1c-8c62-8580dc5e0400` watched PR 966 with a fresh state file: one delivered event, Discord message `1582353319492452383` at 11:07:10Z, one mention. A quiet tick left the event count at one. Removed after the drive; the fake `gh`, the marker and the state file were removed afterwards.
 - The merge/close final line and the removal after it are covered by `scripts/test/pr-watch.test.ts` and the monitor instruction; no owned pull request was closed live.
+
+## Observed in the full sweep 2026-12-15
+
+- The run on this installed build is recorded above: monitor `ad892240-5bf6-4e1c-8c62-8580dc5e0400`, PR 966, Discord message `1582353319492452383` at 11:07:10Z with one mention, one delivered event; a quiet tick left the count at one; the monitor was removed. The merge/close final line and removal stay script-tested only; no owned pull request was closed live.

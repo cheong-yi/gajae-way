@@ -43,3 +43,9 @@ Steps:
 - The re-add itself is unit-tested in `lane-extension.test.ts` (`compaction` block). It was not proven live on this build.
 - Attempts: threshold `12000` (lane `cp-20261215T1031Z`) and `15000` (lane `cp4-20261215T1045Z`) failed at submission with the gjc busy reason `Cannot submit queued input while a session state transition is in progress.`, which is also the wedge the patched gjc now names. Threshold `40000` (lane `cp3-20261215T1050Z`) switched and injected the checklist at session-log index 32, then stalled mid-turn with no compaction and ended. Threshold `35000` (lane `cp5-20261215T1048Z`) completed without a compaction event; the read tool's output does not push the context to the threshold.
 - The threshold was restored to its previous value and the test units restarted.
+
+## Observed in the full sweep 2026-12-15
+
+- Run `preauto-20261215T130201Z`, session `514d8d24-9c98-40d9-94d0-c6e2b9235a8f`, used the automatic compaction path with `compaction.thresholdTokens` set to `50000`. Three real compactions occurred and each was followed by exactly one `custom` `prewalk-checklist`: entries 48 to 49, 68 to 69, and 90 to 91. No duplicate appeared after any compaction.
+- The lane's last assistant stop was at 13:06:42.152Z, but the gateway kept the attempt `in_flight` until the test gateway was restarted at 13:15:52Z; the restart recorded `lane_retired ... reason=operator_force`, and the database later showed `work-preauto-20261215T130201Z` as `attempt_ended`. This settle behavior is recorded as an observation, not a pass of a separate feature.
+- `$TEST_HOME/broker/agent/config.yml` was restored byte-identical (sha256 `67698e017a6e16aab0c426013b13459005584a62fdf973ebd90fa8a73c536307`); no compaction lines remain; the test units were restarted; doctor returned `doctor: ok`.

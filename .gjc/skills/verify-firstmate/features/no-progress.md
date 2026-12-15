@@ -37,3 +37,7 @@ Steps:
 ## Observed on the build installed at 2026-12-15T11:05Z
 
 - Lane `nop2-20261215T1107Z`, session `e832315e-5464-497a-bfe1-0fbc32294b0c`, `--no-prewalk`, on a repository with `README.md`: one hidden `prewalk-notice` `no_progress read repeated 8 times` at session-log index 25, gateway log `work_no_progress ... source=lane_policy` at 11:06:43Z, attempt ended `attempt_ended`, no successor. An earlier run of the same shape on the 10:03Z build (`nop-20261215T1016Z`, session `5f022089-7700-4bf2-8989-e98e785e95bb`) gave the same notice at index 25 and `work_no_progress` at 10:06:03Z.
+
+## Observed in the full sweep 2026-12-15
+
+- The run on this installed build is recorded above: `nop2-20261215T1107Z`, session `e832315e-5464-497a-bfe1-0fbc32294b0c`, with `no_progress read repeated 8 times` at index 25, `work_no_progress` at 11:06:43Z, and no successor. The full sweep reused that evidence without a new run.

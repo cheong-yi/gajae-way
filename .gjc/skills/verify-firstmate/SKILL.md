@@ -103,6 +103,28 @@ The explicit local check for that order is `.gjc/skills/verify-firstmate/scripts
 
 The mention in that file can be posted by an operator bot into channel `1511208447939706972`. That post is a stand-in for a human mention. Do not print the bot credential. A human mention remains unverified until a person posts one.
 
+### Full sweep on the installed build (2026-12-15)
+
+The installed build is the `release/merge-20261215` tree at `f642050b6` (gateway sha256 `38dac7894f76639f65ae080921eab58f2c244ffb9cbd716c81a6d7c8c6da2d94`, CLI sha256 `e2b0e8b302d1fd4404376f2c0dea0f03014484cc8c3f6793c27728b1e3c53417`). The doctor and deterministic checks passed in run `det-20261215T111450Z`: `doctor: ok`, disposable repo create and destroy exited 0, `pane-order-check.sh` exited 0, and `uncertain-receipt-check.sh` exited 0. The full sweep used the worktree feature files:
+
+- `plan-and-switch`: `psw1-20261215T131933Z` and `psw1-20261215T131933Z-noplan`, both `live-evidence.sh` exit 0.
+- `new-session-starts-strong`: `psw1-20261215T131933Z-noplan`, session `52424062-f199-433a-92a9-624d6de247e2`; first edit on `claude-opus-5-5` before the switch.
+- `per-lane-prewalk`: `pl-20261215T132721Z` (off and skip), `psw1` (on), and `envchk-20261215T140731Z` (`GAJAEWAY_LANE_POLICY=1`, no `GAJAEWAY_LANE_SWITCH`).
+- `prewalk-summary-readd`: `preauto-20261215T130201Z`, automatic compaction path with threshold `50000`; three re-adds after compactions at entries 48 to 49, 68 to 69, and 90 to 91. The config was restored and the test units were restarted; doctor ok. The gateway kept the attempt `in_flight` after the final assistant stop until the restart; recorded in the feature file.
+- `awaiting-checks`: `acg3-20261215T114208Z` (green, pending hold, `awaiting_checks_settled ... outcome=passed`) and `ordred-20261215T115901Z` (ordinary red, two re-steers then failed).
+- `red-report-correction`: `rfr-20261215T114543Z` and `rfbound-20261215T115229Z`; correction evidence exit 0, bound spent at two, third refused `checks_correction_bound`.
+- `failed-attempt-correction`: `psw1-20261215T131933Z` refusal and `fmc2-20261215T134058Z` accepted correction; same task and thread.
+- `same-lane-follow-up`: `slf2-20261215T133235Z`; same session, new attempt completed, one switch, one late edit.
+- `first-mate-wake`: `psw1-20261215T131933Z`; pane row plus one `:firstmate` copy with equal bodies; count stayed one after a gateway-only restart.
+- `pane`: `pp2-20261215T133701Z`; pane open at 13:37:43.848Z before the lane start at 13:37:56.710Z; pane made only start and read-only calls; no edit.
+- `pane-parent-channel`: `pp2-20261215T133701Z`; pane thread `1582391210868478034` has `parent_id=1570682840037728449`.
+- `secondmate-correction`: `fmc2-20261215T134058Z`; done hold 158 seconds, correction in the same session, pane shell lines correct, first mate woke the pane without running the correction, release exit 0.
+- `scoped-closeout`: `slf2-20261215T133235Z` and `pp2-20261215T133701Z`; plain retire refused `firstmate_scoped_release_required`; `release-lane.py` exit 0.
+- `no-progress`: `nop2-20261215T1107Z`, session `e832315e-5464-497a-bfe1-0fbc32294b0c`, `work_no_progress` at 11:06:43Z.
+- `pr-watch-monitor`: monitor `ad892240`, PR 966, message `1582353319492452383`; the merge and close line stays script-tested only per the feature file.
+- `uncertain-receipt`: `uncertain-receipt-check.sh` exited 0; no live receipt was produced.
+- `operator-wait-retire`: run `op2-20261215T134956Z`; timed sweep, one parent report, worktree kept, live force refusal, forced retire on a dead host, dead-session sweep, and nested `source_op_ref` passed. `manual-stranded-retire` failed: the current lane governor returns bare `no bound lane for that name` and leaves the hold to `work dispose`; the feature file expects `no bound lane for that name; its job is already aborted`. No product code was changed in this sweep.
+
 ## Evidence
 
 Proof is the worker session JSONL and the public work status, not the Discord reply.

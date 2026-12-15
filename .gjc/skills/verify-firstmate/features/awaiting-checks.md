@@ -46,3 +46,9 @@ Steps:
 ## Observed on 2026-12-15
 
 - The missing-origin bug again: lane `wake-20261215` completed on a repository with no remote and sat in `awaiting_checks` with no pull request. That state is not a passing checks cycle.
+
+## Observed in the full sweep 2026-12-15
+
+- Run `acg3-20261215T114208Z` used a local origin and the test-only green `gh`. Lane `acg3-20261215T114208Z` reached `awaiting_checks` with `pr=1`, held about 35 seconds while checks were pending, then logged `awaiting_checks_settled ... pr=1 outcome=passed` and settled `done`. The pane and firstmate copies read `state=awaiting_checks` and then `state=done checks=passed`; neither carried `messageId=`.
+- Run `ordred-20261215T115901Z` used an ordinary lane with always-red checks. The gateway re-steered twice, then logged `awaiting_checks_settled ... outcome=failed reason=checks=red(verify-notes-check) after 2 re-steers`; the job ended `awaiting_operator`.
+- Firstmate red settlement and the correction bound passed in `rfr-20261215T114543Z` and `rfbound-20261215T115229Z` under `red-report-correction`.

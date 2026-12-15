@@ -34,3 +34,7 @@ Preconditions:
 - The abandonment hold is a race: the abandonment must land while the release waits for the pane. The test home cannot time that, so it is not driven live.
 - A release after a child report needs a FirstMate worker that starts a nested child. No recipe drives that. `operator-wait-retire` drives only the stored `source_op_ref` under a plain parent lane.
 - A plain retire of a FirstMate lane was not rerun live.
+
+## Observed in the full sweep 2026-12-15
+
+- On `slf2-20261215T133235Z` and `pp2-20261215T133701Z`, plain `work retire` exited 1 with `not retired: firstmate_scoped_release_required`. `release-lane.py` exited 0 for each lane: approval recorded, lane retired with `preserved=True`, slot freed, worktree kept, and the runtime-state dirty check passed.

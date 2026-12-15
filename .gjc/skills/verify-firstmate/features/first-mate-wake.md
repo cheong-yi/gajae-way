@@ -47,3 +47,8 @@ Steps:
 - The first mate's own session `e81bbdec-489e-4a6e-9cf5-48256c35d448` in thread `1582343214726389832` ran a turn from that copy and answered in its thread at 10:28:15 UTC. No wake was posted to it.
 - After restarting `gajaeway-test-gateway` at 10:29 UTC the count stayed: two `:firstmate` rows in the whole database, one per lane. The second start attempt in the same thread was refused with `immutable_assignment_conflict` while the first assignment was unsettled.
 - The lane was started by the pane's own persona; the operator only posted the thread mention and recorded the assignment.
+
+## Observed in the full sweep 2026-12-15
+
+- Run `psw1-20261215T131933Z`: assignment thread `1582386637974016031`, pane thread `1582386800708558971`, report `lane-report-5d83b7cb943cc5672648c5b32641e706519df58af46307c6ab9f03c15cf5cc81`. The database held the pane row on origin `discord/thread/1582386800708558971/parent=1511673764574793798` and one copy on origin `discord/thread/1582386637974016031/parent=1511208447939706972`, both `source=lane_report`, body length 491, equal bodies. Nothing was posted into the assignment thread; the first mate replied there from the copy.
+- After restarting only `gajaeway-test-gateway`, the count stayed one. The unit was active and the doctor returned `doctor: ok`. Evidence is in `/home/cheongnet/gajaeway/verify-scratch/psw1-20261215T131933Z/wake-copy-after-restart.txt`.

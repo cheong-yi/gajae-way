@@ -30,3 +30,8 @@ Preconditions:
 - A `pane_open_requested_not_retried` hold after a timed-out create is not cleared by resubmitting. Find the thread in Discord, or ask the owner; the gateway does not retry it.
 - A refused idle-fenced close of a dead pane releases the pane without a forced close, and the next sweep's retry clears the release or abandonment hold. It does not by itself retire the lane: the worker session close and an open checks cycle can still hold it. The gateway's recorded pending `session.close_if_idle` intent is not released early; it becomes eligible for the pending-intent prune after 24 hours.
 - Observed while `smoke-live-20261111T085741Z` was `in_flight`. Pane session `17637edb-5373-4dda-a269-5f509f0a888e`, thread `1569999950589206611`, cwd the test workspace. Tools were `read` and `gajaeway work status` only. The worktree commit was still `098839f`. Snapshot: `/home/cheongnet/gajaeway/verify-scratch/live-20261111T085741Z/pane-while-running.json`. Operator-bot stand-in.
+
+## Observed in the full sweep 2026-12-15
+
+- The `pp2-20261215T133701Z` run recorded `firstmate_pane_open_sent name=pp2` at 13:37:43.848Z, before the lane start at 13:37:56.710Z. The pane session (thread `1582391210868478034`, session `99800bc3-bd42-450b-a2eb-7364e65f665f`) made two tool calls: `gajaeway work start pp2-...` at 13:37:52.323Z and a read-only inspect plus git log at 13:38:25.192Z. It made no edit; the worktree commit `c580914` stayed as committed by the lane.
+- `pane-order-check.sh` exited 0.
