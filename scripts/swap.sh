@@ -238,10 +238,10 @@ fi
 # 1b. Production may only take a build Promy has already run: the release's
 # gateway and CLI must be byte-identical to the ones the test install runs.
 # PROMY_STATE and PROMY_GATEWAY_EXE exist so tests can point at fixtures; they
-# are ignored for the production home, where the gateway hash comes from the
+# are ignored when either the state or the bin folder is production's, where the gateway hash comes from the
 # running process image and MainPID must be positive.
 if ((!TEST)); then
-	if [[ $STATE -ef /home/cheongnet/gajaeway/state ]]; then
+	if [[ $STATE -ef /home/cheongnet/gajaeway/state || $BIN -ef /home/cheongnet/gajaeway/bin ]]; then
 		PROMY=/home/cheongnet/gajaeway/test-state-firstmate-20261015
 		promy_gw=
 	else
