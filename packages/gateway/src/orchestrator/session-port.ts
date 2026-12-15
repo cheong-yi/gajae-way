@@ -49,18 +49,11 @@ import {
 	type FailedTurnEvidence,
 	type FailedTurnEvidenceInput,
 	locateSavedTranscript,
-	locateSavedTranscriptSync,
 	readFailedTransportCause,
 	readFailedTurnEvidence,
 	searchSavedTranscript,
 } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
-import {
-	type LaneSwitchSkip,
-	type LaneSwitchWindow,
-	readLaneSwitchSkip,
-	readLaneSwitchSkipSync,
-} from "./lane-switch-skip";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
 import {
 	isRelayTransportFailure,
@@ -198,15 +191,15 @@ export interface SessionPort {
 	failedTurnEvidence?(input: FailedTurnEvidenceInput): Promise<FailedTurnEvidence | undefined>;
 	/** Transport failure cause from the same session transcript. */
 	failedTransportCause?(input: FailedTurnEvidenceInput): Promise<FailedTransportCause | undefined>;
-	/**
-	 * The skipped `/prewalk` switch recorded inside this attempt's turn, read from
-	 * the session's saved transcript. Undefined once no entry falls in the window.
-	 */
-	laneSwitchSkip?(input: { sessionId: string } & LaneSwitchWindow): Promise<LaneSwitchSkip | undefined>;
-	/** The same read for a synchronous report; undefined when it cannot be located. */
-	laneSwitchSkipSync?(input: { sessionId: string } & LaneSwitchWindow): LaneSwitchSkip | undefined;
 	/** Restores a saved, non-deleted session through `session.resume`; it never creates a replacement. */
-	resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding>;
+	resume(input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+		/** The lane's stored prewalk choice; omitted for a persona session. */
+		prewalk?: boolean;
+	}): Promise<SessionBinding>;
 	send(input: SessionSendInput): Promise<SendReceipt>;
 	steer(input: SessionSteerInput): Promise<void>;
 	setModel(input: {
@@ -750,16 +743,6 @@ export class BrokerSessionPort implements SessionPort {
 		return evidence;
 	}
 
-	async laneSwitchSkip(input: { sessionId: string } & LaneSwitchWindow): Promise<LaneSwitchSkip | undefined> {
-		const path = await locateSavedTranscript(this.#authority.canonicalAgentDir, input.sessionId);
-		return path === undefined ? undefined : readLaneSwitchSkip(path, input);
-	}
-
-	laneSwitchSkipSync(input: { sessionId: string } & LaneSwitchWindow): LaneSwitchSkip | undefined {
-		const path = locateSavedTranscriptSync(this.#authority.canonicalAgentDir, input.sessionId);
-		return path === undefined ? undefined : readLaneSwitchSkipSync(path, input);
-	}
-
 	async #safe<T>(work: () => Promise<T>): Promise<T> {
 		try {
 			return await work();
@@ -919,7 +902,7 @@ export class BrokerSessionPort implements SessionPort {
 		let requestJson = sessionCreateInput(
 			input.repo,
 			input.model,
-			journaled ? createRequestEnv(journaled.requestJson) : prewalkEnv(input.prewalk === true),
+			journaled ? createRequestEnv(journaled.requestJson) : laneEnv(input.prewalk),
 		);
 		let intent = this.#beginOperation(
 			"session.create",
@@ -963,7 +946,7 @@ export class BrokerSessionPort implements SessionPort {
 			}
 			// The replacement is a new session, so it takes the live flag rather than
 			// the retired create's env.
-			requestJson = sessionCreateInput(input.repo, input.model, prewalkEnv(input.prewalk === true));
+			requestJson = sessionCreateInput(input.repo, input.model, laneEnv(input.prewalk));
 			intent = this.#beginOperation("session.create", createScope(input), `gw-bind-${randomUUID()}`, () => requestJson);
 			if (intent.requestJson !== requestJson) {
 				throw new Error(
@@ -1549,7 +1532,13 @@ export class BrokerSessionPort implements SessionPort {
 	 * the normalized `inspect` is undefined for any session gjc >= 0.16.0
 	 * reports, which made every resume fail as "saved authority unavailable".
 	 */
-	async resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding> {
+	async resume(input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+		prewalk?: boolean;
+	}): Promise<SessionBinding> {
 		this.#assertOwned(input);
 		const resumable = (state: SessionLiveness) =>
 			!state.disowned &&
@@ -1593,6 +1582,7 @@ export class BrokerSessionPort implements SessionPort {
 							sessionPath,
 							cwd: input.repo,
 							readinessTimeoutMs: SESSION_CREATE_READINESS_MS,
+							...(laneEnv(input.prewalk) ? { env: laneEnv(input.prewalk) } : {}),
 						}),
 					]),
 					"session.resume",
@@ -3209,8 +3199,14 @@ function createRequestEnv(requestJson: string): Record<string, string> | undefin
 	}
 }
 
-function prewalkEnv(prewalk: boolean): Record<string, string> | undefined {
-	return prewalk ? { GAJAEWAY_LANE_SWITCH: "1" } : undefined;
+/**
+ * Lane binds only. Every lane host loads the policy extension (`no_progress`);
+ * prewalk additionally arms the plan switch. A persona or monitor bind omits the
+ * flag and never inherits either behaviour.
+ */
+function laneEnv(prewalk: boolean | undefined): Record<string, string> | undefined {
+	if (prewalk === undefined) return undefined;
+	return { GAJAEWAY_LANE_POLICY: "1", ...(prewalk ? { GAJAEWAY_LANE_SWITCH: "1" } : {}) };
 }
 
 function sessionCreateInput(

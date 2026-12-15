@@ -968,8 +968,12 @@ test("only a lane bind asks for prewalk, as exactly one create env entry", async
 		return JSON.parse(args[args.indexOf("--json-input") + 1]!) as Record<string, unknown>;
 	};
 	expect(calls).toHaveLength(2);
-	expect(createInput(0)).toMatchObject({ cwd: repo, env: { GAJAEWAY_LANE_SWITCH: "1" } });
-	expect(createInput(0).env).toEqual({ GAJAEWAY_LANE_SWITCH: "1" });
+	// Every lane loads the policy (the repeat stop); prewalk adds the plan switch.
+	expect(createInput(0)).toMatchObject({
+		cwd: repo,
+		env: { GAJAEWAY_LANE_POLICY: "1", GAJAEWAY_LANE_SWITCH: "1" },
+	});
+	expect(createInput(0).env).toEqual({ GAJAEWAY_LANE_POLICY: "1", GAJAEWAY_LANE_SWITCH: "1" });
 	expect(createInput(1)).not.toHaveProperty("env");
 });
 
@@ -1002,11 +1006,15 @@ test("a journaled create replays its own env instead of the current prewalk flag
 		tailRunner: new TailRunner({ stream: noRelay, repo }),
 	});
 	await capturePort.bind({ originKey: "work/task/journal-on", epoch: 0, repo, prewalk: true });
-	await capturePort.bind({ originKey: "work/task/journal-off", epoch: 0, repo });
+	await capturePort.bind({ originKey: "work/task/journal-off", epoch: 0, repo, prewalk: false });
 	const enabledRequest = journaled[0]!;
 	const plainRequest = journaled[1]!;
-	expect(JSON.parse(enabledRequest)).toMatchObject({ cwd: repo, env: { GAJAEWAY_LANE_SWITCH: "1" } });
-	expect(JSON.parse(plainRequest)).not.toHaveProperty("env");
+	expect(JSON.parse(enabledRequest)).toMatchObject({
+		cwd: repo,
+		env: { GAJAEWAY_LANE_POLICY: "1", GAJAEWAY_LANE_SWITCH: "1" },
+	});
+	// A lane with prewalk off still loads the policy, without the plan switch.
+	expect(JSON.parse(plainRequest).env).toEqual({ GAJAEWAY_LANE_POLICY: "1" });
 
 	const calls: string[][] = [];
 	const run: CliRunner = async (args) => {

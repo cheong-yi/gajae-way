@@ -13,10 +13,15 @@ import {
 	symlink,
 	writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
-// Bun inlines this packaged text asset into the dist bundle and compiled binary.
+// Bun inlines these packaged text assets into the dist bundle and compiled binary.
 import laneSwitchPatch022 from "./patches/gajae-code/0.22.0-lane-switch.patch" with { type: "text" };
+// The lane policy is shipped as the text of a real, typechecked module; the same
+// file is imported directly by lane-extension.test.ts.
+import lanePolicyModule from "./patches/gajae-code/gajaeway-lane.ts" with { type: "text" };
+
+const LANE_POLICY_SOURCE = lanePolicyModule as unknown as string;
 
 export interface GjcInstallRunResult {
 	readonly exitCode: number;
@@ -31,6 +36,10 @@ const LANE_SWITCH_PATCHES: Readonly<Record<string, string>> = {
 	"0.22.0": laneSwitchPatch022,
 };
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";
+/** Where the patched session host loads the lane policy; derived from its own module. */
+export const LANE_POLICY_PATH = "node_modules/@gajae-code/coding-agent/src/sdk/gajaeway-lane.ts";
+const LANE_POLICY_GUIDANCE_PLACEHOLDER = '"__GAJAEWAY_RUNTIME_ADAPTERS__"';
+const RUNTIME_ADAPTERS_PATH = "node_modules/@gajae-code/coding-agent/src/extensibility/gjc-plugins/runtime-adapters.ts";
 
 function laneSwitchPatch(version: string): string | undefined {
 	return LANE_SWITCH_PATCHES[version];
@@ -38,7 +47,7 @@ function laneSwitchPatch(version: string): string | undefined {
 
 function laneSwitchDigest(version: string): string | undefined {
 	const patch = laneSwitchPatch(version);
-	return patch === undefined ? undefined : createHash("sha256").update(patch).digest("hex");
+	return patch === undefined ? undefined : createHash("sha256").update(`${patch}\0${LANE_POLICY_SOURCE}`).digest("hex");
 }
 
 async function defaultRunner(command: readonly string[], cwd: string): Promise<GjcInstallRunResult> {
@@ -98,6 +107,20 @@ async function applyInstallPatch(staging: string, version: string, runner: GjcIn
 			patchPath,
 		];
 		assertSuccessful(command, await runner(command, staging));
+		// The receipt covers the patch and the policy module, so an existing prefix
+		// that predates either is refused instead of running a half-installed lane.
+		const policyPath = join(staging, LANE_POLICY_PATH);
+		await mkdir(dirname(policyPath), { recursive: true, mode: 0o700 });
+		if (!LANE_POLICY_SOURCE.includes(LANE_POLICY_GUIDANCE_PLACEHOLDER))
+			throw new Error("the lane policy module lost its guidance path placeholder");
+		await writeFile(
+			policyPath,
+			LANE_POLICY_SOURCE.replace(
+				LANE_POLICY_GUIDANCE_PLACEHOLDER,
+				JSON.stringify(join(dirname(staging), version, RUNTIME_ADAPTERS_PATH)),
+			),
+			{ mode: 0o600 },
+		);
 		await writeFile(join(staging, LANE_SWITCH_RECEIPT), digest, { mode: 0o600 });
 	} finally {
 		await rm(patchPath, { force: true });
@@ -159,6 +182,20 @@ export async function installPinnedGjcWithoutFlip(options: {
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
+		// The receipt covers the patch and the policy module. A prefix installed from
+		// other bytes cannot run this build's lane host, so it is replaced rather than
+		// reused; the staging rename below cannot leave a half-installed prefix.
+		if (installed) {
+			const digest = laneSwitchDigest(version);
+			if (
+				digest !== undefined &&
+				(await readFile(join(versionDir, LANE_SWITCH_RECEIPT), "utf8").catch(() => undefined)) !== digest
+			) {
+				console.error(`gjc_lane_patch_stale version=${version} action=reinstall`);
+				await rm(versionDir, { recursive: true, force: true });
+				installed = false;
+			}
+		}
 
 		if (!installed) {
 			staging = await mkdtemp(join(layout.gjcPrefix, ".staging-"));
@@ -180,13 +217,6 @@ export async function installPinnedGjcWithoutFlip(options: {
 			await rename(staging, versionDir);
 			staging = undefined;
 		} else {
-			const digest = laneSwitchDigest(version);
-			if (
-				digest !== undefined &&
-				(await readFile(join(versionDir, LANE_SWITCH_RECEIPT), "utf8").catch(() => undefined)) !== digest
-			) {
-				throw new Error(`existing gjc ${version} lacks the required lane-switch patch; use a fresh private prefix`);
-			}
 			await verifyGjc(join(versionDir, "bin", "gjc"), versionDir, version, runner);
 		}
 

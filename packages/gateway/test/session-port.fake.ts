@@ -9,7 +9,6 @@ import {
 import type { GjcModelSelection, GjcServiceTier } from "../src/config";
 import { RelayStreamUnwrittenError, type SessionRelayStream } from "../src/orchestrator/broker";
 import type { FailedTurnEvidence } from "../src/orchestrator/failed-turn-evidence";
-import type { LaneSwitchSkip, LaneSwitchWindow } from "../src/orchestrator/lane-switch-skip";
 import type {
 	RunningHostJob,
 	SessionActivity,
@@ -135,16 +134,19 @@ export function steerRefused(message = "no running turn"): GjcCliError {
 }
 
 export class ScriptedSessionPort implements SessionPort {
-	/** The skip `work.status` surfaces; undefined means the session saved none. */
-	laneSwitchSkip?: (input: { sessionId: string } & LaneSwitchWindow) => Promise<LaneSwitchSkip | undefined>;
-	laneSwitchSkipSync?: (input: { sessionId: string } & LaneSwitchWindow) => LaneSwitchSkip | undefined;
 	readonly sends: SessionSendInput[] = [];
 	readonly sendAttempts: SessionSendInput[] = [];
 	readonly steers: SessionSteerInput[] = [];
 	readonly workerOutputReads: WorkerOutputInput[] = [];
 	readonly #workerOutputFixtures = new Map<string, CliResult>();
 	readonly binds: SessionBindInput[] = [];
-	readonly resumes: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
+	readonly resumes: Array<{
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+		prewalk?: boolean;
+	}> = [];
 	readonly inspections: Array<{ sessionId: string; repo: string }> = [];
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
@@ -325,7 +327,13 @@ export class ScriptedSessionPort implements SessionPort {
 		else this.#exitedHosts.delete(sessionId);
 	}
 
-	async resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding> {
+	async resume(input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+		prewalk?: boolean;
+	}): Promise<SessionBinding> {
 		this.resumes.push(input);
 		const failure = this.#resumeFailures.get(input.sessionId);
 		if (failure) throw failure;
@@ -739,6 +747,17 @@ export class ScriptedSessionPort implements SessionPort {
 			kind: "tool_execution_start",
 			rawKind: "tool_execution_start",
 			payload: tool ? { ...tool, toolCallStarted: true } : { toolCallStarted: true },
+			steerEcho: false,
+			idle: false,
+		});
+	}
+
+	/** A hidden custom message the lane policy steered, as the tail decoder reports it. */
+	emitLaneNotice(sessionId: string, content: string, customType = "prewalk-notice"): void {
+		this.#emit(sessionId, this.#inFlightOpRef(sessionId), {
+			kind: "message_end",
+			rawKind: "message_end",
+			payload: { role: "custom", customType, content },
 			steerEcho: false,
 			idle: false,
 		});

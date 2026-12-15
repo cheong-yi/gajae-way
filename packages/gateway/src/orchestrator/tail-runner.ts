@@ -1295,12 +1295,19 @@ function decodeEvent(kind: string, event: Record<string, unknown>, correlation: 
 		const role = typeof message.role === "string" ? message.role : "";
 		const text = role === "assistant" ? contentText(message.content) : undefined;
 		const id = typeof message.id === "string" ? message.id : undefined;
+		// A custom message keeps its type: the lane policy reports skips and a
+		// confirmed no_progress stop as hidden custom messages, not as speech.
+		const customType = typeof message.customType === "string" ? message.customType : undefined;
 		return {
 			kind: "message_end",
 			rawKind: "message_end",
 			...correlation,
 			...(id ? { eventId: id } : {}),
-			payload: { role, ...(message.content === undefined ? {} : { content: message.content }) },
+			payload: {
+				role,
+				...(customType === undefined ? {} : { customType }),
+				...(message.content === undefined ? {} : { content: message.content }),
+			},
 			...(text ? { assistantText: text } : {}),
 			steerEcho: role !== "assistant",
 			idle: false,

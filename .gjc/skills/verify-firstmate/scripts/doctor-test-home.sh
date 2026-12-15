@@ -12,6 +12,7 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 checkout=$(git -C "$script_dir" rev-parse --show-toplevel) || exit 2
 PIN=$(jq -r '.gjc.version // empty' "$TEST_HOME/bin/package.json" 2>/dev/null)
 PATCH=$checkout/packages/cli/src/patches/gajae-code/${PIN}-lane-switch.patch
+POLICY=$checkout/packages/cli/src/patches/gajae-code/gajaeway-lane.ts
 BINARY=$TEST_HOME/bin/gajaeway-gateway.new
 CONFIG=$TEST_HOME/config.json
 STAMP=$TEST_HOME/gjc/${PIN}/.lane-switch-patch.sha256
@@ -30,26 +31,48 @@ else
 	fail "config.work.prewalk is not true ($CONFIG)"
 fi
 
-# 2. The installed pin was patched with this checkout's matching patch bytes.
-#    A leftover receipt for an older version does not prove the running pin.
-expected=$(sha256sum -- "$PATCH" 2>/dev/null | cut -d' ' -f1)
+# 2. The installed pin was patched with this checkout's matching bytes: the patch
+#    and the lane policy module, NUL separated. A leftover receipt for an older
+#    version does not prove the running pin.
+expected=$(
+	{ cat -- "$PATCH" 2>/dev/null; printf '\0'; cat -- "$POLICY" 2>/dev/null; } | sha256sum | cut -d' ' -f1
+)
 recorded=$(tr -d '[:space:]' <"$STAMP" 2>/dev/null)
-if [[ -n $PIN && -f $PATCH && -n $expected && $recorded == "$expected" && $(readlink "$TEST_HOME/gjc/current" 2>/dev/null) == "$PIN" ]]; then
-	pass "pin $PIN patch sha256 $expected matches $STAMP"
+if [[ -n $PIN && -f $PATCH && -f $POLICY && -n $expected && $recorded == "$expected" ]] &&
+	[[ $(readlink "$TEST_HOME/gjc/current" 2>/dev/null) == "$PIN" ]]; then
+	pass "pin $PIN patch+policy sha256 $expected matches $STAMP"
 else
-	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) stamp=${recorded:-missing} patch=${expected:-missing} ($PATCH)"
+	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) stamp=${recorded:-missing} patch+policy=${expected:-missing} ($PATCH, $POLICY)"
 fi
 
-# 3. The deployed gateway binary carries the flag and the env name it forwards.
-for needle in prewalk GAJAEWAY_LANE_SWITCH; do
+# 3. The installed policy module points the executor guidance import at a real file
+#    in the prefix. The host copies extensions into a temp directory, so a path
+#    relative to the module breaks and the checklist silently ships without them.
+INSTALLED_POLICY=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/sdk/gajaeway-lane.ts
+adapters=$(sed -n 's/^const RUNTIME_ADAPTERS = "\(.*\)";$/\1/p' "$INSTALLED_POLICY" 2>/dev/null)
+if [[ -n $adapters && -f $adapters ]]; then
+	pass "installed policy imports guidance from $adapters"
+else
+	fail "installed policy does not name a readable guidance module ($INSTALLED_POLICY)"
+fi
+
+# 4. The deployed gateway binary carries the flag and the env names it forwards;
+#    the CLI binary carries the policy module it installs beside the pinned host.
+for needle in prewalk GAJAEWAY_LANE_POLICY; do
 	if grep -a -q -F -- "$needle" "$BINARY" 2>/dev/null; then
 		pass "$BINARY contains $needle"
 	else
 		fail "$BINARY does not contain $needle"
 	fi
 done
+CLI_BINARY=$TEST_HOME/bin/gajaeway
+if grep -a -q -F -- "gajaeway-lane.ts" "$CLI_BINARY" 2>/dev/null; then
+	pass "$CLI_BINARY contains gajaeway-lane.ts"
+else
+	fail "$CLI_BINARY does not contain the lane policy module"
+fi
 
-# 4. The running gateway daemon for this home is that binary. The broker for the
+# 5. The running gateway daemon for this home is that binary. The broker for the
 #    same home runs bin/gajaeway-gateway; only the daemon serves work lanes.
 daemons=()
 for proc in /proc/[0-9]*; do

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+	decodeStreamFrame,
 	isUnwrittenRelayRequest,
 	MAX_RELAY_REQUEST_FRAME_BYTES,
 	RelayClosedError,
@@ -46,4 +47,31 @@ test("request frames enforce the UTF-8 byte limit before writing and keep the re
 	});
 	expect(relay.requests.map((request) => request.operation)).toEqual(["boundary", "small"]);
 	await handle.close();
+});
+
+test("a custom message keeps its type, so the lane policy's notice is readable", () => {
+	const [notice] = decodeStreamFrame({
+		type: "event",
+		kind: "message_end",
+		commandId: "command-1",
+		turnId: "turn-1",
+		payload: {
+			event: {
+				message: { role: "custom", customType: "prewalk-notice", content: "no_progress read repeated 8 times" },
+			},
+		},
+	});
+	expect(notice?.payload).toEqual({
+		role: "custom",
+		customType: "prewalk-notice",
+		content: "no_progress read repeated 8 times",
+	});
+	// An assistant message stays speech and carries no custom type.
+	const [speech] = decodeStreamFrame({
+		type: "event",
+		kind: "message_end",
+		payload: { event: { message: { role: "assistant", content: [{ type: "text", text: "done" }] } } },
+	});
+	expect(speech?.payload).toEqual({ role: "assistant", content: [{ type: "text", text: "done" }] });
+	expect(speech?.assistantText).toBe("done");
 });

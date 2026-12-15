@@ -1323,6 +1323,8 @@ export interface WorkAttemptRuntime {
 	readonly sendEvidence: { readonly source: "receipt" | "status"; readonly observedAt: string } | null;
 	/** Turn-end proof from lifecycle or live idle reconciliation; a missing receipt alone is not proof. */
 	readonly turnEndObservedAt?: string;
+	/** The lane policy's recorded skip, taken from the extension's notice frame. */
+	readonly laneSwitchSkip?: LaneSwitchSkipRecord;
 	readonly terminal: WorkAttemptTerminalEvidence | null;
 	readonly output: WorkAttemptOutput;
 	readonly parent: WorkParent | null;
@@ -1336,8 +1338,17 @@ export interface WorkAttemptRuntime {
 	readonly version: number;
 }
 
+export interface LaneSwitchSkipRecord {
+	readonly reason: string;
+	readonly detail?: string;
+	readonly at: string;
+}
+
 export type WorkAttemptPatch = Partial<
-	Pick<WorkAttemptRuntime, "sendPhase" | "sendEvidence" | "turnEndObservedAt" | "terminal" | "output" | "successor">
+	Pick<
+		WorkAttemptRuntime,
+		"sendPhase" | "sendEvidence" | "turnEndObservedAt" | "terminal" | "output" | "successor" | "laneSwitchSkip"
+	>
 >;
 export interface WorkAttemptSettlement extends WorkAttemptPatch {
 	readonly decision: WorkAttemptRequestedDecision;
@@ -1590,6 +1601,10 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	}
 	workAssert(value.sendPhase !== "accepted" || value.sendEvidence !== null);
 	workAssert(value.turnEndObservedAt === undefined || workTime(value.turnEndObservedAt));
+	if (value.laneSwitchSkip !== undefined) {
+		workAssert(workString(value.laneSwitchSkip.reason, 64) && workTime(value.laneSwitchSkip.at));
+		workAssert(workString(value.laneSwitchSkip.detail ?? "", 120) || value.laneSwitchSkip.detail === undefined);
+	}
 	if (value.terminal !== null) {
 		const terminal = value.terminal;
 		workAssert(["broker", "local"].includes(terminal.kind) && workTime(terminal.observedAt));
@@ -2046,6 +2061,7 @@ export class WorkGroup {
 			"terminal",
 			"output",
 			"successor",
+			"laneSwitchSkip",
 		] as const;
 		workAssert(Object.keys(patch).every((key) => (patchedFields as readonly string[]).includes(key)));
 		const changed = patchedFields.some((field) => {
@@ -2313,7 +2329,15 @@ export class WorkGroup {
 	}
 
 	#workPatched(current: WorkAttemptRuntime, patch: WorkAttemptPatch): WorkAttemptRuntime {
-		const allowed = new Set(["sendPhase", "sendEvidence", "turnEndObservedAt", "terminal", "output", "successor"]);
+		const allowed = new Set([
+			"sendPhase",
+			"sendEvidence",
+			"turnEndObservedAt",
+			"terminal",
+			"output",
+			"successor",
+			"laneSwitchSkip",
+		]);
 		workAssert(Object.keys(patch).every((key) => allowed.has(key)));
 		const next = { ...current, ...patch, version: current.version + 1 };
 		validateWorkRuntime(next, this.instanceId);

@@ -74,6 +74,7 @@ import {
 import { staleJournalKeys } from "../store/groups/journal";
 import {
 	type LaneReportRow,
+	type LaneSwitchSkipRecord,
 	resolveLaneReportOrigin,
 	terminalEvidence,
 	unresolvedTerminalReceipt,
@@ -113,7 +114,6 @@ import {
 	type SweepNomination,
 	workSessionKey,
 } from "./lane-governor";
-import type { LaneSwitchSkip } from "./lane-switch-skip";
 import { sanitizeDiagnostic } from "./rebind";
 import {
 	isRefusedAnswer,
@@ -211,10 +211,8 @@ const reasons = new Set([
 	"output_unavailable",
 	"no_progress",
 ]);
-/** Same tool, same arguments, and same result, this many times in a row, ends the attempt. */
-const REPEATED_TOOL_STOP = 8;
-/** Tool starts waiting for their end; a lost end never grows the record past this. */
-const PENDING_TOOL_ARGS_MAX = 64;
+/** The lane policy's hidden custom message; its content names the outcome. */
+const LANE_NOTICE_TYPE = "prewalk-notice";
 /** Minimum spacing between streamed-frame activity writes for one attempt. */
 const ACTIVITY_TOUCH_MS = 1_000;
 const HOST_LOST_GRACE_MS = 30_000;
@@ -305,16 +303,6 @@ interface Observer {
 	wakeRequested?: boolean;
 	touchedAt?: number;
 	turnEndObservedAt?: string;
-	/**
-	 * Arguments of started tool calls, by tool call id. GJC's tool end carries no
-	 * arguments, so the end is matched to its start here.
-	 */
-	toolArgs?: Map<string, string>;
-	/** Same tool, arguments, and result seen on the previous tool end. */
-	repeatedToolSignature?: string;
-	repeatedToolCount?: number;
-	/** The repeat stop is closing the session, or has closed it. */
-	noProgressStop?: boolean;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
 	goneSince?: number;
 	/** First positive live=false inspect while terminal/missing status remains readable. */
@@ -823,13 +811,7 @@ export class WorkLaneManager {
 			terminal.status,
 			pendingOutput,
 			terminal.refusalCode,
-			runtime.sessionId
-				? this.#port.laneSwitchSkipSync?.({
-						sessionId: runtime.sessionId,
-						startedAt: runtime.startedAt,
-						endedAt,
-					})
-				: undefined,
+			runtime.laneSwitchSkip,
 		);
 		// Note: settleForceRetiredAttempt is synchronous, so we don't have repo facts here
 		let decision: "report" | "suppressed" | "no_target" | "wake_unaccepted";
@@ -2626,7 +2608,16 @@ export class WorkLaneManager {
 		if (state?.live === undefined)
 			throw new GjcCliUnavailableError(`liveness of ${prior.sessionId} is unknown; correction waits`);
 		try {
-			return await this.#port.resume({ sessionId: prior.sessionId, repo, originKey: sessionKey, epoch: prior.epoch });
+			// A correction keeps the lane policy it was created with: the repeat stop
+			// still applies, and the prewalk choice is the lane's stored one.
+			const prewalk = this.#db.work.lanePrewalk(sessionKey);
+			return await this.#port.resume({
+				sessionId: prior.sessionId,
+				repo,
+				originKey: sessionKey,
+				epoch: prior.epoch,
+				...(prewalk === undefined ? {} : { prewalk }),
+			});
 		} catch (error) {
 			if (authority(error)) throw error;
 			if (error instanceof SessionUnresumableError) return unresumable(error.message);
@@ -3670,20 +3661,9 @@ export class WorkLaneManager {
 		const key = workSessionKey(name);
 		const prewalk = this.#db.work.lanePrewalk(key);
 		const binding = this.#db.bindings.getSessionRecord(key);
-		// A settled attempt keeps the session that ran it; the binding is cleared on
-		// settle, and a correction may share its predecessor's session, so the turn's
-		// window decides which skip belongs to this attempt.
-		const newest = job.attempts.at(-1);
-		const switchSkip =
-			newest === undefined
-				? undefined
-				: await this.#port.laneSwitchSkip?.({
-						sessionId: newest.sessionId,
-						startedAt: newest.startedAt,
-						...(newest.endedAt === undefined ? {} : { endedAt: newest.endedAt }),
-					});
 		const attempt = job.attempts.at(-1);
 		const runtime = attempt && this.#db.work.workAttemptGet(attempt.opRef);
+		const switchSkip = attempt ? this.#db.work.workAttemptGet(attempt.opRef)?.laneSwitchSkip : undefined;
 		const provenance = this.#successorProvenance(name);
 		const successor = this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successor")?.successor;
 		let opUnavailable = false;
@@ -4150,7 +4130,7 @@ export class WorkLaneManager {
 					} else if (frame.kind === "agent_start") {
 						observer.tail?.setTurnRunning(true);
 					}
-					this.#noteRepeatedTool(observer, frame);
+					this.#noteLaneNotice(observer, frame);
 					this.#schedule(observer, 0);
 					if (frame.commandId !== undefined || frame.turnId !== undefined) this.#touch(observer);
 				},
@@ -4176,131 +4156,40 @@ export class WorkLaneManager {
 			});
 	}
 	/**
-	 * Counts tool calls that repeat the same tool, arguments, and result back to back.
-	 * A tool end whose start was not seen is not counted: without its arguments, two
-	 * different calls with the same output cannot be told apart.
+	 * Records the lane policy's outcome from the hidden notice the extension steers.
+	 *
+	 * A skip is attempt evidence, so the report and status can say why the lane kept
+	 * its planning model. A `no_progress` notice is the extension's confirmed stop:
+	 * the run aborts after it, so the gateway records the durable terminal here
+	 * instead of closing the session itself. Both keep the old guards: the attempt
+	 * is still open, has no terminal, and its turn has not ended.
 	 */
-	#noteRepeatedTool(observer: Observer, frame: { rawKind: string; payload: Record<string, unknown> }): void {
-		const toolCallId = frame.payload.toolCallId;
-		if (typeof toolCallId !== "string" || toolCallId.length === 0) {
-			// An end that cannot be paired with its start may have been different work.
-			if (frame.rawKind === "tool_execution_end") {
-				observer.repeatedToolSignature = undefined;
-				observer.repeatedToolCount = 0;
-			}
-			return;
-		}
-		if (frame.rawKind === "tool_execution_start") {
-			// The decoder omits `args` when the event carried none. Two such calls with the same
-			// tool and result are not provably the same work, so neither is counted.
-			if (frame.payload.args === undefined) {
-				observer.repeatedToolSignature = undefined;
-				observer.repeatedToolCount = 0;
-				return;
-			}
-			observer.toolArgs ??= new Map();
-			if (observer.toolArgs.size >= PENDING_TOOL_ARGS_MAX) observer.toolArgs.clear();
-			observer.toolArgs.set(toolCallId, JSON.stringify(frame.payload.args));
-			return;
-		}
-		if (frame.rawKind !== "tool_execution_end") return;
-		const args = observer.toolArgs?.get(toolCallId);
-		observer.toolArgs?.delete(toolCallId);
-		const toolName = frame.payload.toolName;
-		const resultDigest = frame.payload.resultDigest;
-		if (
-			args === undefined ||
-			typeof toolName !== "string" ||
-			toolName.length === 0 ||
-			typeof resultDigest !== "string" ||
-			resultDigest.length === 0
-		) {
-			// A call that cannot be compared breaks the streak: it may have been different work.
-			observer.repeatedToolSignature = undefined;
-			observer.repeatedToolCount = 0;
-			return;
-		}
-		const signature = `${toolName}\0${args}\0${resultDigest}`;
-		if (observer.repeatedToolSignature === signature)
-			observer.repeatedToolCount = (observer.repeatedToolCount ?? 0) + 1;
-		else {
-			observer.repeatedToolSignature = signature;
-			observer.repeatedToolCount = 1;
-		}
-		if (observer.repeatedToolCount < REPEATED_TOOL_STOP || observer.noProgressStop) return;
-		observer.noProgressStop = true;
-		this.#stopNoProgress(observer).catch((error: unknown) => {
-			console.error(`work_no_progress_stop_failed opRef=${observer.runtime.opRef} detail=${failureReason(error)}`);
-		});
-	}
-	/**
-	 * Closes the looping session first and records `no_progress` only once it is closed, so
-	 * the attempt never settles while its session still runs. The close holds the lane's
-	 * session lock, the same lock settlement and every start take, so it can only close the
-	 * session of this still-open attempt, never a successor's turn. A failed close records
-	 * nothing, and the next full run of repeats tries again. A failure before the close
-	 * started re-arms the same retry; one after it cannot re-close, so recovery settles
-	 * the attempt from the closed host.
-	 */
-	/** The turn's own end was seen, recorded or not yet persisted; its outcome is the result. */
-	#turnEnded(observer: Observer, runtime: WorkAttemptRuntime): boolean {
-		return runtime.turnEndObservedAt !== undefined || observer.turnEndObservedAt !== undefined;
-	}
-	async #stopNoProgress(observer: Observer): Promise<void> {
-		const opRef = observer.runtime.opRef;
-		const open = () => {
-			if (!this.#writeCurrent(observer)) return undefined;
-			const runtime = this.#db.work.workAttemptGet(opRef);
-			if (!runtime || runtime.settledAt !== null || runtime.terminal || this.#turnEnded(observer, runtime))
-				return undefined;
-			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
-			return binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch ? runtime : undefined;
-		};
-		// Set only once the close has been confirmed: what fails after that point cannot retry it.
-		let closed = false;
-		let stopped: boolean;
-		try {
-			const first = open();
-			if (!first) return;
-			stopped = await this.#port.runExclusive(first.sessionKey, async () => {
-				const before = open();
-				if (!before) return false;
-				try {
-					await this.#port.close({ sessionId: before.sessionId, repo: before.cwd });
-				} catch (error) {
-					console.error(`work_no_progress_close_failed opRef=${opRef} detail=${failureReason(error)}`);
-					observer.noProgressStop = false;
-					observer.repeatedToolCount = 0;
-					return false;
-				}
-				closed = true;
-				// The lock kept every start out, so the attempt and binding are still this one's
-				// unless the attempt ended on its own while the close ran; then its outcome stands.
-				// A torn-down observer writes nothing; recovery settles the attempt from the closed host.
-				if (!this.#writeCurrent(observer)) return false;
-				const runtime = this.#db.work.workAttemptGet(opRef);
-				if (!runtime || runtime.settledAt !== null || runtime.terminal || this.#turnEnded(observer, runtime))
-					return false;
-				const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
-					terminal: { kind: "local", observedAt: this.#at(), reasonCode: "no_progress" },
-				});
-				if (!updated) return false;
-				console.error(`work_no_progress opRef=${opRef} session=${runtime.sessionId} repeats=${REPEATED_TOOL_STOP}`);
-				return true;
+	#noteLaneNotice(observer: Observer, frame: { rawKind: string; payload: Record<string, unknown> }): void {
+		if (frame.rawKind !== "message_end" || frame.payload.customType !== LANE_NOTICE_TYPE) return;
+		const content = typeof frame.payload.content === "string" ? frame.payload.content : "";
+		const runtime = this.#db.work.workAttemptGet(observer.runtime.opRef);
+		if (!runtime || runtime.settledAt !== null || runtime.terminal) return;
+		if (runtime.turnEndObservedAt !== undefined || observer.turnEndObservedAt !== undefined) return;
+		if (content.startsWith("lane_model_switch skip ")) {
+			const rest = content.slice("lane_model_switch skip ".length);
+			const separator = rest.indexOf(": ");
+			const reason = (separator === -1 ? rest : rest.slice(0, separator)).slice(0, 64);
+			const detail = separator === -1 ? undefined : rest.slice(separator + 2).slice(0, 120);
+			if (reason.length === 0) return;
+			const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
+				laneSwitchSkip: { reason, ...(detail === undefined ? {} : { detail }), at: this.#at() },
 			});
-		} catch (error) {
-			if (closed) {
-				// The session is closed, so a repeat must not close it again; recovery settles it.
-				console.error(`work_no_progress_record_failed opRef=${opRef} detail=${failureReason(error)}`);
-				return;
-			}
-			// Nothing ended the session yet: the next full run of repeats may try again.
-			console.error(`work_no_progress_stop_failed opRef=${opRef} detail=${failureReason(error)}`);
-			observer.noProgressStop = false;
-			observer.repeatedToolCount = 0;
+			if (updated) console.error(`work_lane_switch_skip opRef=${runtime.opRef} reason=${reason}`);
+			this.#schedule(observer, 0);
 			return;
 		}
-		if (stopped) this.#schedule(observer, 0);
+		if (!content.startsWith("no_progress ")) return;
+		const updated = this.#updateAttempt(runtime.opRef, runtime.version, {
+			terminal: { kind: "local", observedAt: this.#at(), reasonCode: "no_progress" },
+		});
+		if (!updated) return;
+		console.error(`work_no_progress opRef=${runtime.opRef} session=${runtime.sessionId} source=lane_policy`);
+		this.#schedule(observer, 0);
 	}
 	/**
 	 * Advances the persisted `work jobs` `last=` activity checkpoint on real
@@ -4782,11 +4671,7 @@ export class WorkLaneManager {
 				runtime.terminal?.status,
 				false,
 				runtime.terminal?.refusalCode,
-				await this.#port.laneSwitchSkip?.({
-					sessionId: runtime.sessionId,
-					startedAt: runtime.startedAt,
-					...(runtime.terminal?.observedAt === undefined ? {} : { endedAt: runtime.terminal.observedAt }),
-				}),
+				runtime.laneSwitchSkip,
 			);
 			let decision: "report" | "suppressed" | "no_target" | "wake_unaccepted";
 			let admission: WorkAttemptAdmission | undefined;
@@ -6326,7 +6211,7 @@ export function reportText(
 	status?: PromptStatusBody,
 	pendingOutput = false,
 	refusalCode?: string,
-	switchSkip?: LaneSwitchSkip,
+	switchSkip?: LaneSwitchSkipRecord,
 ): string {
 	const checks = facts?.checkStatus;
 	const checksVerified =

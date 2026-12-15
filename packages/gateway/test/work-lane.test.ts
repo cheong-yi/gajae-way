@@ -637,173 +637,81 @@ test("a resumed job restored without a meta key follows the current config", asy
 	expect(binds.at(-1)?.prewalk).toBe(false);
 });
 
-test("eight identical tool results end the lane and close the session", async () => {
+test("a lane skip notice is recorded and surfaces in work.status", async () => {
 	const f = await fixture();
-	const result = await started(f, "a", origin);
-	const end = (resultDigest: string) =>
-		f.port.emitToolCall(result.sessionId, "bash", {
-			args: { command: "ls -la ../repo" },
-			resultDigest,
-		});
-	for (let i = 0; i < 7; i++) end("same");
-	await Bun.sleep(40);
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
-	expect(f.port.closes).toEqual([]);
-	end("same");
-	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode === "no_progress");
-	await until(() => f.port.closes.some((close) => close.sessionId === result.sessionId && close.ifIdle !== true));
-	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
-});
-
-test("a different tool result resets the repeat count", async () => {
-	const f = await fixture();
-	const result = await started(f, "a", origin);
-	for (let i = 0; i < 7; i++)
-		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "a" });
-	f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "b" });
-	for (let i = 0; i < 6; i++)
-		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "b" });
-	await Bun.sleep(40);
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
-	expect(f.port.closes).toEqual([]);
-});
-
-test("an end that cannot be compared breaks the repeat streak", async () => {
-	const f = await fixture();
-	const result = await started(f, "a", origin);
-	const repeat = () => f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "same" });
-	for (let i = 0; i < 7; i++) repeat();
-	// A different call whose start the tail missed: unknown work between the repeats.
-	f.port.emitToolCall(result.sessionId, "bash", { args: { command: "make" }, resultDigest: "built", start: false });
-	repeat();
-	for (let i = 0; i < 6; i++) repeat();
-	// An end with no tool call id at all breaks the streak the same way.
-	f.port.emitToolEnd(result.sessionId, "bash");
-	repeat();
-	await Bun.sleep(40);
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
-	expect(f.port.closes).toEqual([]);
-});
-
-test("a no-progress close holds the lane lock, so no successor runs while it is in flight", async () => {
-	const f = await fixture();
-	const result = await started(f, "a", origin);
-	let release!: () => void;
-	f.port.closeGate = new Promise((resolve) => {
-		release = resolve;
+	const started = await f.manager.start({ name: "a", text: "switch to a cheaper model", cwd: f.directory });
+	if (!started.started) throw new Error("unexpected hold");
+	f.port.emitLaneNotice(started.sessionId, "lane_model_switch skip same_model_and_level: opencode-go/x:high");
+	await until(() => f.db.work.workAttemptGet(started.opRef)?.laneSwitchSkip !== undefined);
+	expect(await f.manager.status({ name: "a" })).toMatchObject({
+		modelSwitchSkip: { reason: "same_model_and_level", detail: "opencode-go/x:high" },
 	});
-	for (let i = 0; i < 8; i++)
-		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls -la ../repo" }, resultDigest: "same" });
-	await until(() => f.port.closes.length === 1);
-	// The turn ends on its own while the close is in flight. Without the lock it would settle
-	// and a successor would run a turn in the session the close is about to end.
-	f.port.complete(result.opRef, "done after all");
-	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal != null);
-	const sends = f.port.sends.length;
-	const successor = f.manager
-		.start({ name: "a", text: "next", cwd: f.directory, resume: true })
-		.catch((error) => error);
-	await Bun.sleep(150);
-	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
-	expect(f.port.sends).toHaveLength(sends);
-	release();
-	await successor;
-	// The natural outcome stands; the stop does not overwrite it.
-	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).not.toBe("no_progress");
+	expect(f.port.closes).toEqual([]);
 });
 
-test("a turn end seen during the close keeps the turn's own outcome", async () => {
+test("a skip notice without a detail keeps the bare reason", async () => {
 	const f = await fixture();
-	const result = await started(f, "a", origin);
-	let release!: () => void;
-	f.port.closeGate = new Promise((resolve) => {
-		release = resolve;
+	const started = await f.manager.start({ name: "a", text: "work", cwd: f.directory });
+	if (!started.started) throw new Error("unexpected hold");
+	f.port.emitLaneNotice(started.sessionId, "lane_model_switch skip no_executor_model");
+	await until(() => f.db.work.workAttemptGet(started.opRef)?.laneSwitchSkip !== undefined);
+	const runtime = f.db.work.workAttemptGet(started.opRef);
+	expect(runtime?.laneSwitchSkip).toMatchObject({ reason: "no_executor_model" });
+	expect(runtime?.laneSwitchSkip?.detail).toBeUndefined();
+});
+
+test("the report carries the recorded switch skip even with a long output", () => {
+	const output = {
+		disposition: "available" as const,
+		reads: 0,
+		nextReadAt: null,
+		excerpt: "x".repeat(8_000),
+		proof: null,
+		knownSilence: null,
+	};
+	const text = reportText("a", "completed", "end_turn", "op-ref", output, undefined, undefined, false, undefined, {
+		reason: "same_model_and_level",
+		detail: "opencode-go/x:high",
+		at: "2026-12-14T08:01:26.386Z",
 	});
-	for (let i = 0; i < 8; i++)
-		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls -la ../repo" }, resultDigest: "same" });
-	await until(() => f.port.closes.length === 1);
-	// The lifecycle end arrives before any terminal status is persisted.
-	f.port.emitTurnEnd(result.sessionId, result.opRef, "agent_end");
-	await Bun.sleep(60);
-	release();
-	await Bun.sleep(60);
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).not.toBe("no_progress");
+	expect(text).toContain("switch=skip reason=same_model_and_level switchDetail=opencode-go/x:high");
+	expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(2048);
+	// No skip, no line.
+	expect(reportText("a", "completed", "end_turn", "op-ref", output)).not.toContain("switch=skip");
 });
 
-test("different arguments with the same result never end the lane", async () => {
+test("a no_progress notice records the terminal and the lane settles without a gateway close", async () => {
 	const f = await fixture();
-	const result = await started(f, "a", origin);
-	// Distinct commands that all print nothing, such as `git add` of different files.
-	for (let i = 0; i < 20; i++)
-		f.port.emitToolCall(result.sessionId, "bash", { args: { command: `git add file-${i}` }, resultDigest: "empty" });
-	// An end whose start the tail never saw carries no arguments, so it is not counted.
-	for (let i = 0; i < 20; i++)
-		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls" }, resultDigest: "same", start: false });
-	await Bun.sleep(40);
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
+	const started = await f.manager.start({ name: "a", text: "work", cwd: f.directory });
+	if (!started.started) throw new Error("unexpected hold");
+	f.port.emitLaneNotice(started.sessionId, "no_progress bash repeated 8 times");
+	await until(() => f.db.work.workAttemptGet(started.opRef)?.terminal?.reasonCode === "no_progress");
+	f.port.complete(started.opRef, "stopped");
+	await until(() => f.db.work.workAttemptGet(started.opRef)?.settledAt != null);
+	// The extension stopped the run; the gateway never closes the host itself.
 	expect(f.port.closes).toEqual([]);
 });
 
-test("a tool start that omits arguments never builds a repeat streak", async () => {
+test("a lane notice after the turn ended never rewrites its outcome", async () => {
 	const f = await fixture();
-	const result = await started(f, "a", origin);
-	// The decoder omits `args` for an event that carried none. The same tool with the same
-	// result is then not provably the same work, so no run of them may stop the lane.
-	for (let i = 0; i < 12; i++) f.port.emitToolCall(result.sessionId, "bash", { resultDigest: "same" });
+	const started = await f.manager.start({ name: "a", text: "work", cwd: f.directory });
+	if (!started.started) throw new Error("unexpected hold");
+	f.port.emitTurnEnd(started.sessionId, started.opRef, "agent_end");
+	await Bun.sleep(20);
+	f.port.emitLaneNotice(started.sessionId, "no_progress bash repeated 8 times");
 	await Bun.sleep(40);
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
-	expect(f.port.closes).toEqual([]);
+	expect(f.db.work.workAttemptGet(started.opRef)?.terminal?.reasonCode).not.toBe("no_progress");
 });
 
-test("a failure before the no-progress close re-arms the stop", async () => {
+test("an unrelated custom message is ignored", async () => {
 	const f = await fixture();
-	const result = await started(f, "a", origin);
-	const repeat = () =>
-		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls -la ../repo" }, resultDigest: "same" });
-	for (let i = 0; i < 7; i++) repeat();
-	const get = f.db.work.workAttemptGet.bind(f.db.work);
-	let failed = false;
-	const read = spyOn(f.db.work, "workAttemptGet").mockImplementation((opRef) => {
-		// Only the stop's own read fails, once: its first step is this record.
-		if (!failed && opRef === result.opRef && (new Error().stack ?? "").includes("stopNoProgress")) {
-			failed = true;
-			throw new Error("work attempt record unavailable");
-		}
-		return get(opRef);
-	});
-	// The eighth repeat reaches the stop, whose first attempt-record read fails.
-	repeat();
-	await until(() => failed);
-	read.mockRestore();
+	const started = await f.manager.start({ name: "a", text: "work", cwd: f.directory });
+	if (!started.started) throw new Error("unexpected hold");
+	f.port.emitLaneNotice(started.sessionId, "no_progress bash repeated 8 times", "some-other-type");
 	await Bun.sleep(40);
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
-	expect(f.port.closes).toEqual([]);
-	// Nothing ended the session, so the next full run of repeats tries again and stops it.
-	for (let i = 0; i < 8; i++) repeat();
-	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode === "no_progress");
-	expect(f.port.closes).toHaveLength(1);
-});
-
-test("a failed close records no stop, and the next run of repeats closes the session", async () => {
-	const f = await fixture();
-	const result = await started(f, "a", origin);
-	f.port.closeOutcomes.set(result.sessionId, [new Error("broker busy")]);
-	const repeat = () =>
-		f.port.emitToolCall(result.sessionId, "bash", { args: { command: "ls -la ../repo" }, resultDigest: "same" });
-	for (let i = 0; i < 8; i++) repeat();
-	await until(() => f.port.closes.length === 1);
-	await Bun.sleep(40);
-	// The session is still running, so the attempt stays open.
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal).toBeNull();
-	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
-	for (let i = 0; i < 7; i++) repeat();
-	await Bun.sleep(40);
-	expect(f.port.closes).toHaveLength(1);
-	repeat();
-	await until(() => f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode === "no_progress");
-	expect(f.port.closes).toHaveLength(2);
-	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(started.opRef);
+	expect(runtime?.terminal).toBeNull();
+	expect(runtime?.laneSwitchSkip).toBeUndefined();
 });
 
 test("work.start during a broker restart waits for broker readiness and starts the lane", async () => {
@@ -14395,26 +14303,17 @@ for (const [label, source] of [
 		});
 	});
 
-test("work.status surfaces the session's last skipped /prewalk switch", async () => {
-	const f = await disposableFixture();
+test("work.status surfaces the lane policy's recorded switch skip", async () => {
+	const f = await fixture();
 	const started = await f.manager.start({ name: "a", text: "switch to a cheaper model", cwd: f.directory });
-	expect(started).toMatchObject({ started: true });
-	const reads: Array<{ sessionId: string; startedAt: string; endedAt?: string }> = [];
-	f.port.laneSwitchSkip = async ({ sessionId, startedAt, endedAt }) => {
-		reads.push({ sessionId, startedAt, endedAt });
-		return {
-			reason: "same_model_and_level",
-			detail: "opencode-go/x:high",
-			at: "2026-12-13T08:35:23.001Z",
-		};
-	};
+	if (!started.started) throw new Error("unexpected hold");
+	f.port.emitLaneNotice(started.sessionId, "lane_model_switch skip same_model_and_level: opencode-go/x:high");
+	await until(() => f.db.work.workAttemptGet(started.opRef)?.laneSwitchSkip !== undefined);
 	expect(await f.manager.status({ name: "a" })).toMatchObject({
 		modelSwitchSkip: { reason: "same_model_and_level", detail: "opencode-go/x:high" },
 	});
-	// The attempt's session is the one that recorded the skip; a settled binding keeps no id.
-	expect(reads).toHaveLength(1);
-	const attempt = f.job("a").attempts.at(-1);
-	expect(reads[0]?.sessionId === attempt?.sessionId && reads[0]?.startedAt === attempt?.startedAt).toBe(true);
-	f.port.laneSwitchSkip = async () => undefined;
-	expect((await f.manager.status({ name: "a" })).modelSwitchSkip).toBeUndefined();
+	// A lane that never skipped surfaces nothing.
+	const other = await f.manager.start({ name: "b", text: "work", cwd: f.directory });
+	if (!other.started) throw new Error("unexpected hold");
+	expect((await f.manager.status({ name: "b" })).modelSwitchSkip).toBeUndefined();
 });
