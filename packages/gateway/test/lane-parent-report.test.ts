@@ -448,6 +448,22 @@ test("settled FirstMate lane reports once through the native lane_report wake; t
 	expect(chatMessages(f).filter((frame) => frame.payload.text === relay)).toMatchObject([
 		{ payload: { text: relay, origin: paneOrigin } },
 	]);
+	// The same pointer also wakes the first mate in its own thread, once.
+	const copy = await eventually(
+		() =>
+			f.port.sends.filter((send) => send.sessionId !== persona.sessionId && send.text.includes("[FirstMate fmreport]")),
+		(items) => items.length === 1,
+		"first mate copy wake",
+	);
+	expect(copy[0]!.text).toContain(`inspect: work inspect fmreport --task fmreport-task --op ${start.result.opRef}`);
+	expect(f.database.inbox.turnRows(copy[0]!.opRef)).toMatchObject([
+		expect.objectContaining({
+			message_id: `${settled.reportId}:firstmate`,
+			source: "lane_report",
+			origin_key: originKey(origin),
+		}),
+	]);
+	f.port.complete(copy[0]!.opRef, "[SILENT]");
 }, 20_000);
 
 test("AC-C idle persona is woken with one send carrying the internal lane report", async () => {
