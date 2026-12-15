@@ -123,7 +123,7 @@ The installed build is the `release/merge-20261215` tree at `f642050b6` (gateway
 - `no-progress`: `nop2-20261215T1107Z`, session `e832315e-5464-497a-bfe1-0fbc32294b0c`, `work_no_progress` at 11:06:43Z.
 - `pr-watch-monitor`: monitor `ad892240`, PR 966, message `1582353319492452383`; the merge and close line stays script-tested only per the feature file.
 - `uncertain-receipt`: `uncertain-receipt-check.sh` exited 0; no live receipt was produced.
-- `operator-wait-retire`: run `op2-20261215T134956Z`; timed sweep, one parent report, worktree kept, live force refusal, forced retire on a dead host, dead-session sweep, and nested `source_op_ref` passed. `manual-stranded-retire` failed: the current lane governor returns bare `no bound lane for that name` and leaves the hold to `work dispose`; the feature file expects `no bound lane for that name; its job is already aborted`. No product code was changed in this sweep.
+- `operator-wait-retire`: run `op2-20261215T134956Z`; timed sweep, one parent report, worktree kept, live force refusal, forced retire on a dead host, dead-session sweep, and nested `source_op_ref` passed. `manual-stranded-retire` was updated to upstream `4522be2f1` behaviour (retire refuses with bare `no bound lane for that name`, then `work dispose` ends the hold) and passed in `opd-20261215T152036Z`. No product code was changed in this sweep.
 
 ## Evidence
 
