@@ -42,3 +42,7 @@ Steps:
 - The check-driven correction bound is per task, not per cycle, and it survives a settled cycle. Two corrections are the cap (`AWAITING_CHECKS_RETRY_LIMIT`). After that the next correction is refused with `checks_correction_bound`; the secondmate reports the red cycle instead.
 - `mandate.checkRetries` was removed. An old assignment JSON in the database still loads, and so does a stored checks-cause attempt; neither new input nor a new prepare can create one.
 - A correction while the job is `awaiting_checks` is still refused with `correction_predecessor_not_settled`. Answer a red cycle only after its report, when the job is `attempt_ended`.
+
+## Observed on 2026-12-15
+
+- The missing-origin bug again: lane `wake-20261215` completed on a repository with no remote and sat in `awaiting_checks` with no pull request. That state is not a passing checks cycle.

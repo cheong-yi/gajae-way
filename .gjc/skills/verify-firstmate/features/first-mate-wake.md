@@ -40,3 +40,10 @@ Steps:
 - Only the pane's copy of a red checks report admits a correction. The first mate's copy names the outcome without that identity.
 - The nudge is in-memory after the commit. A crash between commit and nudge is covered by the persona's pending-inbox sweep; the row is durable either way.
 - The TLA+ model and TLC result are under `docs/models/firstmate-wake/`. They are the design proof; this file is the live proof, and they are not interchangeable.
+
+## Observed on the build installed at 2026-12-15T10:03Z
+
+- Lane `wake-20261215` (thread `1582340654686535691`) and lane `wake2-20261215` (thread `1582343214726389832`, `done` through the green stub checks) each wrote one pane pointer row and one copy row, `lane-report-<hash>:firstmate` with `source=lane_report` and `origin_key` the assignment thread. `wake-20261215` completed with no origin remote and sat in `awaiting_checks`; its copy was still written at attempt settle.
+- The first mate's own session `e81bbdec-489e-4a6e-9cf5-48256c35d448` in thread `1582343214726389832` ran a turn from that copy and answered in its thread at 10:28:15 UTC. No wake was posted to it.
+- After restarting `gajaeway-test-gateway` at 10:29 UTC the count stayed: two `:firstmate` rows in the whole database, one per lane. The second start attempt in the same thread was refused with `immutable_assignment_conflict` while the first assignment was unsettled.
+- The lane was started by the pane's own persona; the operator only posted the thread mention and recorded the assignment.

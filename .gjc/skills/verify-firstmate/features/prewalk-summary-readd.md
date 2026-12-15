@@ -37,3 +37,9 @@ Steps:
 - The guidance comes from the executor role's rendered appendix. When that render fails, the lane still adds the checklist and logs the fallback.
 - A persona session never carries the lane policy, so it never re-adds this checklist.
 - A compaction that happens before the switch has nothing to put back.
+
+## Observed on 2026-12-15
+
+- The re-add itself is unit-tested in `lane-extension.test.ts` (`compaction` block). It was not proven live on this build.
+- Attempts: threshold `12000` (lane `cp-20261215T1031Z`) and `15000` (lane `cp4-20261215T1045Z`) failed at submission with the gjc busy reason `Cannot submit queued input while a session state transition is in progress.`, which is also the wedge the patched gjc now names. Threshold `40000` (lane `cp3-20261215T1050Z`) switched and injected the checklist at session-log index 32, then stalled mid-turn with no compaction and ended. Threshold `35000` (lane `cp5-20261215T1048Z`) completed without a compaction event; the read tool's output does not push the context to the threshold.
+- The threshold was restored to its previous value and the test units restarted.

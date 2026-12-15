@@ -40,3 +40,9 @@ Steps:
 - A stopped script is not removed automatically. The monitor record stays until the persona or the operator removes it.
 - The monitor instruction is the only place that tells the persona to remove the monitor. Keep it in the `instruction`, not in the script.
 - The old timer units `gajaeway-pr-*-watch.{service,timer}` call flags this script no longer has. They are host configuration outside the repository; leave them disabled and do not re-enable them.
+
+## Observed on the build installed at 2026-12-15T10:03Z and 11:05Z
+
+- Monitor `09454e7c-4898-44ee-b80f-0cd3366650e8` watched PR 966 on 2026-12-15. The first two notes restated the watcher line and were suppressed: events `69989e21` (10:06:48Z) and `9c3c9988` (10:12:06Z) ended `contract_unmet`. After the instruction asked for a sentence in the persona's own words, event `58997c84` delivered at 10:13:44Z and the message appeared at 10:13:49Z with one mention, the review bot. A quiet tick left the event count at three. The monitor is removed.
+- On the final build `38dac789` (installed 11:05Z) monitor `ad892240-5bf6-4e1c-8c62-8580dc5e0400` watched PR 966 with a fresh state file: one delivered event, Discord message `1582353319492452383` at 11:07:10Z, one mention. A quiet tick left the event count at one. Removed after the drive; the fake `gh`, the marker and the state file were removed afterwards.
+- The merge/close final line and the removal after it are covered by `scripts/test/pr-watch.test.ts` and the monitor instruction; no owned pull request was closed live.
