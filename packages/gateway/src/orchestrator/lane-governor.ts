@@ -9,6 +9,7 @@ import type { WriteTx } from "../store/tx";
 import { runGit, stripGitNewline } from "./git-command";
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionBusy, type SessionPort } from "./session-port";
+import { currentSweep, SweepLimiter, sweepControl } from "./sweep-limiter";
 
 export const WORK_LANE_PREFIX = "work/task/";
 
@@ -151,6 +152,8 @@ export interface LaneGovernorOptions {
 	readonly idleRetireMs?: number;
 	readonly now?: () => number;
 	readonly log?: (line: string, level?: LogLevel) => void;
+	/** Process-wide sweep read bound shared with the other sweep drivers; a private one when omitted. */
+	readonly sweep?: SweepLimiter;
 }
 
 /**
@@ -165,6 +168,7 @@ export interface LaneGovernorOptions {
 export class LaneGovernor {
 	readonly #database: Store;
 	readonly #port: SessionPort;
+	readonly #sweep: SweepLimiter;
 	readonly #laneRoot: string | undefined;
 	readonly maxLanes: number;
 	readonly idleRetireMs: number;
@@ -179,6 +183,7 @@ export class LaneGovernor {
 	constructor(options: LaneGovernorOptions) {
 		this.#database = options.database;
 		this.#port = options.sessionPort;
+		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#laneRoot = options.laneRoot === undefined ? undefined : resolve(options.laneRoot);
 		this.maxLanes = positiveInteger(options.maxLanes, DEFAULT_WORK_MAX_LANES, "maxLanes");
 		this.idleRetireMs = positiveInteger(options.idleRetireMs, DEFAULT_WORK_IDLE_RETIRE_MS, "idleRetireMs");
@@ -382,7 +387,9 @@ export class LaneGovernor {
 			// The ledger's last attempt ended, but only the broker knows whether
 			// its operation actually reached a terminal state: a timed-out wait
 			// or a crash-left attempt may still be running.
-			const runtime = await this.#runtimeSettled(record, lane.sessionId, repo);
+			// A sweep-nominated retirement probes the broker as sweep reads; an operator's does not.
+			const probe = <T>(read: () => Promise<T>): Promise<T> => (expected ? this.#sweep.run(read) : read());
+			const runtime = await probe(() => this.#runtimeSettled(record, lane.sessionId, repo));
 			if (!runtime.settled) return { retired: false, sessionKey, reason: runtime.reason };
 			// A park for the operator is not a terminal job. Ending the lane must end the
 			// job too, in the transaction that frees the slot, or the unbound row keeps a
@@ -396,7 +403,7 @@ export class LaneGovernor {
 				if (held) return { retired: false, sessionKey, reason: held };
 				if (this.#stopped) return { retired: false, sessionKey, reason: "gateway is stopping" };
 			}
-			const proof = await this.#closeOwnedSession(name, lane.sessionId, repo, decision !== undefined);
+			const proof = await this.#closeOwnedSession(name, lane.sessionId, repo, decision !== undefined, probe);
 			if (!proof.released) return { retired: false, sessionKey, reason: proof.reason };
 			const closed = proof.closed;
 			// A settled attempt can still own an open checks cycle. Left open, the checks
@@ -477,6 +484,17 @@ export class LaneGovernor {
 	 * dead or disowned, so the sweep never takes the operator-abandonment path.
 	 */
 	forceRetire(name: string, deadSweep = false, now?: number): Promise<LaneRetireOutcome> {
+		const sweep = currentSweep();
+		if (sweep) return sweepControl(() => this.#forceRetireOutsideSweep(name, deadSweep, now, sweep));
+		return this.#forceRetireOutsideSweep(name, deadSweep, now);
+	}
+
+	#forceRetireOutsideSweep(
+		name: string,
+		deadSweep: boolean,
+		now?: number,
+		sweep?: SweepLimiter,
+	): Promise<LaneRetireOutcome> {
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({
 				retired: false,
@@ -490,7 +508,7 @@ export class LaneGovernor {
 				await this.#recoveryGate?.();
 				if (this.#stopped)
 					return { retired: false as const, sessionKey: workSessionKey(name), reason: "gateway is stopping" };
-				return await this.#forceRetire(name, deadSweep, now);
+				return await this.#forceRetire(name, deadSweep, now, sweep);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
 				this.#log(`lane_force_retire_failed name=${name} reason=${detail}`);
@@ -505,7 +523,7 @@ export class LaneGovernor {
 		return task;
 	}
 
-	#forceRetire(name: string, deadSweep: boolean, now?: number): Promise<LaneRetireOutcome> {
+	#forceRetire(name: string, deadSweep: boolean, now?: number, sweep?: SweepLimiter): Promise<LaneRetireOutcome> {
 		const sessionKey = workSessionKey(name);
 		const probeQueueMs = deadSweep ? DEAD_SWEEP_PROBE_QUEUE_MS : undefined;
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
@@ -514,7 +532,7 @@ export class LaneGovernor {
 		// We will only close if liveness proves the session is dead/disowned.
 		const preflight = this.activeLanes().find((candidate) => candidate.name === name);
 		if (!preflight) return Promise.resolve({ retired: false, sessionKey, reason: "no bound lane for that name" });
-		return this.#port.runExclusive(sessionKey, async () => {
+		const locked = async (): Promise<LaneRetireOutcome> => {
 			if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 				return { retired: false, sessionKey, reason: "broker_authority_quarantined" };
 			if (this.#stopped) return { retired: false, sessionKey, reason: "gateway is stopping" };
@@ -683,7 +701,7 @@ export class LaneGovernor {
 			// fresh one a failed close required.
 			let gone = liveness;
 			try {
-				await this.#port.close({ sessionId: lane.sessionId, repo });
+				await sweepControl(async () => await this.#port.close({ sessionId: lane.sessionId, repo }));
 				closed = true;
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
@@ -729,7 +747,8 @@ export class LaneGovernor {
 				`lane_retired name=${name} session=${lane.sessionId} reason=${logReason} closed=${closed}${parkedJob ? ` job=aborted cause=${heldReason}` : ""}`,
 			);
 			return { retired: true, sessionKey, sessionId: lane.sessionId, closed, forced: true };
-		});
+		};
+		return this.#port.runExclusive(sessionKey, () => (sweep ? sweep.run(locked) : locked()));
 	}
 
 	/**
@@ -938,6 +957,7 @@ export class LaneGovernor {
 		sessionId: string,
 		repo: string,
 		ifIdle = false,
+		probe: <T>(read: () => Promise<T>) => Promise<T> = (read) => read(),
 	): Promise<{ released: true; closed: boolean } | { released: false; reason: string }> {
 		try {
 			await this.#port.close(ifIdle ? { sessionId, repo, ifIdle } : { sessionId, repo });
@@ -949,7 +969,7 @@ export class LaneGovernor {
 				return { released: false, reason: "session_busy" };
 			}
 			const detail = sanitizeDiagnostic(diagnostic(error));
-			const proof = await this.#safeLiveness(sessionId, repo);
+			const proof = await probe(() => this.#safeLiveness(sessionId, repo));
 			const released = proof.live === false || proof.disowned;
 			this.#log(
 				`lane_close_failed name=${name} session=${sessionId} detail=${detail} action=${released ? "session_gone" : "retained"}`,

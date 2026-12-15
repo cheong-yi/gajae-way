@@ -186,6 +186,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				// A correction's pending record follows the exact session bind persisted, even when the
 				// port rotated the epoch inside bind after a poisoned create key.
 				onBindingPersisted: (tx, bound) => database.work.firstmate.recordBoundCorrectionSession(tx, bound),
+				brokerGeneration: () => supervisor.generation,
 			});
 			const close = async () => {
 				try {
