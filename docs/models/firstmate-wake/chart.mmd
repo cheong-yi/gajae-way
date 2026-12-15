@@ -1,0 +1,50 @@
+---
+title: "FirstMate outcome copies across gateway restarts"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: working
+    lg1: done
+    lg2: down
+  }
+  class lg0 blue
+  class lg1 teal
+  class lg2 orange
+  s0: Lane working
+  s1: Lane working (gateway down)
+  s2: Attempt ended, not recorded
+  s3: Attempt ended, not recorded (gateway down)
+  s4: Done, every outcome copied
+  s5: Outcome copied, awaiting checks
+  s6: Done, every outcome copied (gateway down)
+  s7: Outcome copied, awaiting checks (gateway down)
+  s8: Checks ended, not recorded
+  s9: Checks ended, not recorded (gateway down)
+  [*] --> s0
+  s0 --> s1: the gateway crashes
+  s0 --> s2: the lane's turn ends
+  s1 --> s0: the gateway restarts
+  s1 --> s3: the lane's turn ends
+  s2 --> s3: the gateway crashes
+  s3 --> s2: the gateway restarts
+  s2 --> s4: the gateway records the outcome, with the pane's pointer and the first mate's copy
+  s2 --> s5: the gateway records the outcome, with the pane's pointer and the first mate's copy
+  s4 --> s6: the gateway crashes
+  s5 --> s7: the gateway crashes
+  s5 --> s8: the PR checks end
+  s6 --> s4: the gateway restarts
+  s7 --> s5: the gateway restarts
+  s7 --> s9: the PR checks end
+  s8 --> s9: the gateway crashes
+  s9 --> s8: the gateway restarts
+  s8 --> s4: the gateway records the outcome, with the pane's pointer and the first mate's copy
+  class s0 blue
+  class s1 orange
+  class s2 blue
+  class s3 orange
+  class s4 teal
+  class s5 blue
+  class s6 orange
+  class s7 orange
+  class s8 blue
+  class s9 orange
