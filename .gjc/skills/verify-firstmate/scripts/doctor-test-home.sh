@@ -45,15 +45,18 @@ else
 	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) stamp=${recorded:-missing} patch+policy=${expected:-missing} ($PATCH, $POLICY)"
 fi
 
-# 3. The installed policy module points the executor guidance import at a real file
-#    in the prefix. The host copies extensions into a temp directory, so a path
-#    relative to the module breaks and the checklist silently ships without them.
+# 3. The installed policy module carries no baked prefix path; the patched host
+#    reports the adapters module relative to its own package at bind time, so a
+#    moved prefix still has a readable guidance module.
 INSTALLED_POLICY=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/sdk/gajaeway-lane.ts
-adapters=$(sed -n 's/^const RUNTIME_ADAPTERS = "\(.*\)";$/\1/p' "$INSTALLED_POLICY" 2>/dev/null)
-if [[ -n $adapters && -f $adapters ]]; then
-	pass "installed policy imports guidance from $adapters"
+HOST_SESSION=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/session/agent-session.ts
+ADAPTERS=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/extensibility/gjc-plugins/runtime-adapters.ts
+if ! grep -q -F '__GAJAEWAY_RUNTIME_ADAPTERS__' "$INSTALLED_POLICY" 2>/dev/null &&
+	grep -q -F 'runtimeAdapters: new URL("../extensibility/gjc-plugins/runtime-adapters.ts", import.meta.url).href' "$HOST_SESSION" 2>/dev/null &&
+	[[ -r $ADAPTERS ]]; then
+	pass "installed policy resolves guidance from the host-relative adapters module ($ADAPTERS)"
 else
-	fail "installed policy does not name a readable guidance module ($INSTALLED_POLICY)"
+	fail "installed policy or patched host does not resolve a readable guidance module ($INSTALLED_POLICY, $ADAPTERS)"
 fi
 
 # 4. The deployed gateway binary carries the flag and the env names it forwards;
