@@ -37,6 +37,7 @@ run "biome ci packages/" bunx biome ci packages/
 run "tsc --noEmit" bunx tsc --noEmit -p tsconfig.json
 run "bun test packages/" env GAJAEWAY_E2E_GJC=0 bun test packages/
 run "swap script tests" bun test scripts/test/swap.test.ts
+run "pr-watch script tests" bun test scripts/test/pr-watch.test.ts
 if [ "${GAJAEWAY_E2E_GJC:-}" = "1" ]; then
 	run "persistent-session real GJC E2E" env GAJAEWAY_E2E_GJC=1 bun test packages/gateway/test/persistent-session.e2e.test.ts
 else

@@ -5,12 +5,13 @@ Prints only when the review signal changes, so the script trigger submits an eve
 persona delivers it. A quiet tick prints nothing and calls no model.
 
 Prints on: the first run, a new change request, a new inline review comment, a check that newly failed,
-the close or merge, and the age limit. A head change, a dismissal, an approval or an issue comment only
-updates the state file. After the close or the age limit it prints nothing and calls no GitHub API.
-A GitHub error prints once per distinct error, and again only after a success.
+and the close or merge. A head change, a dismissal, an approval or an issue comment only updates the
+state file. There is no age limit: the watch ends only when the PR merges or closes, or when its monitor
+is removed. The close or merge prints one final line; after it the script prints nothing and calls no
+GitHub API. A GitHub error prints once per distinct error, and again only after a success.
 
 Usage:
-  pr-watch.py --repo OWNER/NAME --pr N --state /path/to/state.json [--max-age-seconds N]
+  pr-watch.py --repo OWNER/NAME --pr N --state /path/to/state.json
 """
 
 import argparse
@@ -20,14 +21,12 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 FAILED = ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED")
-MAX_AGE_SECONDS = 86400
 
 
 class WatchError(Exception):
@@ -109,15 +108,10 @@ def needs_note(previous, body):
     return bool(set(failed_names(body["checks"])) - set(previous.get("failed") or []))
 
 
-def note(kind, body, previous, max_age):
+def note(kind, body, previous):
     failed = ", ".join(failed_names(body["checks"])[:8]) or "none"
     if kind == "closed":
-        return f"PR {body['url']} is {body['state'].lower()}. The watch stops here."
-    if kind == "timeout":
-        return (
-            f"PR {body['url']} is still open after {max_age} seconds and has not merged. Head {body['head']}. "
-            f"Review decision {body['review'] or 'none'}. Failed checks: {failed}. The watch stops here."
-        )
+        return f"PR {body['url']} is {body['state'].lower()}. The watch stops here; this is its final message."
     if kind == "started":
         return (
             f"Watching PR {body['url']}. Head {body['head']}. State {body['state']}, draft {body['draft']}. "
@@ -138,11 +132,9 @@ def note(kind, body, previous, max_age):
     )
 
 
-def decide(state, body, now, max_age):
+def decide(state, body):
     if body["state"] in ("CLOSED", "MERGED"):
         return "closed"
-    if now >= datetime.fromisoformat(state["started_at"]) + timedelta(seconds=max_age):
-        return "timeout"
     if "fingerprint" not in state:
         return "started"
     if state["fingerprint"] == fingerprint(body) or not needs_note(state, body):
@@ -155,20 +147,15 @@ def main(argv):
     parser.add_argument("--repo", required=True)
     parser.add_argument("--pr", required=True)
     parser.add_argument("--state", required=True)
-    parser.add_argument("--max-age-seconds", type=int, default=MAX_AGE_SECONDS)
     args = parser.parse_args(argv)
     if not REPO_NAME.fullmatch(args.repo) or not args.pr.isdigit():
         parser.error("--repo must be OWNER/NAME and --pr a number")
-    if not 60 <= args.max_age_seconds <= MAX_AGE_SECONDS:
-        parser.error(f"--max-age-seconds must be from 60 to {MAX_AGE_SECONDS}")
     path = Path(args.state)
     state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"repo": args.repo, "pr": int(args.pr)}
     if state.get("repo") != args.repo or state.get("pr") != int(args.pr):
         sys.exit(f"{path} belongs to {state.get('repo')}#{state.get('pr')}")
     if state.get("stopped"):
         return
-    now = datetime.now(timezone.utc)
-    state.setdefault("started_at", now.isoformat())
     try:
         body = snapshot(args.repo, args.pr)
     except WatchError as error:
@@ -178,10 +165,10 @@ def main(argv):
             save(path, state)
         return
     state.pop("error", None)
-    kind = decide(state, body, now, args.max_age_seconds)
+    kind = decide(state, body)
     if kind != "quiet":
-        print(note(kind, body, state, args.max_age_seconds))
-    if kind in ("closed", "timeout"):
+        print(note(kind, body, state))
+    if kind == "closed":
         state["stopped"] = kind
     state.update(
         fingerprint=fingerprint(body),

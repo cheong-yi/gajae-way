@@ -86,6 +86,7 @@ A script that prints nothing, or only whitespace, does not submit an event. Prin
     "intervalMs": 600000
   },
   "eventTypes": ["pr.changed"],
+  "instruction": "Post the watcher's line for PR 966 as one short note that names the monitor pr-966-watch. When the line says the PR merged or closed, it is the final message: post it, then find this monitor's id with `gajaeway monitors list` and remove it with `gajaeway monitors remove <id>`. Remove it the same way when the owner says to give up on the PR, or when someone else takes the PR over.",
   "channelTarget": {
     "origin": { "platform": "discord", "kind": "channel", "conversationId": "1511208447939706972" },
     "mentionUserIds": ["1557246454714736723"]
@@ -94,7 +95,7 @@ A script that prints nothing, or only whitespace, does not submit an event. Prin
 }
 ```
 
-The script prints on the first run, a new change request, a new inline review comment, a check that newly failed, the close or merge, and the age limit (`--max-age-seconds`, default one day). A head change, a dismissal, an approval or an issue comment only updates the state file. The printed output becomes one event, and the persona authors and delivers the note. The mention comes from `channelTarget.mentionUserIds`, not from the script. After the close or the age limit the script prints nothing and calls no GitHub API, so remove the monitor then. A quiet tick does not call a model.
+The script prints on the first run, a new change request, a new inline review comment, a check that newly failed, and the close or merge. A head change, a dismissal, an approval or an issue comment only updates the state file. The printed output becomes one event, and the persona authors and delivers the note. The mention comes from `channelTarget.mentionUserIds`, not from the script. Every note pings the review bot only: `1557246454714736723`, the id the old `--mention` flag took. The watch has no age limit. It ends when the PR merges or closes, when the owner says to give up, or when someone takes the PR over. On the merge or close the script prints one final line, and after it prints nothing and calls no GitHub API. The monitor's `instruction` tells the persona to remove the monitor when it posts that final line, and to remove it when the owner says give up or someone takes the PR over. A quiet tick does not call a model.
 
 Cron slots use the trigger's configured IANA timezone and are claimed exactly once in `monitor_slots` together with their event; `firedAt` is the exact scheduled slot time. On startup and after a suspended tick, the gateway replays every due slot since that monitor's durable cursor (newest claimed or policy-skipped slot, never earlier than creation), not just the last hour and not as one coalesced event. `monitorCatchUp` limits replay to the newest `maxSlots` within `maxAgeMs`; older or over-limit slots are durably counted and logged as `monitor_slots_skipped`, and `gajaeway monitors inspect <id>` reports them under `catchUp`. See [deployment](deployment.md) for bounds and defaults.
 
