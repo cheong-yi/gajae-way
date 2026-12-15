@@ -15,8 +15,6 @@
  * Structural types only: this file is copied into the gjc package and executed by
  * gjc, and is also imported directly by `packages/cli/test/lane-extension.test.ts`.
  */
-import { pathToFileURL } from "node:url";
-
 export const PREWALK_PLAN = `STOP: In NEXT reply, before further exploration, write complete plan. Enough known; do not defer.
 
 Plan first; explicit, comprehensive; reference for remainder:
@@ -127,6 +125,8 @@ export interface LaneDeps {
 	readonly env: Record<string, string | undefined>;
 	/** The executor role's plugin appendices for the lane's workspace; unset means the checklist alone. */
 	readonly renderGuidance?: (cwd: string) => Promise<string>;
+	/** Receives the host's runtime adapters URL when the lane binds. */
+	readonly onRuntimeAdapters?: (url: string) => void;
 	readonly log?: (line: string) => void;
 }
 
@@ -381,7 +381,8 @@ export function createLaneExtension(deps: LaneDeps): LaneExtension {
 		register(pi: LanePi): void {
 			if (!policy) return;
 			activeTools = () => pi.getActiveTools();
-			pi.on("gajaeway_lane_bind", (event: { session?: LaneSession; bound?: () => void }) => {
+			pi.on("gajaeway_lane_bind", (event: { session?: LaneSession; runtimeAdapters?: string; bound?: () => void }) => {
+				if (typeof event?.runtimeAdapters === "string") deps.onRuntimeAdapters?.(event.runtimeAdapters);
 				if (event?.session) this.bind(event.session);
 				if (typeof event?.bound === "function") event.bound();
 			});
@@ -429,22 +430,19 @@ function digest(result: unknown, isError: boolean): string {
 	return (hash >>> 0).toString(16);
 }
 
-/**
- * Absolute path of the installed package's adapters module, substituted by
- * gjc-install.ts. The host copies extensions into a temp directory before loading
- * them, so a path relative to this file would point outside the package.
- */
-const RUNTIME_ADAPTERS = "__GAJAEWAY_RUNTIME_ADAPTERS__";
-
 /** gjc extension entry point. `pi` is the extension API; the factory registers here. */
 export default async function lanePolicyExtension(pi: LanePi): Promise<void> {
+	let runtimeAdapters: string | undefined;
 	const extension = createLaneExtension({
 		env: process.env,
+		onRuntimeAdapters: (url) => {
+			runtimeAdapters = url;
+		},
 		renderGuidance: async (cwd: string) => {
-			// The installer substitutes the absolute file path: the host mirrors extensions
-			// into a temp directory before loading them, so import.meta.url here is not the
-			// package path. Importing the file by path also bypasses the package export map.
-			const module = (await import(pathToFileURL(RUNTIME_ADAPTERS).href)) as {
+			// The host copies extensions into a temp directory and reports the adapters
+			// module relative to its own package, so an installed prefix stays relocatable.
+			if (runtimeAdapters === undefined) throw new Error("the lane host did not provide the runtime adapters URL");
+			const module = (await import(runtimeAdapters)) as {
 				renderAgentPromptAdditions(input: { cwd: string; agentName: string }): Promise<{ appendix: string }>;
 			};
 			return (await module.renderAgentPromptAdditions({ cwd, agentName: "executor" })).appendix;

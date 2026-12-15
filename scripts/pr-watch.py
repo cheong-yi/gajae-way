@@ -33,15 +33,38 @@ class WatchError(Exception):
     pass
 
 
-def gh_json(args):
+def run_gh(args):
     try:
         result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=25, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise WatchError(error.__class__.__name__) from None
     if result.returncode != 0:
         raise WatchError("gh_failed")
+    return result.stdout
+
+
+def gh_json(args):
     try:
-        return json.loads(result.stdout)
+        return json.loads(run_gh(args))
+    except ValueError:
+        raise WatchError("github_invalid") from None
+
+
+def gh_api_items(endpoint, jq):
+    stdout = run_gh(["api", "--paginate", endpoint, "--jq", jq])
+    decoder = json.JSONDecoder()
+    items = []
+    index = 0
+    try:
+        while True:
+            while index < len(stdout) and stdout[index].isspace():
+                index += 1
+            if index >= len(stdout):
+                return items
+            item, index = decoder.raw_decode(stdout, index)
+            if not isinstance(item, dict):
+                raise WatchError("github_invalid")
+            items.append(item)
     except ValueError:
         raise WatchError("github_invalid") from None
 
@@ -69,9 +92,9 @@ def snapshot(repo, pr):
         "pr", "view", pr, "--repo", repo,
         "--json", "state,isDraft,headRefOid,reviewDecision,statusCheckRollup,url",
     ])
-    reviews = gh_json(["api", f"repos/{repo}/pulls/{pr}/reviews", "--jq", "[.[] | {id, user: .user.login, state}]"])
-    comments = gh_json(["api", f"repos/{repo}/pulls/{pr}/comments", "--jq", "[.[] | {id, user: .user.login, path}]"])
-    issue_comments = gh_json(["api", f"repos/{repo}/issues/{pr}/comments", "--jq", "[.[] | {id, user: .user.login}]"])
+    reviews = gh_api_items(f"repos/{repo}/pulls/{pr}/reviews", ".[] | {id, user: .user.login, state}")
+    comments = gh_api_items(f"repos/{repo}/pulls/{pr}/comments", ".[] | {id, user: .user.login, path}")
+    issue_comments = gh_api_items(f"repos/{repo}/issues/{pr}/comments", ".[] | {id, user: .user.login}")
     if not isinstance(view, dict) or not all(isinstance(item, list) for item in (reviews, comments, issue_comments)):
         raise WatchError("github_invalid")
     checks = []

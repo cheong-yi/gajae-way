@@ -38,8 +38,6 @@ const LANE_SWITCH_PATCHES: Readonly<Record<string, string>> = {
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";
 /** Where the patched session host loads the lane policy; derived from its own module. */
 export const LANE_POLICY_PATH = "node_modules/@gajae-code/coding-agent/src/sdk/gajaeway-lane.ts";
-const LANE_POLICY_GUIDANCE_PLACEHOLDER = '"__GAJAEWAY_RUNTIME_ADAPTERS__"';
-const RUNTIME_ADAPTERS_PATH = "node_modules/@gajae-code/coding-agent/src/extensibility/gjc-plugins/runtime-adapters.ts";
 
 function laneSwitchPatch(version: string): string | undefined {
 	return LANE_SWITCH_PATCHES[version];
@@ -111,16 +109,7 @@ async function applyInstallPatch(staging: string, version: string, runner: GjcIn
 		// that predates either is refused instead of running a half-installed lane.
 		const policyPath = join(staging, LANE_POLICY_PATH);
 		await mkdir(dirname(policyPath), { recursive: true, mode: 0o700 });
-		if (!LANE_POLICY_SOURCE.includes(LANE_POLICY_GUIDANCE_PLACEHOLDER))
-			throw new Error("the lane policy module lost its guidance path placeholder");
-		await writeFile(
-			policyPath,
-			LANE_POLICY_SOURCE.replace(
-				LANE_POLICY_GUIDANCE_PLACEHOLDER,
-				JSON.stringify(join(dirname(staging), version, RUNTIME_ADAPTERS_PATH)),
-			),
-			{ mode: 0o600 },
-		);
+		await writeFile(policyPath, LANE_POLICY_SOURCE, { mode: 0o600 });
 		await writeFile(join(staging, LANE_SWITCH_RECEIPT), digest, { mode: 0o600 });
 	} finally {
 		await rm(patchPath, { force: true });

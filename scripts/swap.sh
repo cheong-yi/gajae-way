@@ -238,14 +238,24 @@ fi
 # 1b. Production may only take a build Promy has already run: the release's
 # gateway and CLI must be byte-identical to the ones the test install runs.
 # PROMY_STATE and PROMY_GATEWAY_EXE exist so tests can point at fixtures; they
-# are unset in production, where the gateway hash comes from its running image.
+# are ignored for the production home, where the gateway hash comes from the
+# running process image and MainPID must be positive.
 if ((!TEST)); then
-	PROMY=${PROMY_STATE:-/home/cheongnet/gajaeway/test-state-firstmate-20261015}
-	pid=$(systemctl --user show -p MainPID --value gajaeway-test-gateway 2>/dev/null)
-	promy_gw=${PROMY_GATEWAY_EXE:-/proc/${pid:-0}/exe}
+	if [[ $STATE == /home/cheongnet/gajaeway/state || $STATE == /home/cheongnet/gajaeway/state/ ]]; then
+		PROMY=/home/cheongnet/gajaeway/test-state-firstmate-20261015
+		promy_gw=
+	else
+		PROMY=${PROMY_STATE:-/home/cheongnet/gajaeway/test-state-firstmate-20261015}
+		promy_gw=${PROMY_GATEWAY_EXE:-}
+	fi
+	if [[ -z $promy_gw ]]; then
+		pid=$(systemctl --user show -p MainPID --value gajaeway-test-gateway 2>/dev/null)
+		[[ $pid =~ ^[1-9][0-9]*$ ]] || refuse "promy-gateway-pid ${pid:-missing}"
+		promy_gw=/proc/$pid/exe
+	fi
 	hash() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 	want_gw=$(hash "$RELEASE/gajaeway-gateway") want_cli=$(hash "$RELEASE/gajaeway")
-	has_gw=$(hash "$(readlink -f "$promy_gw")") has_cli=$(hash "$PROMY/bin/gajaeway")
+	has_gw=$(hash "$promy_gw") has_cli=$(hash "$PROMY/bin/gajaeway")
 	if [[ -z $has_gw || -z $has_cli || $has_gw != "$want_gw" || $has_cli != "$want_cli" ]]; then
 		log "build-not-tested gateway release=${want_gw} promy=${has_gw:-missing}"
 		log "build-not-tested cli release=${want_cli} promy=${has_cli:-missing}"

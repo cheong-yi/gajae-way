@@ -2130,8 +2130,10 @@ describe("work attempt durable transactions", () => {
 			outcome: { kind: "failed", code, phase: "submission", provenance: "agent_failed", category: "agent_runtime" },
 		});
 		expect(terminalEvidence(failed("agent_busy_auto-compaction"), END)?.reasonCode).toBe("agent_busy_auto-compaction");
-		// Only the patched gjc's bounded tokens qualify; anything else stays the generic code.
+		expect(terminalEvidence(failed("agent_busy_handoff"), END)?.reasonCode).toBe("agent_busy_handoff");
+		// Only the patched gjc's fixed transition codes qualify; free text stays generic.
 		expect(terminalEvidence(failed("agent_busy_auto compaction"), END)?.reasonCode).toBe("sdk_failed");
+		expect(terminalEvidence(failed("agent_busy_private-token"), END)?.reasonCode).toBe("sdk_failed");
 		expect(terminalEvidence(failed("internal"), END)?.reasonCode).toBe("sdk_failed");
 	});
 

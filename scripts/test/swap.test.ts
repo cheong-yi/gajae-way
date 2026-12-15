@@ -28,6 +28,7 @@ state=$FAKE_UNIT_STATE
 cmd=$1; shift
 case $cmd in
   is-enabled) exit 0 ;;
+  show) printf '%s\n' "\${FAKE_MAIN_PID:-0}" ;;
   is-active)
     [ -n "\${FAKE_STICKY:-}" ] && [ -e "$FAKE_STICKY" ] && { echo active; exit 0; }
     unit=$1; grep -qx "$unit active" "$state" && echo active || echo inactive ;;
@@ -169,6 +170,7 @@ function makeHome(
 	const promy = join(root, "promy");
 	mkdirSync(join(promy, "bin"), { recursive: true });
 	writeFileSync(join(promy, "bin", "gajaeway"), readFileSync(join(release, "gajaeway")));
+	writeFileSync(join(promy, "gajaeway-gateway"), readFileSync(join(release, "gajaeway-gateway")));
 
 	fakeSystemctl(join(root, "fakes"));
 	fakeMv(join(root, "fakes"));
@@ -188,7 +190,7 @@ function makeHome(
 			FAKE_UNIT_STATE: unitState,
 			SWAP_STATE: state,
 			PROMY_STATE: promy,
-			PROMY_GATEWAY_EXE: join(release, "gajaeway-gateway"),
+			PROMY_GATEWAY_EXE: join(promy, "gajaeway-gateway"),
 			FAKE_STICKY: options.sticky ? join(root, "sticky") : "",
 			PATH: `${join(root, "fakes")}:${process.env.PATH ?? ""}`,
 			// An inherited socket would redirect every CLI call unless the script wins.
@@ -409,21 +411,20 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(h.state, "gjc", "0.22.0"), "utf8")).toBe("untouched file\n");
 	}, 30_000);
 
-	test("a release Promy has not run is refused before anything changes, with both hashes", () => {
+	test("a gateway Promy has not run is refused before anything changes, with both hashes", () => {
 		const h = makeHome();
-		// Promy runs a different gateway and CLI: the release is untested.
+		// Only the gateway differs: the CLI still matches the release.
 		writeFileSync(h.env.PROMY_GATEWAY_EXE, "#!/usr/bin/env bash\nexit 0\n");
-		writeFileSync(join(h.env.PROMY_STATE, "bin", "gajaeway"), "#!/usr/bin/env bash\nexit 0\n");
 		const before = readFileSync(join(h.bin, "gajaeway-admin"), "utf8");
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(2);
 		const text = output(result);
 		expect(text).toContain("RESULT REFUSED reason=build-not-tested-on-promy");
 		const hash = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
+		const releaseCli = hash(join(h.release, "gajaeway"));
 		expect(text).toContain(`gateway release=${hash(join(h.release, "gajaeway-gateway"))}`);
 		expect(text).toContain(`promy=${hash(h.env.PROMY_GATEWAY_EXE)}`);
-		expect(text).toContain(`cli release=${hash(join(h.release, "gajaeway"))}`);
-		expect(text).toContain(`promy=${hash(join(h.env.PROMY_STATE, "bin", "gajaeway"))}`);
+		expect(text).toContain(`cli release=${releaseCli} promy=${releaseCli}`);
 		// Nothing moved: no backup, no stop, no install.
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe(before);
 		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
@@ -435,6 +436,55 @@ describe("swap.sh", () => {
 		writeFileSync(join(h.env.PROMY_STATE, "bin", "gajaeway"), "#!/usr/bin/env bash\nexit 0\n");
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(2);
-		expect(output(result)).toContain("RESULT REFUSED reason=build-not-tested-on-promy");
+		const text = output(result);
+		expect(text).toContain("RESULT REFUSED reason=build-not-tested-on-promy");
+		const hash = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
+		const releaseGateway = hash(join(h.release, "gajaeway-gateway"));
+		expect(text).toContain(`gateway release=${releaseGateway} promy=${releaseGateway}`);
+		expect(text).toContain(`cli release=${hash(join(h.release, "gajaeway"))}`);
+		expect(text).toContain(`promy=${hash(join(h.env.PROMY_STATE, "bin", "gajaeway"))}`);
+	});
+
+	test("a non-positive MainPID is refused before any stop", () => {
+		const h = makeHome();
+		delete h.env.PROMY_GATEWAY_EXE;
+		h.env.FAKE_MAIN_PID = "0";
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("RESULT REFUSED reason=promy-gateway-pid 0");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+	});
+
+	test("the Promy gateway hash reads /proc/<MainPID>/exe directly", async () => {
+		const h = makeHome();
+		delete h.env.PROMY_GATEWAY_EXE;
+		const executable = join(h.root, "sleep");
+		writeFileSync(executable, readFileSync("/bin/sleep"));
+		chmodSync(executable, 0o755);
+		const child = Bun.spawn([executable, "10"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		try {
+			for (let attempt = 0; attempt < 100; attempt++) {
+				try {
+					if (readlinkSync(`/proc/${child.pid}/exe`) === executable) break;
+				} catch {}
+				await Bun.sleep(10);
+			}
+			await Bun.sleep(50);
+			rmSync(executable);
+			h.env.FAKE_MAIN_PID = String(child.pid);
+			const expected = new Bun.CryptoHasher("sha256")
+				.update(readFileSync(`/proc/${child.pid}/exe`))
+				.digest("hex");
+			const result = swap(h, ["--gjc", h.stage]);
+			const hash = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
+			expect(result.exitCode).toBe(2);
+			expect(output(result)).toContain(
+				`build-not-tested gateway release=${hash(join(h.release, "gajaeway-gateway"))} promy=${expected}`,
+			);
+		} finally {
+			child.kill();
+			await child.exited;
+		}
 	});
 });

@@ -1185,7 +1185,7 @@ export function terminalEvidence(
 					? "provider_transport"
 					: // The patched gjc names the session transition that held a submit:
 						// keep it, so the record says which step was stuck.
-						typeof code === "string" && /^agent_busy_[A-Za-z0-9._-]+$/.test(code)
+						isAgentBusyCode(code)
 						? code
 						: "sdk_failed";
 	} else if (status.receiptState === "missing") reasonCode = "terminal_missing_receipt";
@@ -1369,9 +1369,22 @@ export function workAttemptNeverSubmitted(runtime: WorkAttemptRuntime): boolean 
 	return terminal.refusalCode === undefined || WORK_REFUSAL_NEVER_ADMITTED.has(terminal.refusalCode);
 }
 
-/** The patched gjc names a held session transition; only that bounded prefix is accepted. */
-function isAgentBusyCode(code: unknown): boolean {
-	return typeof code === "string" && /^agent_busy_[A-Za-z0-9._-]+$/.test(code);
+/** The patched gjc maps its known session transitions to these fixed codes. */
+export const AGENT_BUSY_CODES = new Set([
+	"agent_busy_auto-compaction",
+	"agent_busy_branch",
+	"agent_busy_clear-context",
+	"agent_busy_compact",
+	"agent_busy_fork",
+	"agent_busy_handoff",
+	"agent_busy_mcp-control",
+	"agent_busy_navigate-tree",
+	"agent_busy_new-session",
+	"agent_busy_switch-session",
+]);
+
+export function isAgentBusyCode(code: unknown): code is string {
+	return typeof code === "string" && AGENT_BUSY_CODES.has(code);
 }
 
 const WORK_REASON_CODES = new Set([

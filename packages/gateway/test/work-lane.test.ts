@@ -4238,6 +4238,29 @@ test("a FirstMate attempt outcome reaches the first mate's thread once, beside t
 	expect(firstmateCopies(f)).toHaveLength(1);
 });
 
+test("a silent FirstMate outcome still copies its metadata pointer to the first mate once", async () => {
+	const nudges: string[] = [];
+	const f = await firstmateFixture({ notifyPersona: (key) => nudges.push(key) });
+	const original = await startWorker(f);
+	f.port.complete(original.opRef, "[SILENT]");
+	await until(() => Boolean(f.db.work.workAttemptGet(original.opRef)?.settledAt));
+	await f.port.runExclusive(f.db.work.workAttemptGet(original.opRef)!.sessionKey, async () => {});
+	const runtime = f.db.work.workAttemptGet(original.opRef)!;
+	expect(runtime.decision).toBe("suppressed");
+	expect(f.db.inbox.messageDisposition(workerParentKey(f.assignment), runtime.reportId)).toBeUndefined();
+	const copies = firstmateCopies(f);
+	expect(copies).toHaveLength(1);
+	expect(copies[0]!.message_id).toBe(`${runtime.reportId}:firstmate`);
+	expect(copies[0]!.body).toStartWith(
+		`[FirstMate ${f.assignment.name}] task=${f.assignment.taskId} op=${original.opRef}`,
+	);
+	expect(copies[0]!.body).toContain("output=silent");
+	expect(copies[0]!.body).not.toContain("[SILENT]");
+	await until(() => nudges.includes(originKey(f.assignment.thread)));
+	await f.restart();
+	expect(firstmateCopies(f)).toHaveLength(1);
+});
+
 test("a FirstMate copy still reaches the first mate when the pane is gone and its pointer falls back", async () => {
 	const f = await firstmateFixture();
 	const original = await startWorker(f);

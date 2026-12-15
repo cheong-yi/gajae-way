@@ -63,6 +63,7 @@ import {
 } from "../store";
 import { staleJournalKeys } from "../store/groups/journal";
 import {
+	isAgentBusyCode,
 	type LaneReportRow,
 	type LaneSwitchSkipRecord,
 	resolveLaneReportOrigin,
@@ -599,9 +600,10 @@ export class WorkLaneManager {
 			const current = this.#db.work.workAttemptGet(opRef);
 			if (!current || current.version !== expectedVersion || current.settledAt !== null) return undefined;
 			const attribution = this.#db.work.firstmate.attempt(opRef);
+			let firstmatePointer: string | undefined;
 			// A FirstMate attempt reports through the same native route; only its body is the FirstMate pointer.
-			if (attribution && admission) {
-				workAssert(admission.kind === "persona");
+			if (attribution) {
+				if (admission) workAssert(admission.kind === "persona");
 				const name = current.sessionKey.slice("work/task/".length);
 				const assignment = this.#db.work.firstmate.assignment(name);
 				workAssert(
@@ -611,14 +613,24 @@ export class WorkLaneManager {
 				);
 				const pane = readLanePane(this.#db, name);
 				const terminal = patch.terminal ?? current.terminal;
-				const text = utf8Prefix(
+				firstmatePointer = utf8Prefix(
 					`[FirstMate ${name}] task=${attribution.taskId} op=${opRef} state=${record.state} attempt=${record.attempts.at(-1)?.endState ?? "ended"} reason=${terminal?.reasonCode ?? "unavailable"} output=${(patch.output ?? current.output).disposition}\nworktree=${current.cwd}${pane ? `\npane=${originKey(pane.childOrigin)}` : "\npane=unavailable"}\ninspect: work inspect ${name} --task ${attribution.taskId} --op ${opRef}`,
 					2048,
 				);
-				const origin = admission.fallbackPayload.origin;
-				const guard = paneDeliveryGuard(this.#db, origin);
-				const payload = buildDeliveryPayload(opRef, origin, text, current.deliveryId, undefined, true, guard)!;
-				admission = { ...admission, row: { ...admission.row, body: text }, fallbackPayload: payload };
+				if (admission) {
+					const origin = admission.fallbackPayload.origin;
+					const guard = paneDeliveryGuard(this.#db, origin);
+					const payload = buildDeliveryPayload(
+						opRef,
+						origin,
+						firstmatePointer,
+						current.deliveryId,
+						undefined,
+						true,
+						guard,
+					)!;
+					admission = { ...admission, row: { ...admission.row, body: firstmatePointer }, fallbackPayload: payload };
+				}
 			}
 			const checks = {
 				...(admission?.kind === "persona"
@@ -637,12 +649,12 @@ export class WorkLaneManager {
 			// that never settled the receipt (force retirement with output still pending) opens none.
 			if (attribution && current.output.disposition !== "pending")
 				this.#db.work.firstmate.openApprovalHold(tx, current.sessionKey.slice("work/task/".length), attribution);
-			if (attribution && admission?.kind === "persona")
+			if (attribution && firstmatePointer !== undefined)
 				firstmate = this.#copyToFirstmate(
 					tx,
 					current.sessionKey.slice("work/task/".length),
 					settled.runtime.reportId,
-					admission.row.body,
+					firstmatePointer,
 					settled.runtime.settledAt!,
 				);
 			this.#refreshWorkSession(tx, settled.runtime, settled.runtime.settledAt!);
@@ -4671,17 +4683,19 @@ export class WorkLaneManager {
 					this.#db.work.firstmate.clearChecksRed(assignment.taskId);
 				}
 			}
-			if (!parent || !last) return {};
-			const route = this.#admitParentReport(
-				tx,
-				name,
-				parent,
-				{ reportRef, sourceOpRef: last.opRef, reportId, deliveryId },
-				text,
-				fallbackText,
-				at,
-			);
-			if (assignment && parent.kind === "persona") {
+			const route =
+				parent && last
+					? this.#admitParentReport(
+							tx,
+							name,
+							parent,
+							{ reportRef, sourceOpRef: last.opRef, reportId, deliveryId },
+							text,
+							fallbackText,
+							at,
+						)
+					: {};
+			if (route.persona && assignment && parent?.kind === "persona") {
 				// FirstMate records which native route carried this outcome; it never chooses another one.
 				workAssert(last !== undefined && runtime !== undefined && this.#isWorkerParent(runtime, assignment));
 				this.#db.core.metaSet(
@@ -4689,14 +4703,28 @@ export class WorkLaneManager {
 					JSON.stringify({
 						taskId: assignment.taskId,
 						opRef: last.opRef,
-						route: route.persona ? "persona" : "fallback",
-						id: route.persona ? reportId : deliveryId,
+						route: "persona",
+						id: reportId,
+						turnId: reportRef,
+					}),
+				);
+			}
+			if (route.fallback && assignment && parent?.kind === "persona") {
+				workAssert(last !== undefined && runtime !== undefined && this.#isWorkerParent(runtime, assignment));
+				this.#db.core.metaSet(
+					checksOutcomePrefix(assignment.taskId) + reportRef,
+					JSON.stringify({
+						taskId: assignment.taskId,
+						opRef: last.opRef,
+						route: "fallback",
+						id: deliveryId,
 						turnId: reportRef,
 					}),
 				);
 			}
 			if (!assignment) return route;
-			return { ...route, firstmate: this.#copyToFirstmate(tx, name, reportId, fallbackText, at) };
+			const firstmate = last ? this.#copyToFirstmate(tx, name, reportId, fallbackText, at) : undefined;
+			return { ...route, ...(firstmate ? { firstmate } : {}) };
 		});
 		console.error(
 			`awaiting_checks_settled jobId=${job.jobId} pr=${cycle.prNumber} outcome=${outcome.kind}${outcome.kind === "passed" ? "" : ` reason=${outcome.reason}`}`,
@@ -5815,9 +5843,9 @@ function safeStatus(status: PromptStatusBody): PromptStatusBody {
 			),
 		};
 	if (status.error) {
-		// The patched gjc names the session transition that held a submit as
-		// agent_busy_<kind>; keep that bounded token so the record shows which step stuck.
-		const busy = typeof status.error.code === "string" && /^agent_busy_[A-Za-z0-9._-]+$/.test(status.error.code);
+		// The patched gjc names the session transition that held a submit with a
+		// fixed code; keep only that allowlist so the record shows which step stuck.
+		const busy = isAgentBusyCode(status.error.code);
 		result.error = {
 			code:
 				status.error.code === "agent_error" || reasons.has(status.error.code ?? "") || busy

@@ -124,7 +124,7 @@
  // Event Results
 --- a/coding-agent/src/session/agent-session.ts
 +++ b/coding-agent/src/session/agent-session.ts
-@@ -7324,6 +7324,28 @@
+@@ -7324,6 +7324,33 @@
  		return this.#workflowGateToolRestoration;
  	}
  
@@ -136,6 +136,10 @@
 +	 * `bound()`. A lane whose policy is missing or failed to load is refused here,
 +	 * before the first prompt, instead of running without its plan switch or
 +	 * repeat stop.
++	 *
++	 * The host copies extensions into a temp directory, so the policy cannot find
++	 * the adapters module from its own location. The event names it relative to
++	 * this module, which keeps a moved prefix working.
 +	 */
 +	async bindLanePolicy(): Promise<void> {
 +		if (process.env.GAJAEWAY_LANE_POLICY !== "1") return;
@@ -143,6 +147,7 @@
 +		await this.#extensionRunner?.emit({
 +			type: "gajaeway_lane_bind",
 +			session: this,
++			runtimeAdapters: new URL("../extensibility/gjc-plugins/runtime-adapters.ts", import.meta.url).href,
 +			bound: () => {
 +				bound = true;
 +			},
@@ -153,7 +158,7 @@
  	/** Model registry for API key resolution and model discovery */
  	get modelRegistry(): ModelRegistry {
  		return this.#modelRegistry;
-@@ -24689,7 +24711,13 @@
+@@ -24689,7 +24716,13 @@
  	async #setSharedSessionDefaultModel(
  		model: Model,
  		thinkingLevel: ThinkingLevel | undefined,
@@ -168,7 +173,7 @@
  	): Promise<void> {
  		const operation = "set session model";
  		const assertMode = this.#controlPublicationModeFence(operation);
-@@ -24754,7 +24782,9 @@
+@@ -24754,7 +24787,9 @@
  			);
  			throw new ModelProfileApplyCommittedError(selector, committedOwnership!.version, error);
  		};
@@ -179,7 +184,7 @@
  		if (effectiveLevel !== this.#thinkingLevel)
  			entries.push({ type: "thinking_level_change", level: effectiveLevel, operatorIntent: false });
  		const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
-@@ -24952,6 +24982,8 @@
+@@ -24952,6 +24987,8 @@
  			persistAsSessionDefault?: boolean;
  			cause?: ModelChangeCause;
  			reason?: TemporaryModelReason;
@@ -188,7 +193,7 @@
  			providerSessionScope?: TemporaryProviderSessionScope;
  			signal?: AbortSignal;
  			shouldMutate?: () => boolean;
-@@ -25073,6 +25105,7 @@
+@@ -25073,6 +25110,7 @@
  			this.sessionManager.appendModelChange(
  				`${model.provider}/${model.id}`,
  				options?.persistAsSessionDefault ? "default" : "temporary",
@@ -196,22 +201,30 @@
  			);
  			// A run-scoped CLI override and a rollback to a captured model are not usage
  			// choices. A profile activation records its DEFAULT only once the whole
-@@ -33486,7 +33486,18 @@
+@@ -33486,7 +33486,26 @@
  					throw err;
  				}
  				if (Date.now() >= deadline) {
 -					throw new Error("Timed out waiting for prior agent run to finish before prompting.");
-+					// Name the busy reason. The SDK publishes only a safe code and a fixed
-+					// sentence, so the held transition travels as part of that code and the
-+					// caller can tell a stuck session apart from any other submit failure.
-+					const busy = err.message
-+						.replace(/^Cannot start a turn while /, "")
-+						.replace(/ is in progress\.$/, "")
-+						.replace(/[^A-Za-z0-9._-]+/g, "-")
-+						.replace(/^-+|-+$/g, "");
++					// Name the busy reason. Only the SDK's known session transitions get a
++					// fixed code; an unknown message never becomes part of a durable record.
++					const match = /^Cannot start a turn while (.+) is in progress\.$/.exec(err.message);
++					const kinds: Record<string, string> = {
++						"auto-compaction": "agent_busy_auto-compaction",
++						branch: "agent_busy_branch",
++						"clear-context": "agent_busy_clear-context",
++						compact: "agent_busy_compact",
++						fork: "agent_busy_fork",
++						handoff: "agent_busy_handoff",
++						"mcp-control": "agent_busy_mcp-control",
++						"navigate-tree": "agent_busy_navigate-tree",
++						"new-session": "agent_busy_new-session",
++						"switch-session": "agent_busy_switch-session",
++					};
++					const code = match === null ? undefined : kinds[match[1]];
 +					throw Object.assign(
 +						new Error(`Timed out waiting for prior agent run to finish before prompting: ${err.message}`),
-+						{ code: `agent_busy_${busy || "unknown"}`.slice(0, 64) },
++						code === undefined ? {} : { code },
 +					);
  				}
  				await this.agent.waitForIdle();

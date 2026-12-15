@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { homeLayout } from "@gajae-gateway/home";
 import { type GjcInstallRunner, installPinnedGjc } from "../src/gjc-install";
 
@@ -98,8 +99,33 @@ test("installPinnedGjc applies the 0.22.0 lane-switch patch after bun install an
 			"gajaeway-lane.ts",
 		);
 		const installedPolicy = await readFile(policyPath, "utf8");
-		const adaptersPath = join(
-			layout.gjcPrefix,
+		// The policy carries no installed path: the host reports the adapters module
+		// relative to its own package at bind time, so the prefix stays relocatable.
+		expect(installedPolicy).toBe(
+			await readFile(join(import.meta.dir, "../src/patches/gajae-code/gajaeway-lane.ts"), "utf8"),
+		);
+		expect(installedPolicy).not.toContain(layout.gjcPrefix);
+		expect(installedPolicy).not.toContain("__GAJAEWAY_RUNTIME_ADAPTERS__");
+		const receipt = await readFile(join(layout.gjcPrefix, "0.22.0", ".lane-switch-patch.sha256"), "utf8");
+		expect(receipt).toBe(await combinedDigest());
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("installing into one home and moving it still loads the executor guidance", async () => {
+	const first = await home();
+	const moved = `${first}-moved`;
+	const { runner } = installRunner();
+	const saved = {
+		policy: process.env.GAJAEWAY_LANE_POLICY,
+		switch: process.env.GAJAEWAY_LANE_SWITCH,
+	};
+	try {
+		await installPinnedGjc({ home: first, version: "0.22.0", runner });
+		const firstLayout = homeLayout(first);
+		const firstAdapters = join(
+			firstLayout.gjcPrefix,
 			"0.22.0",
 			"node_modules",
 			"@gajae-code",
@@ -109,14 +135,117 @@ test("installPinnedGjc applies the 0.22.0 lane-switch patch after bun install an
 			"gjc-plugins",
 			"runtime-adapters.ts",
 		);
-		// The host copies extensions into a temp directory, so the guidance module is
-		// imported by an absolute path the installer substitutes.
-		expect(installedPolicy).toContain(`const RUNTIME_ADAPTERS = ${JSON.stringify(adaptersPath)};`);
-		expect(installedPolicy).not.toContain("__GAJAEWAY_RUNTIME_ADAPTERS__");
-		const receipt = await readFile(join(layout.gjcPrefix, "0.22.0", ".lane-switch-patch.sha256"), "utf8");
-		expect(receipt).toBe(await combinedDigest());
+		await mkdir(dirname(firstAdapters), { recursive: true });
+		await writeFile(
+			firstAdapters,
+			'export async function renderAgentPromptAdditions(input: { cwd: string; agentName: string }) {\n\treturn { appendix: `<gjc-plugin-agent-appendix agent="${input.agentName}">guidance for ${input.cwd}</gjc-plugin-agent-appendix>` };\n}\n',
+		);
+		await rename(first, moved);
+		const layout = homeLayout(moved);
+		const policyPath = join(
+			layout.gjcPrefix,
+			"0.22.0",
+			"node_modules",
+			"@gajae-code",
+			"coding-agent",
+			"src",
+			"sdk",
+			"gajaeway-lane.ts",
+		);
+		const hostPath = join(
+			layout.gjcPrefix,
+			"0.22.0",
+			"node_modules",
+			"@gajae-code",
+			"coding-agent",
+			"src",
+			"session",
+			"agent-session.ts",
+		);
+		// The patched host derives the adapters URL from its own module at bind time.
+		const runtimeAdapters = new URL("../extensibility/gjc-plugins/runtime-adapters.ts", pathToFileURL(hostPath)).href;
+		process.env.GAJAEWAY_LANE_POLICY = "1";
+		process.env.GAJAEWAY_LANE_SWITCH = "1";
+		const handlers = new Map<string, Array<(event: any) => unknown>>();
+		const steers: any[] = [];
+		const pi = {
+			on(event: string, handler: (event: any) => unknown) {
+				handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+			},
+			sendMessage() {},
+			getActiveTools: () => ["edit", "write", "apply_patch", "ast_edit", "todo_write"],
+		};
+		const policy = (await import(pathToFileURL(policyPath).href)) as {
+			default(pi: unknown): Promise<void>;
+		};
+		await policy.default(pi);
+		const state = { messages: [] as any[] };
+		const agent = {
+			state,
+			onCompletedTurn: undefined as ((turn: any) => Promise<void>) | undefined,
+			steer(message: any) {
+				steers.push(message);
+				return { admitted: true };
+			},
+			replaceMessages(messages: any[]) {
+				state.messages = messages;
+			},
+			removeQueuedMessages() {},
+		};
+		const session = {
+			agent,
+			taskDepth: 0,
+			model: { provider: "planner", id: "strong" },
+			thinkingLevel: "high",
+			credentialSessionId: "cred",
+			modelRegistry: {
+				async getApiKey() {
+					return "key";
+				},
+			},
+			sessionManager: { async flush() {}, getCwd: () => "/workspace" },
+			resolveRoleModelWithThinking: () => ({
+				model: { provider: "executor", id: "cheap" },
+				thinkingLevel: "high",
+			}),
+			async activateDiscoveredTools(names: string[]) {
+				return names;
+			},
+			isExplicitEmptyToolSelection: () => false,
+			async setModelTemporary() {},
+			async abort() {},
+			async sendCustomMessage() {},
+		};
+		let bound = false;
+		for (const handler of handlers.get("gajaeway_lane_bind") ?? [])
+			await handler({
+				session,
+				runtimeAdapters,
+				bound: () => {
+					bound = true;
+				},
+			});
+		expect(bound).toBe(true);
+		if (!agent.onCompletedTurn) throw new Error("the moved lane installed no completed-turn hook");
+		await agent.onCompletedTurn({
+			message: { role: "assistant" },
+			toolResults: [{ toolName: "todo_write", isError: false }],
+			messages: [],
+		});
+		await agent.onCompletedTurn({
+			message: { role: "assistant" },
+			toolResults: [{ toolName: "edit", isError: false }],
+			messages: [],
+		});
+		const checklist = steers.find((message) => message.customType === "prewalk-checklist");
+		expect(checklist?.content).toContain("guidance for /workspace");
 	} finally {
-		await rm(directory, { recursive: true, force: true });
+		if (saved.policy === undefined) delete process.env.GAJAEWAY_LANE_POLICY;
+		else process.env.GAJAEWAY_LANE_POLICY = saved.policy;
+		if (saved.switch === undefined) delete process.env.GAJAEWAY_LANE_SWITCH;
+		else process.env.GAJAEWAY_LANE_SWITCH = saved.switch;
+		await rm(first, { recursive: true, force: true });
+		await rm(moved, { recursive: true, force: true });
 	}
 });
 
@@ -176,6 +305,10 @@ test("the embedded 0.22.0 lane-switch patch applies to pristine sources with GNU
 		expect(session).not.toContain("activateLaneModelSwitchTools");
 		expect(session).toContain('type: "gajaeway_lane_bind"');
 		expect(session).toContain('process.env.GAJAEWAY_LANE_POLICY !== "1"');
+		// The producer maps known session transitions to fixed codes, never free text.
+		expect(session).toContain('"auto-compaction": "agent_busy_auto-compaction"');
+		expect(session).toContain('"switch-session": "agent_busy_switch-session"');
+		expect(session).not.toContain("replace(/[^A-Za-z0-9._-]+/g");
 		// The switch's marker, with the executor's thinking level, reaches the shared-session model_change.
 		expect(session).toContain('{ type: "model_change", model: selector, role: "default", metadata: options.metadata }');
 		expect(session).toContain("metadata?: { reason?: string; thinkingLevel?: string | null };");
