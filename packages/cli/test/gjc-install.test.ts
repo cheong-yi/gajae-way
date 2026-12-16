@@ -426,6 +426,23 @@ test("an existing pin with a stale receipt is replaced, not reused", async () =>
 	}
 });
 
+test("a failed reinstall of a stale pin keeps the old prefix in place", async () => {
+	const directory = await home();
+	try {
+		const layout = homeLayout(directory);
+		await mkdir(join(layout.gjcPrefix, "0.22.0"), { recursive: true });
+		await writeFile(join(layout.gjcPrefix, "0.22.0", "marker"), "old");
+		const failing: GjcInstallRunner = async () => ({ exitCode: 1, stdout: "", stderr: "registry unavailable" });
+		await expect(installPinnedGjc({ home: directory, version: "0.22.0", runner: failing })).rejects.toThrow(
+			"registry unavailable",
+		);
+		expect(await readFile(join(layout.gjcPrefix, "0.22.0", "marker"), "utf8")).toBe("old");
+		expect((await readdir(layout.gjcPrefix)).filter((name) => name.startsWith(".staging-"))).toEqual([]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("an existing patched pin verifies without applying the patch twice", async () => {
 	const directory = await home();
 	const { runner, commands } = installRunner();

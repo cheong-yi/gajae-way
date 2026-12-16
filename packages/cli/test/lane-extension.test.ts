@@ -544,6 +544,21 @@ describe("no_progress", () => {
 		expect(lane.steers).toHaveLength(1);
 	});
 
+	test("a new prompt on the same host starts with no streak and no latched stop", async () => {
+		const lane = harness({ env: { GAJAEWAY_LANE_SWITCH: undefined } });
+		await lane.bind();
+		await lane.pi.emit("agent_start", {});
+		await repeat(lane, REPEAT_STOP - 1);
+		await lane.pi.emit("agent_start", {});
+		await repeat(lane, REPEAT_STOP - 1);
+		expect(lane.steers).toHaveLength(0);
+		await repeat(lane, 1);
+		expect(lane.steers).toHaveLength(1);
+		await lane.pi.emit("agent_start", {});
+		await repeat(lane, REPEAT_STOP);
+		expect(lane.steers).toHaveLength(2);
+	});
+
 	test("notices never reach the model and other messages are kept", async () => {
 		const lane = harness({ env: { GAJAEWAY_LANE_SWITCH: "1" } });
 		await lane.bind();

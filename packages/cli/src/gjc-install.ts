@@ -173,7 +173,9 @@ export async function installPinnedGjcWithoutFlip(options: {
 		}
 		// The receipt covers the patch and the policy module. A prefix installed from
 		// other bytes cannot run this build's lane host, so it is replaced rather than
-		// reused; the staging rename below cannot leave a half-installed prefix.
+		// reused. The old prefix stays until the replacement is staged and verified, so
+		// a failed install leaves the working one in place.
+		let stale = false;
 		if (installed) {
 			const digest = laneSwitchDigest(version);
 			if (
@@ -181,7 +183,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 				(await readFile(join(versionDir, LANE_SWITCH_RECEIPT), "utf8").catch(() => undefined)) !== digest
 			) {
 				console.error(`gjc_lane_patch_stale version=${version} action=reinstall`);
-				await rm(versionDir, { recursive: true, force: true });
+				stale = true;
 				installed = false;
 			}
 		}
@@ -203,6 +205,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 			await mkdir(binDir, { mode: 0o700 });
 			await symlink("../node_modules/.bin/gjc", join(binDir, "gjc"), "file");
 			await verifyGjc(join(binDir, "gjc"), staging, version, runner);
+			if (stale) await rm(versionDir, { recursive: true, force: true });
 			await rename(staging, versionDir);
 			staging = undefined;
 		} else {

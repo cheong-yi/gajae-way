@@ -44,7 +44,7 @@ const CHECKLIST_TYPE = "prewalk-checklist";
 const NOTICE_TYPE = "prewalk-notice";
 const TODO_TOOL = "todo_write";
 const IMPLEMENTATION_TOOLS: ReadonlySet<string> = new Set(["edit", "write", "apply_patch", "ast_edit"]);
-/** Eight equal calls in a row is a loop: the ninth byte-identical result proves no progress. */
+/** Eight equal calls in a row in one run is a loop: the eighth byte-identical result stops it. */
 export const REPEAT_STOP = 8;
 /** Bound on remembered tool starts, as the gateway's old pairing had. */
 const PENDING_ARGS_MAX = 64;
@@ -385,6 +385,15 @@ export function createLaneExtension(deps: LaneDeps): LaneExtension {
 				if (typeof event?.runtimeAdapters === "string") deps.onRuntimeAdapters?.(event.runtimeAdapters);
 				if (event?.session) this.bind(event.session);
 				if (typeof event?.bound === "function") event.bound();
+			});
+			// Each prompt is its own run: a follow-up on a live host starts with no streak
+			// and no latched stop.
+			pi.on("agent_start", () => {
+				pendingArgs.clear();
+				streakSignature = undefined;
+				streakCount = 0;
+				stopping = false;
+				abortPending = false;
 			});
 			pi.on("tool_execution_start", noteStart);
 			pi.on("tool_execution_end", noteEnd);
