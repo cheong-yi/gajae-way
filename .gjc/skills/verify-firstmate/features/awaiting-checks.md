@@ -52,3 +52,10 @@ Steps:
 - Run `acg3-20261215T114208Z` used a local origin and the test-only green `gh`. Lane `acg3-20261215T114208Z` reached `awaiting_checks` with `pr=1`, held about 35 seconds while checks were pending, then logged `awaiting_checks_settled ... pr=1 outcome=passed` and settled `done`. The pane and firstmate copies read `state=awaiting_checks` and then `state=done checks=passed`; neither carried `messageId=`.
 - Run `ordred-20261215T115901Z` used an ordinary lane with always-red checks. The gateway re-steered twice, then logged `awaiting_checks_settled ... outcome=failed reason=checks=red(verify-notes-check) after 2 re-steers`; the job ended `awaiting_operator`.
 - Firstmate red settlement and the correction bound passed in `rfr-20261215T114543Z` and `rfbound-20261215T115229Z` under `red-report-correction`.
+
+## Observed in the full sweep 2026-12-16
+
+- Run `acgc-20261216T221029Z`, a local-origin lane with the green stub already installed, fast-settled `done` at attempt end; the poll showed `admitting` at 22:11:23Z and `done` at 22:11:50Z with no visible `awaiting_checks` pause and no `awaiting_checks_settled` log line. That is recorded as the fast path, not as the pending-hold pass.
+- Run `acgg-20261216T223537Z`, session `27e24cad-ab10-4f84-baa0-e0960f7da928`, started without `$TEST_HOME/bin/gh`. The attempt ended completed at 22:36:42.054Z in public `awaiting_checks`; the green stub was installed at 22:36:44.635Z, and the log recorded `awaiting_checks_settled ... pr=1 outcome=passed` at 22:36:50.871Z. The job then settled `done`, and the pane and firstmate copies read `state=done checks=passed` without `messageId=`.
+- Run `ored-20261216T225700Z` was an ordinary lane with an always-red stub. The gateway re-steered at 22:57:37.087Z and 22:58:37.093Z; three attempts ran, and the log recorded `awaiting_checks_settled ... pr=1 outcome=failed reason=checks=red(verify-notes-check) after 2 re-steers` at 23:02:34.765Z. The job ended `awaiting_operator`.
+- FirstMate red settlement and the correction bound were driven in `rr220261216T222208Z` and `rrb20261216T230306Z` under `red-report-correction`.

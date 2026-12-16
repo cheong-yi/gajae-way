@@ -33,3 +33,8 @@ Preconditions:
 
 - Refusal: run `psw1-20261215T131933Z` submitted a correction with prior op `gw-work-psw1-20261215t131933z-01m9wxs9pjyanzk8d4fe0kv9fc` while the job was `awaiting_checks`; `work start --firstmate-correction` exited 1 with `FirstMate admission refused: correction_predecessor_not_settled`.
 - Acceptance: run `fmc2-20261215T134058Z` submitted a correction after predecessor `gw-work-fmc2-20261215t134058z-01m9wz00mvv5reqe2py87dtcz0` ended completed with state `done`. The new attempt `gw-work-fmc2-20261215t134058z-01m9wz76h8wna9b2dqrc0x2smq` kept task `fmc2-20261215T134058Z` and assignment thread `1582392031508955258`; it ended completed at 13:45:44.070Z.
+
+## Observed in the full sweep 2026-12-16
+
+- Refusal: run `rr220261216T222208Z` submitted a correction with prior op `gw-work-rr220261216t222208z-01ma0f763m969pgy24k5yfeh5f` while the job was `awaiting_checks`; `work start --firstmate-correction` exited 1 at 22:23:22.933Z with `FirstMate admission refused: correction_predecessor_not_settled` and the job stayed `awaiting_checks`.
+- Acceptance: run `fmc-20261216T214636Z` submitted a correction after predecessor `gw-work-fmc-20261216t214636z-01ma0d5qk7qme0qzhsndxa65fn` ended completed with state `done` at 21:47:35.814Z. The new attempt `gw-work-fmc-20261216t214636z-01ma0dcdbjcq08r0x6dr44d8bn` kept task `fmc-20261216T214636Z`, thread `1582876631922643035`, and session `fa6d06aa-3283-497e-8892-5d1c546fdcbb`; it ended completed at 21:50:57.651Z, and `correction-evidence.sh` exited 0.

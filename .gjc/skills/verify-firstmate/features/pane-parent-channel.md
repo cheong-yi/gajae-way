@@ -63,3 +63,7 @@ Add NOTES.md with the exact line "pane-parent: <run>". Commit it. Stop after tha
 
 - Run `pp2-20261215T133701Z`, operator-bot stand-in: local origin `gajae-way`; assignment thread `1582391085236486159`; the first mate's reply opened pane thread `1582391210868478034`. `operator-post.py channel 1582391210868478034` returned `parent_id=1570682840037728449`, the expected live channel.
 - Lane `pp2-20261215T133701Z` ended `attempt_ended` in session `d90b8865-9313-4e35-913c-17e8313ab5cd`; its worktree committed `c580914` (`NOTES.md` with the `pane-parent:` line) on `e6c87fb`. `release-lane.py` exited 0 and the repository was destroyed after release.
+
+## Observed in the full sweep 2026-12-16
+
+- Run `pp-20261216T214440Z`, operator-bot stand-in: `scripts/operator-post.py channel 1582876257916559492` returned `parent_id=1570682840037728449`, the expected live `repo-gajae-way` channel. Lane `pp-20261216T214440Z` ended `attempt_ended` at 21:45:45.030Z in session `8a08d9a4-a27d-42fa-9cc2-63f428b9a76f`; `release-lane.py` exited 0 and the repository was destroyed after release.

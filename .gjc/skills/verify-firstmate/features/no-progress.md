@@ -41,3 +41,7 @@ Steps:
 ## Observed in the full sweep 2026-12-15
 
 - The run on this installed build is recorded above: `nop2-20261215T1107Z`, session `e832315e-5464-497a-bfe1-0fbc32294b0c`, with `no_progress read repeated 8 times` at index 25, `work_no_progress` at 11:06:43Z, and no successor. The full sweep reused that evidence without a new run.
+
+## Observed in the full sweep 2026-12-16
+
+- Run `nop-20261216T222656Z`, session `100edc3d-44da-4132-8654-a97d062bae7e`, started with `--no-prewalk` and `prewalk:false`. The session JSONL held one hidden `prewalk-notice` at index 25 at 22:27:14.271Z with `no_progress read repeated 8 times`. The gateway log recorded `work_no_progress opRef=gw-work-nop-20261216t222656z-01ma0fembcgq21117zygpjvrc7 session=100edc3d-44da-4132-8654-a97d062bae7e source=lane_policy` at 22:27:14.296Z. The job ended `attempt_ended` at 22:27:14.385Z with one attempt and no successor.

@@ -31,3 +31,8 @@ Preconditions:
 
 - Run `psw1-20261215T131933Z-noplan` started session `52424062-f199-433a-92a9-624d6de247e2`, different from the switched lane `7dae3fa9-87a1-4348-93fc-c43a561dc8cf`, on a new repository and thread.
 - The session header wrote `anthropic/claude-3-haiku-20240307` at index 1, then replaced it with `anthropic/claude-opus-5-5` at indexes 4 and 6 at 13:24:01.771Z and 13:24:01.774Z. The first edit was the `write` at index 17 at 13:24:26.492Z on `claude-opus-5-5`; the switch to `opencode-go/deepseek-v4.1-flash` came at index 20 at 13:24:26.624Z.
+
+## Observed in the full sweep 2026-12-16
+
+- Run `ps-20261216T213648Z-noplan` started session `fa343a3c-d1b0-4928-a861-2d9229973897`, different from the switched lane `8033a124-1d6f-46a3-858e-c97a30633a3b`, on a new repository and thread.
+- The session log wrote `anthropic/claude-3-haiku-20240307` at index 1 at 21:42:25.938Z, then replaced it with `anthropic/claude-opus-5-5` at indexes 4 and 6 at 21:42:26.040Z and 21:42:26.274Z, before the first user message at index 9 at 21:42:30.042Z. `live-evidence.sh` recorded the first edit on `anthropic/claude-opus-5-5` after `todo_write`, then the switch to `opencode-go/deepseek-v4.1-flash` at index 21 at 21:42:54.078Z.

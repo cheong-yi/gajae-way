@@ -33,3 +33,7 @@ Preconditions:
 ## Observed in the full sweep 2026-12-15
 
 - `doctor-test-home.sh` returned `doctor: ok`, and `uncertain-receipt-check.sh` exited 0 in run `det-20261215T111450Z`. No live uncertain receipt was created; the test home cannot produce one on demand, as the feature file states.
+
+## Observed in the full sweep 2026-12-16
+
+- `doctor-test-home.sh` returned `doctor: ok`, and `uncertain-receipt-check.sh` exited 0 in run `det-20261216T230940Z` with `3 pass`, `0 fail`. No live uncertain receipt was created; the test home cannot produce one on demand, as the feature file states.

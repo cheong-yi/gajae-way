@@ -50,3 +50,8 @@ Steps:
 ## Observed in the full sweep 2026-12-15
 
 - The run on this installed build is recorded above: monitor `ad892240-5bf6-4e1c-8c62-8580dc5e0400`, PR 966, Discord message `1582353319492452383` at 11:07:10Z with one mention, one delivered event; a quiet tick left the count at one; the monitor was removed. The merge/close final line and removal stay script-tested only; no owned pull request was closed live.
+
+## Observed in the full sweep 2026-12-16
+
+- Monitor `5cd95fc9-2356-48af-afb8-52b5aeee38ac`, name `pr-966-watch-prw-20261216T223214Z`, watched PR 966 (created 2026-12-14T03:55:01Z and still watched on 2026-12-16, showing no age limit). `gajaeway monitors inspect` before removal showed one delivered `pr.changed` event `afc020f1-4ecf-4caa-b90c-c362ce839f0f` at 22:32:17.004Z and no further event on later quiet ticks. The Discord note appeared at 22:32:27.620Z and mentioned only `<@1557246454714736723>`, with no owner or human mention.
+- `gajaeway monitors remove 5cd95fc9-2356-48af-afb8-52b5aeee38ac` returned `{"removed":true}`, the monitor list count became 0, and the state file was removed. The merge/close final line and the removal after it stay script-tested only; no owned pull request was closed live.
