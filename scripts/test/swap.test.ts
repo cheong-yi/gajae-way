@@ -142,7 +142,7 @@ function makeHome(
 	const release = join(root, "release");
 	const stage = join(root, "stage");
 	const dirs = [bin, release, stage, join(state, "backups"), join(root, "fakes")];
-	if (options.prefix !== false) dirs.push(join(state, "gjc", "0.22.0"));
+	if (options.prefix !== false) dirs.push(join(state, "gjc", "0.23.0"));
 	for (const dir of dirs) mkdirSync(dir, { recursive: true });
 	const jobs = options.jobs ?? "";
 	fakeCli(join(bin, "gajaeway"), "true", jobs);
@@ -153,7 +153,7 @@ function makeHome(
 	writeFileSync(join(bin, "package.json"), '{"name":"old"}\n');
 	writeFileSync(join(state, "gateway.db"), "live-db-after-swap\n");
 	if (options.prefix !== false) {
-		writeFileSync(join(state, "gjc", "0.22.0", "marker"), "old-gjc\n");
+		writeFileSync(join(state, "gjc", "0.23.0", "marker"), "old-gjc\n");
 		symlinkSync(options.current ?? "0.21.1", join(state, "gjc", "current"));
 	}
 	writeFileSync(join(stage, "marker"), "new-gjc\n");
@@ -163,7 +163,7 @@ function makeHome(
 	writeFileSync(join(release, "gajaeway-admin"), "new-admin\n");
 	writeFileSync(join(release, "gajaeway-discord"), "new-discord\n");
 	writeFileSync(join(release, "gajaeway-slack"), "new-slack\n");
-	writeFileSync(join(release, "package.json"), '{"gjc":{"version":"0.22.0"}}\n');
+	writeFileSync(join(release, "package.json"), '{"gjc":{"version":"0.23.0"}}\n');
 
 	// The untested-build gate: Promy runs this release's CLI and gateway, which
 	// the tests point at directly instead of a live Promy process.
@@ -230,10 +230,10 @@ describe("swap.sh", () => {
 		expect(result.exitCode).toBe(0);
 		expect(output(result)).toContain("RESULT OK");
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("new-admin\n");
-		expect(readFileSync(join(h.state, "gjc", "0.22.0", "marker"), "utf8")).toBe("new-gjc\n");
-		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.22.0");
+		expect(readFileSync(join(h.state, "gjc", "0.23.0", "marker"), "utf8")).toBe("new-gjc\n");
+		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.23.0");
 		expect(existsSync(join(backupDir(h), "bin", "gajaeway-admin"))).toBe(true);
-		expect(readFileSync(join(backupDir(h), "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readFileSync(join(backupDir(h), "gjc", "0.23.0", "marker"), "utf8")).toBe("old-gjc\n");
 		// Every CLI call used the target state's socket, not the inherited one.
 		const seen = seenEnvs(h);
 		expect(seen.length).toBeGreaterThan(0);
@@ -250,7 +250,7 @@ describe("swap.sh", () => {
 
 	test("failed health restores the old binaries, database, prefix and current link", () => {
 		// The link already names the pin, so the swap must restore it rather than remove it.
-		const h = makeHome({ releaseReady: "false", current: "0.22.0" });
+		const h = makeHome({ releaseReady: "false", current: "0.23.0" });
 		const result = swap(h, ["--gjc", h.stage]);
 		if (result.exitCode !== 1) console.log("DBG3", output(result));
 		expect(result.exitCode).toBe(1);
@@ -258,9 +258,9 @@ describe("swap.sh", () => {
 		expect(text).toContain("RESULT ROLLED_BACK");
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
 		expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("old-discord\n");
-		expect(readFileSync(join(h.state, "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
-		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.22.0");
-		expect(readdirSync(join(backupDir(h), "gjc")).some((name) => name.startsWith("failed-0.22.0-"))).toBe(true);
+		expect(readFileSync(join(h.state, "gjc", "0.23.0", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.23.0");
+		expect(readdirSync(join(backupDir(h), "gjc")).some((name) => name.startsWith("failed-0.23.0-"))).toBe(true);
 		const restoredFrom = readFileSync(join(h.bin, ".restored"), "utf8").trim();
 		expect(restoredFrom).toBe(join(h.state, "backups", restoredFrom.split("/").pop() ?? ""));
 		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
@@ -272,7 +272,7 @@ describe("swap.sh", () => {
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(1);
 		expect(output(result)).toContain("RESULT ROLLED_BACK");
-		expect(readFileSync(join(h.state, "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readFileSync(join(h.state, "gjc", "0.23.0", "marker"), "utf8")).toBe("old-gjc\n");
 		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.21.1");
 		expect(readFileSync(join(h.bin, "gajaeway"), "utf8")).toContain("status");
 	});
@@ -308,14 +308,14 @@ describe("swap.sh", () => {
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(2);
 		expect(output(result)).toContain("bin-not-regular");
-		expect(readFileSync(join(h.state, "gjc", "0.22.0", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readFileSync(join(h.state, "gjc", "0.23.0", "marker"), "utf8")).toBe("old-gjc\n");
 		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
 	});
 
 	test("a non-directory at the pin is refused before any stop", () => {
 		const h = makeHome();
-		rmSync(join(h.state, "gjc", "0.22.0"), { recursive: true });
-		writeFileSync(join(h.state, "gjc", "0.22.0"), "not a directory\n");
+		rmSync(join(h.state, "gjc", "0.23.0"), { recursive: true });
+		writeFileSync(join(h.state, "gjc", "0.23.0"), "not a directory\n");
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(2);
 		expect(output(result)).toContain("gjc-not-directory");
@@ -323,7 +323,7 @@ describe("swap.sh", () => {
 	});
 
 	test("a current link that cannot be recorded is refused", () => {
-		for (const target of ["-", "a\nb", "\n", " -", "0.22.0\n"]) {
+		for (const target of ["-", "a\nb", "\n", " -", "0.23.0\n"]) {
 			const h = makeHome();
 			rmSync(join(h.state, "gjc", "current"));
 			symlinkSync(target, join(h.state, "gjc", "current"));
@@ -381,7 +381,7 @@ describe("swap.sh", () => {
 		expect(text).not.toContain("REFUSED");
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
 		// No prefix existed before, so the failed one is removed and no link is left.
-		expect(existsSync(join(h.state, "gjc", "0.22.0"))).toBe(false);
+		expect(existsSync(join(h.state, "gjc", "0.23.0"))).toBe(false);
 		expect(existsSync(join(h.state, "gjc", "current"))).toBe(false);
 	});
 
@@ -399,8 +399,8 @@ describe("swap.sh", () => {
 
 	test("a binary-only failed rollback never advises touching the gjc pin or current link", () => {
 		const h = makeHome({ releaseReady: "false", sticky: true });
-		rmSync(join(h.state, "gjc", "0.22.0"), { recursive: true });
-		writeFileSync(join(h.state, "gjc", "0.22.0"), "untouched file\n");
+		rmSync(join(h.state, "gjc", "0.23.0"), { recursive: true });
+		writeFileSync(join(h.state, "gjc", "0.23.0"), "untouched file\n");
 		rmSync(join(h.state, "gjc", "current"));
 		symlinkSync("-", join(h.state, "gjc", "current"));
 		const result = swap(h, []);
@@ -408,7 +408,7 @@ describe("swap.sh", () => {
 		const text = output(result);
 		expect(text).toContain("RESULT ROLLBACK_FAILED");
 		expect(text).not.toMatch(/manual: (remove|point|move) [^\n]*gjc/);
-		expect(readFileSync(join(h.state, "gjc", "0.22.0"), "utf8")).toBe("untouched file\n");
+		expect(readFileSync(join(h.state, "gjc", "0.23.0"), "utf8")).toBe("untouched file\n");
 	}, 30_000);
 
 	test("a gateway Promy has not run is refused before anything changes, with both hashes", () => {

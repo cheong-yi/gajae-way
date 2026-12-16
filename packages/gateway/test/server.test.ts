@@ -30,10 +30,11 @@ import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine"
 import { MonitorRegistry } from "../src/monitors/registry";
 import { readLanePane } from "../src/orchestrator/firstmate-pane";
 import * as ghChecks from "../src/orchestrator/gh-checks";
+import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { WorkLaneManager } from "../src/orchestrator/work-lane";
-import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { formatRestartDrainBlockerDetail, type GatewayServer, startUnixServer } from "../src/server/server";
 import { type FirstmateStore, LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	attachTestBrokerOwnership,
@@ -2085,6 +2086,202 @@ test("chat.send validates image inputs before acceptance and rejects images atta
 	client.close();
 });
 
+test("Discord recovery cannot replay an answered mention after inbound retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer();
+	const origin = { platform: "discord", kind: "dm", conversationId: "962", peerId: "owner" } as const;
+	const key = originKey(origin);
+	const engagement = { mentioned: true, group: false, authorId: "owner" };
+	const image = await makePromptImage();
+	const send = async (id: string, messageId: string, images?: PromptImage[], recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, images, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", "100")).toMatchObject({ result: { engaged: true } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow("100", key);
+	expect(original).toMatchObject({ state: "done", images_json: null });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry - 1));
+	expect(database.inbox.messageExists("100")).toBe(true);
+	expect(await send("conflict", "100", [image])).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("backfill", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(await send("recovery", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(await send("unseen", "101", [image], true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
+test("Discord recovery cannot replay a declined message answered through an edit after retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "962-edit" } as const;
+	const key = originKey(origin);
+	const messageId = "962-edit-original";
+	const request = async (
+		id: string,
+		verb: "chat.send" | "chat.edit",
+		text: string,
+		mentioned: boolean,
+		recovery = false,
+	) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb,
+			params: {
+				origin,
+				messageId,
+				text,
+				engagement: { mentioned, group: true, authorId: "owner" },
+				...(recovery ? { recovery: true } : {}),
+			},
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await request("declined", "chat.send", "not addressed to the persona", false)).toMatchObject({
+		result: { engaged: false, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(database.inbox.recentInbound(key, 10, new Date(0).toISOString())).toContainEqual(
+		expect.objectContaining({ id: messageId, body: "not addressed to the persona" }),
+	);
+	expect(sessionPort.sends).toHaveLength(0);
+	expect(await request("mentioned-edit", "chat.edit", "hello @agent", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 0);
+	const edit = database.inbox.turnRow(sessionPort.sends[0]!.opRef);
+	expect(edit).toMatchObject({ state: "done" });
+	expect(edit?.message_id).toStartWith(`edit:${messageId}:`);
+	expect(await request("before-expiry", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	// A base Discord adapter's cursor replay omits `recovery`; the completed
+	// edit identity must still dedupe it before and after retention.
+	expect(await request("before-expiry-no-flag", "chat.send", "hello @agent", true, false)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	const expiry = Date.parse(edit?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.turnRow(sessionPort.sends[0]!.opRef)).toBeUndefined();
+	expect(await request("recovery", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(await request("no-flag-recovery", "chat.send", "hello @agent", true, false)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(database.inbox.knownMessage(key, messageId)).toBe(true);
+	expect(await request("distinct-edit", "chat.edit", "hello @agent, another question", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
+test.each([
+	["public", "962100", true],
+	["private", "962100", false],
+	["public", "962101", false],
+] as const)("Discord parent recovery after retention: %s thread 962100, message %s, eligible %s (#962)", async (visibility, messageId, eligible) => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const thread = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "962100",
+		parentId: "962200",
+		threadVisibility: visibility,
+	} as const;
+	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
+	const wrongParent = { ...parent, conversationId: "962300" };
+	const key = originKey(thread);
+	const engagement = { mentioned: true, group: true, authorId: "owner" };
+	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", thread)).toMatchObject({ result: { engaged: true, turnId: expect.any(String) } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow(messageId, key);
+	expect(original).toMatchObject({ state: "done" });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(await send("wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("non-recovery", parent)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
+	expect(await send("recovery", parent, true)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	client.close();
+});
+
+test("Discord parent recovery after retention preserves legacy thread starter identity without public visibility (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const thread = { platform: "discord", kind: "thread", conversationId: "962100", parentId: "962200" } as const;
+	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
+	const wrongParent = { ...parent, conversationId: "962300" } as const;
+	const key = originKey(thread);
+	const engagement = { mentioned: true, group: true, authorId: "owner" };
+	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId: "962100", engagement, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("legacy-original", thread)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow("962100", key);
+	expect(original).toMatchObject({ state: "done" });
+	database.sweep(new Date(Date.parse(original?.received_at ?? "") + 30 * 86400000 + 1));
+	expect(database.inbox.messageExists("962100")).toBe(false);
+	expect(await send("legacy-wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("legacy-non-recovery", parent)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(await send("legacy-recovery", parent, true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(sessionPort.sends).toHaveLength(1);
+	client.close();
+});
+
 test("chat.send persists and rehydrates only trigger images, supports image-only turns, and guards duplicates and edits", async () => {
 	const { client, database, sessionPort } = await startDeliveryServer();
 	const image = await makePromptImage();
@@ -3960,6 +4157,68 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	client.close();
 });
 
+test("restart prepare identifies an ordinary active turn without recommending escalated hold inspection", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-active-timeout-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			turnEntered();
+			await turnRelease;
+			return "finished";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "active-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "active", peerId: "p1" },
+				text: "still working",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-timeout",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ordinary-active-turn", waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-timeout");
+		const error = client.frames.find((frame) => frame.id === "prepare-timeout")?.error;
+		expect(error?.code).toBe("verb_failed");
+		expect(error?.message).toContain("reason=unsettled_turn");
+		expect(error?.message).not.toContain("stale_escalated_retired_hold");
+		expect(error?.message).not.toContain("gajaeway ops holds");
+	} finally {
+		releaseTurn();
+		client.close();
+	}
+});
+
 test("restart prepare fails closed until an unconfirmed terminal reply is delivered", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-delivery-timeout-"));
 	const config: GatewayConfig = {
@@ -4474,6 +4733,53 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 			throw new Error("terminal reply was not persisted by the first gateway");
 		const deliveryId = terminalReply.payload.deliveryId;
 		expect(firstDatabase.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		// An old reply can have a live retry. Only the latest dispatch starts its ACK clock.
+		const ageReply = firstDatabase.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET created_at = ? WHERE delivery_id = ?");
+		firstDatabase.transaction((tx) => {
+			ageReply.run(tx, new Date(Date.now() - 90_000).toISOString(), deliveryId);
+			firstDatabase.outbox.fail(tx, deliveryId, false);
+		});
+		const prepare = async (id: string) => {
+			firstClient.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "gateway.restart.prepare",
+				params: { restartId: "retry-drain", waitMs: 80 },
+			});
+			await firstClient.waitForFrame(id);
+			return firstClient.frames.find((frame) => frame.id === id);
+		};
+		const pending = firstDatabase.outbox.get(deliveryId);
+		expect((await prepare("pending-retry"))?.result).toEqual({ ready: true, drained: true });
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(pending);
+		firstDatabase.transaction((tx) => {
+			for (let i = 0; i < 2; i++) {
+				firstDatabase.outbox.markInflight(tx, deliveryId);
+				firstDatabase.outbox.fail(tx, deliveryId, true);
+			}
+			firstDatabase.outbox.markInflight(tx, deliveryId);
+		});
+		const live = firstDatabase.outbox.get(deliveryId);
+		const liveResult = await prepare("live-retry");
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(live);
+		expect(liveResult?.error?.code).toBe("verb_failed");
+
+		const ageDispatch = firstDatabase.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET updated_at = created_at WHERE delivery_id = ?");
+		firstDatabase.transaction((tx) => ageDispatch.run(tx, deliveryId));
+		const overdue = firstDatabase.outbox.get(deliveryId);
+		expect((await prepare("overdue-retry"))?.result).toEqual({ ready: true, drained: true });
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(overdue);
+
+		firstDatabase.transaction((tx) => firstDatabase.outbox.fail(tx, deliveryId, true));
+		const ambiguous = firstDatabase.outbox.get(deliveryId);
+		const deferred = await prepare("ambiguous-retry");
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(ambiguous);
+		expect(deferred?.result).toEqual({ ready: true, drained: true });
 		const oldTriggerAt = new Date(Date.now() - 8 * 24 * 60 * 60 * 1_000).toISOString();
 		const triggerRows = firstDatabase.core
 			.groupDb("inbox")
@@ -4492,7 +4798,11 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
 		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 		client = await connect(config.socketPath);
-		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
 		await waitFor(client.frames, 1);
 		client.send({
 			v: "0.1",
@@ -4502,6 +4812,17 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 			params: { restartId: "durable-terminal", waitMs: 40 },
 		});
 		await client.waitForFrame("prepare-after-gateway-restart");
+		expect(client.frames).toContainEqual(
+			expect.objectContaining({
+				event: "chat.message",
+				payload: expect.objectContaining({
+					deliveryId,
+					text: "durable terminal reply",
+					redelivered: true,
+					duplicateWarning: true,
+				}),
+			}),
+		);
 		expect(client.frames.find((frame) => frame.id === "prepare-after-gateway-restart")?.error?.code).toBe(
 			"verb_failed",
 		);
@@ -4541,6 +4862,310 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 		client?.close();
 		await server?.stop();
 		server = undefined;
+	}
+});
+
+test("hello replay marks a stale terminal delivery in flight before restart readiness", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-hello-replay-restart-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "replayed terminal reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		deliverySweepIntervalMs: 60_000,
+	});
+	const firstClient = await connect(config.socketPath);
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		firstClient.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(firstClient.frames, 1);
+		firstClient.send({
+			v: "0.1",
+			type: "request",
+			id: "create-replay-terminal",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "hello-replay", peerId: "p1" },
+				text: "persist a terminal reply for reconnect replay",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await firstClient.waitForFrame("create-replay-terminal");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!firstClient.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "replayed terminal reply",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = firstClient.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "replayed terminal reply",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("terminal reply was not persisted by the first gateway");
+		const deliveryId = terminalReply.payload.deliveryId;
+		for (
+			let attempt = 0;
+			attempt < 400 && !database.outbox.unsettledTerminalDeliveryIds().includes(deliveryId);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(database.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		firstClient.close();
+		await Bun.sleep(30);
+
+		// Simulate a long adapter outage: the unconfirmed delivery's ACK window elapsed.
+		const staleAt = new Date(Date.now() - ACK_TIMEOUT_MS - 10_000).toISOString();
+		const ageDelivery = database.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET updated_at = ? WHERE delivery_id = ?");
+		database.transaction((tx) => ageDelivery.run(tx, staleAt, deliveryId));
+		expect(database.outbox.get(deliveryId)).toMatchObject({ state: "inflight", updatedAt: staleAt });
+
+		client = await connect(config.socketPath);
+		const replayStartedAt = Date.now();
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(client.frames, 1);
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(client.frames).toContainEqual(
+			expect.objectContaining({
+				event: "chat.message",
+				payload: expect.objectContaining({
+					deliveryId,
+					text: "replayed terminal reply",
+					redelivered: true,
+					duplicateWarning: true,
+				}),
+			}),
+		);
+		const replayedRow = database.outbox.get(deliveryId);
+		expect(replayedRow?.state).toBe("inflight");
+		expect(Date.parse(replayedRow?.updatedAt ?? "")).toBeGreaterThanOrEqual(replayStartedAt);
+
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-hello-replay",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "hello-replay-restart", waitMs: 60 },
+		});
+		await client.waitForFrame("prepare-hello-replay");
+		expect(client.frames.find((frame) => frame.id === "prepare-hello-replay")?.error?.code).toBe("verb_failed");
+		expect(client.frames.some((frame) => frame.id === "prepare-hello-replay" && frame.result !== undefined)).toBe(
+			false,
+		);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-hello-replay",
+			verb: "delivery.confirm",
+			params: { deliveryId },
+		});
+		await client.waitForFrame("confirm-hello-replay");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "recheck-hello-replay",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "hello-replay-restart", waitMs: 1_000 },
+		});
+		await client.waitForFrame("recheck-hello-replay");
+		expect(client.frames.find((frame) => frame.id === "recheck-hello-replay")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-hello-replay",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "hello-replay-restart" },
+		});
+		await client.waitForFrame("cancel-hello-replay");
+		expect(client.frames.find((frame) => frame.id === "cancel-hello-replay")?.result).toEqual({
+			cancelled: true,
+		});
+	} finally {
+		firstClient.close();
+		client?.close();
+	}
+});
+
+test("hello replay filters by adapter platform and does not refresh another platform's ACK clock", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-hello-platform-filter-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "platform filtered reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		deliverySweepIntervalMs: 60_000,
+	});
+	const discord = await connect(config.socketPath);
+	let slack: Awaited<ReturnType<typeof connect>> | undefined;
+	let untyped: Awaited<ReturnType<typeof connect>> | undefined;
+	let replayed: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		discord.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(discord.frames, 1);
+		discord.send({
+			v: "0.1",
+			type: "request",
+			id: "create-platform-filtered",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "platform-filter", peerId: "p1" },
+				text: "persist a platform-scoped reply",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await discord.waitForFrame("create-platform-filtered");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!discord.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "platform filtered reply",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = discord.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "platform filtered reply",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("platform-scoped reply was not persisted");
+		const deliveryId = terminalReply.payload.deliveryId;
+		for (
+			let attempt = 0;
+			attempt < 400 && !database.outbox.unsettledTerminalDeliveryIds().includes(deliveryId);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(database.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		discord.close();
+		await Bun.sleep(30);
+		const staleAt = new Date(Date.now() - ACK_TIMEOUT_MS - 10_000).toISOString();
+		const ageDelivery = database.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET updated_at = ? WHERE delivery_id = ?");
+		database.transaction((tx) => ageDelivery.run(tx, staleAt, deliveryId));
+		expect(database.outbox.get(deliveryId)).toMatchObject({ state: "inflight", updatedAt: staleAt });
+
+		slack = await connect(config.socketPath);
+		slack.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "slack" } },
+		});
+		await waitFor(slack.frames, 1);
+		await Bun.sleep(30);
+		expect(
+			slack.frames.filter(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			),
+		).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.updatedAt).toBe(staleAt);
+
+		untyped = await connect(config.socketPath);
+		untyped.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(untyped.frames, 1);
+		await Bun.sleep(30);
+		expect(
+			untyped.frames.filter(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			),
+		).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.updatedAt).toBe(staleAt);
+
+		replayed = await connect(config.socketPath);
+		replayed.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(replayed.frames, 1);
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!replayed.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(replayed.frames).toContainEqual(
+			expect.objectContaining({
+				event: "chat.message",
+				payload: expect.objectContaining({
+					deliveryId,
+					text: "platform filtered reply",
+					redelivered: true,
+				}),
+			}),
+		);
+		expect(Date.parse(database.outbox.get(deliveryId)?.updatedAt ?? "")).toBeGreaterThan(Date.parse(staleAt));
+	} finally {
+		discord.close();
+		slack?.close();
+		untyped?.close();
+		replayed?.close();
 	}
 });
 
@@ -5838,6 +6463,66 @@ test("work.run records a durable lane job and work.jobs projects it (issue #10)"
 	expect(database.work.laneJobJson(jobId)).toBe(damaged);
 	expect(sessionPort.sends).toHaveLength(1);
 	client.close();
+});
+
+test("ops.holds validates paging and forwards bounded pages and continuation", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-holds-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: async () => ({ sessionId: "unused" }),
+		respond: async () => "",
+	});
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const page = spyOn(PersonaSessionManager.prototype, "listHoldPage").mockResolvedValue({ holds: [], nextOffset: 37 });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		let sequence = 0;
+		const request = async (params?: unknown) => {
+			const id = `holds-${sequence++}`;
+			client.send({ v: "0.1", type: "request", id, verb: "ops.holds", ...(params === undefined ? {} : { params }) });
+			await waitFrame(client.frames, id);
+			return client.frames.find((frame) => frame.id === id);
+		};
+		expect((await request()).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(0, 20);
+		expect((await request({ offset: 37, limit: 1 })).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(37, 1);
+		page.mockResolvedValue({ holds: [] });
+		expect((await request({ offset: 99, limit: 20 })).result).toEqual({ holds: [] });
+		for (const params of [
+			null,
+			[],
+			"bad",
+			1,
+			{ limit: null },
+			{ offset: null },
+			{ limit: 0 },
+			{ limit: 21 },
+			{ limit: 1.5 },
+			{ offset: -1 },
+			{ offset: 0.5 },
+			{ offset: "1" },
+			{ limit: "1" },
+			{ offset: Number.MAX_SAFE_INTEGER + 1 },
+		]) {
+			expect(await request(params)).toMatchObject({ type: "error", error: { code: "invalid_params" } });
+		}
+		expect(page).toHaveBeenCalledTimes(3);
+	} finally {
+		page.mockRestore();
+		client.close();
+	}
 });
 
 test("work.jobs pages newest-first so a home with many jobs stays under the frame cap", async () => {
@@ -7162,4 +7847,21 @@ test("routine retention sweep result is logged at info level, not error", async 
 	} finally {
 		database.close();
 	}
+});
+
+test("restart drain timeout diagnostics bound large blocker lists", () => {
+	const blockers = Array.from({ length: 10_000 }, (_, index) => ({
+		originKey: `loopback/loopback/origin-${index}-${"x".repeat(80)}`,
+		opRef: `op-${index}`,
+		sessionId: index % 2 === 0 ? `session-${index}` : null,
+		escalated: index === 0,
+		heldForMs: index,
+	}));
+	const detail = formatRestartDrainBlockerDetail(blockers);
+	expect(detail.length).toBeLessThan(2_048);
+	expect(detail).toContain("blocking 10000 hold(s)");
+	expect(detail).toContain("+9995 more hold(s)");
+	expect(detail).toContain("gajaeway ops holds for the full list");
+	expect(detail).toContain("origin=loopback/loopback/origin-0-");
+	expect(detail).not.toContain("origin-9999");
 });

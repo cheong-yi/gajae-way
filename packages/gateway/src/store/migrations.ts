@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 50;
+export const LATEST_SCHEMA_VERSION = 51;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1033,6 +1033,23 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 46) {
+		// Coverage state lives in meta. Fence binaries that ignore its obligations.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(46, new Date().toISOString());
+		});
+	}
+	if (
+		current < 47 ||
+		(host.database
+			.statement<{ count: number }>(
+				"SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN ('firstmate_assignments','firstmate_attempts','firstmate_abandonments','firstmate_approvals','firstmate_release_intents','firstmate_release_receipts')",
+			)
+			.get()?.count ?? 0) !== 6
+	) {
+		// A database that recorded 47 under the fork's earlier numbering recorded the images_json heal,
+		// so the version row does not prove the FirstMate tables exist.
 		// One migration for the whole FirstMate record. Owner evidence is independent of the
 		// mutable native journal projections: no historical task import, no approval inference,
 		// no reconstruction from native rows. thread_key, worktree_path, and git_dir are not
@@ -1102,16 +1119,20 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 						BEGIN SELECT RAISE(ABORT, 'immutable FirstMate receipt'); END`);
 				}
 			}
-			host.database
-				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(46, new Date().toISOString());
+			const recorded = host.database
+				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
+				.get(47);
+			if (recorded === null)
+				host.database
+					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+					.run(47, new Date().toISOString());
 		});
 	}
 	const imagesColumnMissing = !host.database
 		.statement<{ name: string }>("PRAGMA table_info(inbound_messages)")
 		.all()
 		.some((row) => row.name === "images_json");
-	if (current < 47 || imagesColumnMissing) {
+	if (current < 48 || imagesColumnMissing) {
 		// Migration 42 was recorded on a binary that inserted the version row
 		// without adding images_json. A later recorded version does not re-run 42.
 		host.withTransaction(() => {
@@ -1125,11 +1146,11 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				host.database.execute("ALTER TABLE inbound_messages ADD COLUMN images_json TEXT");
 			const recorded = host.database
 				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
-				.get(47);
+				.get(48);
 			if (recorded === null)
 				host.database
 					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-					.run(47, new Date().toISOString());
+					.run(48, new Date().toISOString());
 		});
 	}
 	const operationsSql =
@@ -1138,7 +1159,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'broker_operations'",
 			)
 			.get()?.sql ?? "";
-	if (current < 48 || (operationsSql !== "" && !operationsSql.includes("session.close_if_idle"))) {
+	if (current < 49 || (operationsSql !== "" && !operationsSql.includes("session.close_if_idle"))) {
 		// A database that recorded schema 43 before this body rebuilt broker_operations
 		// will not re-run that block. The version row does not prove the constraint.
 		host.withTransaction(() => {
@@ -1172,18 +1193,18 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			}
 			const recorded = host.database
 				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
-				.get(48);
+				.get(49);
 			if (recorded === null)
 				host.database
 					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-					.run(48, new Date().toISOString());
+					.run(49, new Date().toISOString());
 		});
 	}
 	const sourceColumnMissing = !host.database
 		.statement<{ name: string }>("PRAGMA table_info(lane_reports)")
 		.all()
 		.some((row) => row.name === "source_op_ref");
-	if (current < 49 || sourceColumnMissing) {
+	if (current < 50 || sourceColumnMissing) {
 		// A lane report names the child attempt it came from apart from its event identity
 		// (child_op_ref). An attempt's own outcome report carries that attempt in both, so those
 		// rows are filled here. A lane event recorded before this column named no attempt and stays NULL.
@@ -1202,11 +1223,11 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				`);
 			const recorded = host.database
 				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
-				.get(49);
+				.get(50);
 			if (recorded === null)
 				host.database
 					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-					.run(49, new Date().toISOString());
+					.run(50, new Date().toISOString());
 		});
 	}
 	/* Upstream owns schema 44 and 45. A database created before this merge recorded those
@@ -1224,7 +1245,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				)
 				.get()?.sql ?? ""
 		).includes("context_row_id") === false;
-	if (current < 50 || upstreamObjectMissing) {
+	if (current < 51 || upstreamObjectMissing) {
 		host.withTransaction(() => {
 			const laneJobsSql =
 				host.database
@@ -1300,11 +1321,11 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			}
 			const recorded = host.database
 				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
-				.get(50);
+				.get(51);
 			if (recorded === null)
 				host.database
 					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-					.run(50, new Date().toISOString());
+					.run(51, new Date().toISOString());
 		});
 	}
 }

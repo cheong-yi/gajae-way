@@ -16,7 +16,7 @@ import {
 import { dirname, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
-import laneSwitchPatch022 from "./patches/gajae-code/0.22.0-lane-switch.patch" with { type: "text" };
+import laneSwitchPatch023 from "./patches/gajae-code/0.23.0-lane-switch.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
 // file is imported directly by lane-extension.test.ts.
 import lanePolicyModule from "./patches/gajae-code/gajaeway-lane.ts" with { type: "text" };
@@ -33,7 +33,7 @@ export type GjcInstallRunner = (command: readonly string[], cwd: string) => Prom
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const LANE_SWITCH_PATCHES: Readonly<Record<string, string>> = {
-	"0.22.0": laneSwitchPatch022,
+	"0.23.0": laneSwitchPatch023,
 };
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";
 /** Where the patched session host loads the lane policy; derived from its own module. */
