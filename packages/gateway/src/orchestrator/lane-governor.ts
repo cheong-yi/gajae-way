@@ -32,6 +32,8 @@ const HELD_JOB_STATES = new Set(["awaiting_operator", "stalled"]);
  * command pool: one reconcile period. Its 10s timeout starts once it has the slot.
  */
 export const DEAD_SWEEP_PROBE_QUEUE_MS = 60_000;
+/** Total time one retirement may spend fetching refs to prove lane commits saved. */
+const DEFAULT_RETIRE_PROOF_TIMEOUT_MS = 15_000;
 const UNPROVEN_END_STATES = new Set(["attempt_ended", "terminal_uncertain", "terminal_missing_receipt", "failed"]);
 
 /**
@@ -88,6 +90,8 @@ export type LaneRetireOutcome =
 			readonly sessionId: string;
 			readonly closed: boolean;
 			readonly forced?: boolean;
+			/** Work left on disk because ignored files are present or cleanup failed after the session closed. */
+			readonly worktreeKept?: string;
 	  }
 	| { readonly retired: false; readonly sessionKey: string; readonly reason: string };
 
@@ -156,6 +160,8 @@ export interface LaneGovernorOptions {
 	readonly idleRetireMs?: number;
 	readonly now?: () => number;
 	readonly log?: (line: string, level?: LogLevel) => void;
+	/** Overall deadline for the origin fetch proofs one retirement runs. */
+	readonly retireProofTimeoutMs?: number;
 	/** Process-wide sweep read bound shared with the other sweep drivers; a private one when omitted. */
 	readonly sweep?: SweepLimiter;
 }
@@ -178,6 +184,7 @@ export class LaneGovernor {
 	readonly idleRetireMs: number;
 	readonly #now: () => number;
 	readonly #log: (line: string, level?: LogLevel) => void;
+	readonly #retireProofTimeoutMs: number;
 	#recoveryGate?: () => Promise<void>;
 	#heldLaneReporter?: HeldLaneReporter;
 	#forceRetireSettlement?: ForceRetireSettlement;
@@ -193,6 +200,11 @@ export class LaneGovernor {
 		this.idleRetireMs = positiveInteger(options.idleRetireMs, DEFAULT_WORK_IDLE_RETIRE_MS, "idleRetireMs");
 		this.#now = options.now ?? (() => Date.now());
 		this.#log = options.log ?? ((line, level) => console[level ?? "info"](line));
+		this.#retireProofTimeoutMs = positiveInteger(
+			options.retireProofTimeoutMs,
+			DEFAULT_RETIRE_PROOF_TIMEOUT_MS,
+			"retireProofTimeoutMs",
+		);
 	}
 
 	/** Installed by the sole attempt owner; recovery registration precedes retirement. */
@@ -402,6 +414,56 @@ export class LaneGovernor {
 				decision === undefined && record !== undefined && HELD_JOB_STATES.has(record.state) ? record : undefined;
 			const heldReason: HeldLaneRetireReason =
 				expected?.reason === "operator_wait_expired" ? "operator_wait_expired" : "operator_retired";
+			// Only a non-forced operator retirement (no sweep nomination) deletes the
+			// runtime-created worktree and branch. Unattended sweep/force retirement keeps
+			// the durable lane path and its unpushed commits resumable, an owner decision
+			// never discards its task checkout, and a parked job keeps its work for every
+			// caller: nobody accepted it yet.
+			const repositoryPath = record?.lane.repositoryPath ?? record?.lane.repository;
+			let cleanup: LaneWorktreeCleanup | undefined;
+			let keptWorktreeReason: string | undefined;
+			if (!expected && !decision && !parkedJob && record?.lane.worktreePath && repositoryPath) {
+				const removeRepository = record.lane.repositoryPath !== undefined;
+				cleanup = {
+					worktreePath: record.lane.worktreePath,
+					repository: repositoryPath,
+					removeRepository,
+					branches: laneBranches(name, record),
+					survivors: [],
+					proofDeadlineAt: Date.now() + this.#retireProofTimeoutMs,
+				};
+				// Plain retire never deletes ignored files other than gjc runtime state: when
+				// any other ignored file is present, retire normally and keep the worktree,
+				// branch and repository. Decide before the close so no refusal or late discovery
+				// can leave a closed-session binding.
+				const ignored = await ignoredCheckoutFiles(cleanup.worktreePath);
+				if (ignored) {
+					keptWorktreeReason = ignoredKeptReason(cleanup, ignored);
+					cleanup = undefined;
+				}
+			}
+			if (cleanup) {
+				const removable = cleanup;
+				let survivors: readonly string[] = [];
+				if (removable.removeRepository) {
+					try {
+						assertManagedRepositoryPath(this.#laneRoot, name, removable.repository);
+					} catch (error) {
+						const detail = sanitizeDiagnostic(diagnostic(error));
+						this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
+						return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
+					}
+					survivors = await originSurvivorUrls(removable.repository);
+				}
+				cleanup = { ...removable, survivors };
+				// Every check that can refuse runs before the session closes, so a refusal keeps
+				// the lane bound to its open session rather than stranding it on a closed one.
+				const refusal = await preRetireWorktreeCheck(cleanup);
+				if (refusal) {
+					this.#log(`lane_retire_refused name=${name} session=${lane.sessionId} reason=${sanitizeDiagnostic(refusal)}`);
+					return { retired: false, sessionKey, reason: refusal };
+				}
+			}
 			if (decision) {
 				const held = await decision.prepare();
 				if (held) return { retired: false, sessionKey, reason: held };
@@ -416,25 +478,17 @@ export class LaneGovernor {
 			// must keep its checks monitoring.
 			const checks = this.#settleOpenChecks(name, sessionKey);
 			if (checks) return checks;
-			// Only a non-forced operator retirement (no sweep nomination) deletes the
-			// runtime-created worktree and branch. Unattended sweep/force retirement keeps
-			// the durable lane path and its unpushed commits resumable, an owner decision
-			// never discards its task checkout, and a parked job keeps its work for every
-			// caller: nobody accepted it yet.
-			const repositoryPath = record?.lane.repositoryPath ?? record?.lane.repository;
-			if (!expected && !decision && !parkedJob && record?.lane.worktreePath && repositoryPath) {
+			// Anything cleanup refuses or fails to finish after the close (a commit racing the
+			// removal) keeps the work on disk while the retirement completes, so no binding is
+			// left pointing at a closed session.
+			let worktreeKept = keptWorktreeReason;
+			if (cleanup) {
 				try {
-					await this.#cleanupWorktree(
-						name,
-						lane.sessionId,
-						record.lane.worktreePath,
-						repositoryPath,
-						record.lane.repositoryPath !== undefined,
-					);
+					await this.#cleanupWorktree(name, lane.sessionId, cleanup);
 				} catch (error) {
 					const detail = sanitizeDiagnostic(error instanceof Error ? error.message : String(error));
-					this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
-					return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
+					worktreeKept = `worktree cleanup failed: ${detail}`;
+					this.#log(`lane_worktree_cleanup_kept name=${name} session=${lane.sessionId} reason=${detail}`, "error");
 				}
 			}
 
@@ -448,7 +502,13 @@ export class LaneGovernor {
 			});
 			dispatch?.();
 			this.#log(`lane_retired name=${name} session=${lane.sessionId} reason=${reason} closed=${closed}`, "info");
-			return { retired: true, sessionKey, sessionId: lane.sessionId, closed };
+			return {
+				retired: true,
+				sessionKey,
+				sessionId: lane.sessionId,
+				closed,
+				...(worktreeKept === undefined ? {} : { worktreeKept }),
+			};
 		});
 	}
 
@@ -985,24 +1045,27 @@ export class LaneGovernor {
 		}
 	}
 
-	/** Cleans up a runtime-created worktree and its branch. Throws on error (issue #480). */
-	async #cleanupWorktree(
-		name: string,
-		sessionId: string,
-		worktreePath: string,
-		repository: string,
-		removeRepository: boolean,
-	): Promise<void> {
+	/** Cleans up a runtime-created worktree and its branch. Throws when a check refuses or git fails. */
+	async #cleanupWorktree(name: string, sessionId: string, cleanup: LaneWorktreeCleanup): Promise<void> {
+		const { worktreePath, repository, removeRepository } = cleanup;
 		if (removeRepository) assertManagedRepositoryPath(this.#laneRoot, name, repository);
 
 		// A previous cleanup can have removed the managed bare repository before
 		// the binding epoch was rotated. Treat that state as already cleaned up.
-		if (removeRepository && !existsSync(repository)) {
-			if (existsSync(worktreePath)) throw new Error("managed repository is missing while the worktree still exists");
+		if (!existsSync(repository)) {
+			if (existsSync(worktreePath)) {
+				throw new Error(`${removeRepository ? "managed " : ""}repository is missing while the worktree still exists`);
+			}
 			return;
 		}
-		// Remove the worktree using git worktree remove --force
-		const removeResult = await runGit(["worktree", "remove", "--force", worktreePath], { cwd: repository });
+		// Re-prove the worktree holds nothing unkept right before deleting it.
+		const refusal = await preRetireWorktreeCheck(cleanup);
+		if (refusal) throw new Error(refusal);
+		// Non-forced remove refuses untracked gjc runtime state that the dirty check discounts.
+		// Delete that state only; tracked changes on the same paths stay dirty and refuse.
+		await removeGjcRuntimeState(worktreePath);
+		// Remove the worktree without --force: git refuses if it holds changes the check missed.
+		const removeResult = await runGit(["worktree", "remove", worktreePath], { cwd: repository });
 
 		if (removeResult.exitCode !== 0) {
 			const stderr = removeResult.stderr.trim() || "unknown error";
@@ -1033,22 +1096,43 @@ export class LaneGovernor {
 			if (stillRegistered) throw new Error(`worktree remains registered after pruning: ${stderr}`);
 		}
 
-		// Delete the branch using git branch -D
+		// The worktree is gone; re-prove the branch tip before deleting anything.
+		const refsBeforeCheck = await nonRemoteRefs(repository);
+		const keptAfter = await unkeptLaneWork(cleanup);
+		if (keptAfter) throw new Error(keptAfter);
+		const settled = await nonRemoteRefs(repository);
+		if (!sameRefMap(refsBeforeCheck, settled))
+			throw new Error("repository refs changed during retirement; kept the lane branch");
+
+		// Delete the branch only at the tip just proven saved, never by force: a comparison
+		// failure means a commit landed after the check and the branch must stay.
 		const branchName = managedLaneBranchName(name);
-		// Branch deletion failure (including its deadline) is non-fatal; only log it
-		const branchResult = await runGit(["branch", "-D", branchName], { cwd: repository }).catch((error: unknown) => ({
-			exitCode: -1,
-			stdout: "",
-			stderr: error instanceof Error ? error.message : String(error),
-		}));
-		if (branchResult.exitCode !== 0) {
-			const stderr = branchResult.stderr.trim() || "unknown error";
-			this.#log(
-				`lane_branch_delete_failed name=${name} session=${sessionId} branch=${branchName} detail=${stderr}`,
-				"warn",
+		const branchRef = `refs/heads/${branchName}`;
+		const branchTip = settled.get(branchRef);
+		if (branchTip !== undefined) {
+			const branchResult = await runGit(["update-ref", "-d", branchRef, branchTip], { cwd: repository }).catch(
+				(error: unknown) => ({
+					exitCode: -1,
+					stdout: "",
+					stderr: error instanceof Error ? error.message : String(error),
+				}),
 			);
+			if (branchResult.exitCode !== 0) {
+				const stderr = branchResult.stderr.trim() || "unknown error";
+				if (removeRepository) throw new Error(`lane branch moved or could not be deleted: ${stderr}`);
+				this.#log(
+					`lane_branch_delete_failed name=${name} session=${sessionId} branch=${branchName} detail=${stderr}`,
+					"warn",
+				);
+			}
 		}
-		if (removeRepository) rmSync(repository, { recursive: true, force: true });
+		if (!removeRepository) return;
+		const beforeRemove = await nonRemoteRefs(repository);
+		const expected = new Map(settled);
+		expected.delete(branchRef);
+		if (!sameRefMap(beforeRemove, expected))
+			throw new Error("repository refs changed while removing the lane; kept the repository");
+		rmSync(repository, { recursive: true, force: true });
 	}
 
 	/** `undefined` when no job row exists; `"corrupt"` when one exists but cannot be trusted. */
@@ -1163,28 +1247,340 @@ function gjcSessionRuntimePath(path: string): boolean {
 	return /^\.gjc\/_session-[^/]+\//.test(path) || path.startsWith(".gjc/state/sdk/");
 }
 
+const RETIRE_PROOF_PREFIX = "refs/retire-proof/";
+
+/** The worktree, repository and branch names a retire cleanup would delete. */
+type LaneWorktreeCleanup = {
+	readonly worktreePath: string;
+	readonly repository: string;
+	readonly removeRepository: boolean;
+	readonly branches: readonly string[];
+	/** Origin URLs of a managed clone that survive its removal, resolved before the session closes. */
+	readonly survivors: readonly string[];
+	/** Epoch millis after which proof fetches stop; shared by every proof round of one retirement. */
+	readonly proofDeadlineAt: number;
+};
+
+function laneBranches(name: string, record: LaneJobRecord | undefined): string[] {
+	const branches = [managedLaneBranchName(name)];
+	const recorded = record?.lane.branch;
+	if (recorded && !branches.includes(recorded)) branches.push(recorded);
+	return branches;
+}
+
 /**
- * Held reason when the task checkout may hold work, or undefined when its release is proven
- * safe. Only three outcomes release:
- * - the worktree directory is absent: resolution fails with ENOENT or ENOTDIR;
- * - `git status` on that exact worktree root succeeds and shows no change;
- * - git cannot inspect the directory, and the directory holds nothing that can be task work:
- *   no entry besides git metadata (`.git`) and gjc's own session runtime state under `.gjc`,
- *   as when a destroyed repository left a worktree directory behind.
- * Every other outcome holds the lane with a diagnostic, including an inaccessible ancestor,
- * unsafe ownership, a dangling `.git` pointer beside files, and an unreadable directory.
- * An untracked file that gjc wrote as session runtime state is not a change; a tracked
- * change on such a path still is.
+ * Every check that can refuse a cleanup without a race. Runs before the session closes and
+ * again inside cleanup; returns a refusal reason or undefined when removal may proceed.
  */
-export async function dirtyCheckout(repo: string): Promise<string | undefined> {
-	const failed = (reason: string) => `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(reason)}`;
+async function preRetireWorktreeCheck(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
+	if (!existsSync(cleanup.repository)) {
+		if (existsSync(cleanup.worktreePath)) {
+			return `worktree cleanup failed: ${cleanup.removeRepository ? "managed " : ""}repository is missing while the worktree still exists`;
+		}
+		return undefined;
+	}
+	const probe = await runGit(["-C", cleanup.repository, "rev-parse", "--git-dir"]).catch((error: unknown) => ({
+		exitCode: -1,
+		stdout: "",
+		stderr: sanitizeDiagnostic(diagnostic(error)),
+	}));
+	if (probe.exitCode !== 0) {
+		const detail = probe.stderr.trim() || `git rev-parse exited ${probe.exitCode}`;
+		return `worktree cleanup failed: repository ${cleanup.repository} is not readable: ${sanitizeDiagnostic(detail)}`;
+	}
+	return unkeptLaneWork(cleanup);
+}
+
+/**
+ * Refuses deleting a worktree that holds uncommitted changes or commits no surviving
+ * source ref contains. `undefined` when deletion keeps nothing.
+ */
+async function unkeptLaneWork(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
+	const reasons: string[] = [];
+	const dirty = await dirtyCheckout(cleanup.worktreePath);
+	if (dirty) reasons.push(dirty);
+	const unlanded = await unlandedLaneCommits(cleanup);
+	if (unlanded) reasons.push(unlanded);
+	if (reasons.length === 0) return undefined;
+	const branches = cleanup.branches.join(", ");
+	const keptAt = existsSync(cleanup.worktreePath)
+		? `worktree ${cleanup.worktreePath} (repository ${cleanup.repository}, branch ${branches})`
+		: `repository ${cleanup.repository} and branch ${branches} (worktree ${cleanup.worktreePath} already removed)`;
+	return `retire keeps ${keptAt}: ${reasons.join("; ")}`;
+}
+
+/** Origin fetch and push URLs of a managed clone, the repositories that outlive its removal. */
+async function originSurvivorUrls(repository: string): Promise<string[]> {
+	if (!existsSync(repository)) return [];
+	const urls: string[] = [];
+	for (const args of [
+		["remote", "get-url", "--all", "origin"],
+		["remote", "get-url", "--push", "--all", "origin"],
+	]) {
+		const result = await runGit(args, { cwd: repository }).catch(() => undefined);
+		if (result?.exitCode !== 0) continue;
+		for (const raw of result.stdout.split(/\r?\n/)) {
+			const value = raw.trim();
+			if (!value) continue;
+			const url = isRemoteGitUrl(value) ? value : resolve(repository, value);
+			if (!urls.includes(url)) urls.push(url);
+		}
+	}
+	return urls;
+}
+
+function isRemoteGitUrl(value: string): boolean {
+	return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value) || /^[^/]+@[^/]+:/.test(value);
+}
+
+/**
+ * Commits reachable in `repository` at `shas`, minus every commit reachable from a ref of a
+ * surviving source. For a managed clone the tool fetches those sources' refs into a temporary
+ * namespace, so nothing inside the clone that cleanup deletes can prove a commit saved. An
+ * unreachable source is an error rather than an empty proof.
+ */
+async function fetchProofShas(
+	repository: string,
+	survivors: readonly string[],
+	deadlineAt: number,
+): Promise<{ readonly shas: string[]; readonly errors: string[]; readonly survived: number }> {
+	if (survivors.length === 0) return { shas: [], errors: ["no origin remote to verify against"], survived: 0 };
+	const namespace = `${RETIRE_PROOF_PREFIX}${crypto.randomUUID().replace(/-/g, "")}/`;
+	const shas = new Set<string>();
+	const errors: string[] = [];
+	let survived = 0;
+	try {
+		for (const [index, url] of survivors.entries()) {
+			const remaining = deadlineAt - Date.now();
+			if (remaining <= 0) {
+				errors.push(`${url}: proof time budget exhausted before this origin could be checked`);
+				continue;
+			}
+			const base = `${namespace}${index}/`;
+			const refspecs = isRemoteGitUrl(url)
+				? [`+refs/heads/*:${base}heads/*`, `+refs/tags/*:${base}tags/*`]
+				: [`+refs/*:${base}*`];
+			const fetched = await runGit(["fetch", "--no-tags", "--no-write-fetch-head", "--", url, ...refspecs], {
+				cwd: repository,
+				timeoutMs: remaining,
+			}).catch((error: unknown) => ({ exitCode: -1, stdout: "", stderr: diagnostic(error) }));
+			if (fetched.exitCode !== 0) {
+				errors.push(`${url}: ${fetched.stderr.trim() || `git fetch exited ${fetched.exitCode}`}`);
+				continue;
+			}
+			survived++;
+		}
+		const listed = await runGit(["for-each-ref", "--format=%(objectname)", namespace], { cwd: repository });
+		if (listed.exitCode !== 0) errors.push(`git for-each-ref exited ${listed.exitCode}: ${listed.stderr.trim()}`);
+		else {
+			for (const line of listed.stdout.split(/\r?\n/)) {
+				const sha = line.trim();
+				if (/^[0-9a-f]{40,64}$/.test(sha)) shas.add(sha);
+			}
+		}
+	} finally {
+		await deleteProofRefs(repository, namespace);
+	}
+	return { shas: [...shas], errors, survived };
+}
+
+async function deleteProofRefs(repository: string, namespace: string): Promise<void> {
+	const listed = await runGit(["for-each-ref", "--format=%(refname)", namespace], { cwd: repository }).catch(
+		() => undefined,
+	);
+	if (listed?.exitCode !== 0) return;
+	const refs = listed.stdout.split(/\r?\n/).filter(Boolean);
+	if (refs.length === 0) return;
+	await runGit(["update-ref", "--stdin"], {
+		cwd: repository,
+		input: `${refs.map((ref) => `delete ${ref}`).join("\n")}\n`,
+	}).catch(() => undefined);
+}
+
+/** Commits reachable from the lane's worktree or branches but from no surviving ref. */
+async function unlandedLaneCommits(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
+	const { repository, worktreePath } = cleanup;
+	try {
+		// A missing repository is reported by cleanup itself, not as an unlanded commit.
+		if (!existsSync(repository)) return undefined;
+		const head = await checkoutHead(worktreePath);
+		if (cleanup.removeRepository) {
+			// Everything the clone keeps is a tip, so a commit parked in its local branch, tag or
+			// stash after the lane made it is still caught. Remote-tracking refs are not tips.
+			const tips = new Set<string>();
+			if (head) tips.add(head);
+			for (const sha of (await nonRemoteRefs(repository)).values()) tips.add(sha);
+			if (tips.size === 0) return undefined;
+			const proof = await fetchProofShas(repository, cleanup.survivors, cleanup.proofDeadlineAt);
+			if (proof.survived === 0)
+				return `cannot verify that lane commits exist in a surviving repository: ${proof.errors.join("; ")}`;
+			const input = `${[...tips, ...proof.shas.map((sha) => `^${sha}`)].join("\n")}\n`;
+			const listed = await runGit(["rev-list", "--stdin"], { cwd: repository, input });
+			if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git rev-list exited ${listed.exitCode}`);
+			const commits = listed.stdout.split(/\r?\n/).filter(Boolean);
+			if (commits.length === 0) return undefined;
+			const named = commits
+				.slice(0, 10)
+				.map((sha) => sha.slice(0, 12))
+				.join(", ");
+			const more = commits.length > 10 ? `, and ${commits.length - 10} more` : "";
+			const unchecked = proof.errors.length > 0 ? `; could not check ${proof.errors.join("; ")}` : "";
+			return `${commits.length} unlanded commit(s) not reachable from any surviving source repository or origin: ${named}${more}${unchecked}`;
+		}
+		const tips = new Set<string>();
+		if (head) tips.add(head);
+		const excluded = new Set(cleanup.branches);
+		if (existsSync(worktreePath)) {
+			const current = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktreePath }).catch(
+				() => undefined,
+			);
+			const branch = current?.exitCode === 0 ? current.stdout.trim() : "";
+			if (branch) excluded.add(branch);
+		}
+		for (const branch of cleanup.branches) {
+			const tip = await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], {
+				cwd: repository,
+			});
+			if (tip.exitCode !== 0) continue;
+			const sha = tip.stdout.trim();
+			if (/^[0-9a-f]{40,64}$/.test(sha)) tips.add(sha);
+		}
+		if (tips.size === 0) return undefined;
+		const args = ["rev-list", ...tips, "--not"];
+		for (const branch of excluded) args.push(`--exclude=${branch}`);
+		args.push("--branches", "--tags", "--remotes");
+		const listed = await runGit(args, { cwd: repository });
+		if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git rev-list exited ${listed.exitCode}`);
+		const commits = listed.stdout.split(/\r?\n/).filter(Boolean);
+		if (commits.length === 0) return undefined;
+		const named = commits
+			.slice(0, 10)
+			.map((sha) => sha.slice(0, 12))
+			.join(", ");
+		const more = commits.length > 10 ? `, and ${commits.length - 10} more` : "";
+		return `${commits.length} unlanded commit(s) not reachable from any other local branch, tag or remote-tracking ref: ${named}${more}`;
+	} catch (error) {
+		return `cannot verify that lane commits exist in another ref: ${sanitizeDiagnostic(diagnostic(error))}`;
+	}
+}
+
+/** Non-remote refs of a repository, excluding the temporary retire proof namespace. */
+async function nonRemoteRefs(repository: string): Promise<Map<string, string>> {
+	const listed = await runGit(["for-each-ref", "--format=%(objectname)%09%(refname)"], { cwd: repository });
+	if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git for-each-ref exited ${listed.exitCode}`);
+	const refs = new Map<string, string>();
+	for (const line of listed.stdout.split(/\r?\n/)) {
+		if (!line) continue;
+		const [sha, ref] = line.split("\t");
+		if (!sha || !ref) continue;
+		if (ref.startsWith("refs/remotes/") || ref.startsWith(RETIRE_PROOF_PREFIX)) continue;
+		refs.set(ref, sha);
+	}
+	return refs;
+}
+
+function sameRefMap(left: Map<string, string>, right: Map<string, string>): boolean {
+	if (left.size !== right.size) return false;
+	for (const [ref, sha] of left) if (right.get(ref) !== sha) return false;
+	return true;
+}
+
+/**
+ * Ignored files (except gjc runtime state) currently in the worktree, or undefined when
+ * there are none or the checkout cannot be read (the removal check then refuses it).
+ */
+async function ignoredCheckoutFiles(worktreePath: string): Promise<string[] | undefined> {
+	if (!existsSync(worktreePath)) return undefined;
+	const status = await runGit([
+		"-C",
+		worktreePath,
+		"status",
+		"--porcelain=v1",
+		"-z",
+		"--ignored=traditional",
+		"--untracked-files=all",
+	]).catch(() => undefined);
+	if (status?.exitCode !== 0) return undefined;
+	const ignored: string[] = [];
+	const entries = status.stdout.split("\0");
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		if (!entry) continue;
+		const code = entry.slice(0, 2);
+		if (code === "??" || code === "!!") {
+			const path = entry.slice(3);
+			if (code === "!!" && !gjcSessionRuntimePath(path)) ignored.push(path);
+			continue;
+		}
+		if (code.includes("R") || code.includes("C")) index++;
+	}
+	return ignored.length === 0 ? undefined : ignored;
+}
+
+function ignoredKeptReason(cleanup: LaneWorktreeCleanup, ignored: readonly string[]): string {
+	const examples = ignored.slice(0, 5);
+	const more = ignored.length > examples.length ? `, and ${ignored.length - examples.length} more` : "";
+	return `ignored files present: ${ignored.length} ignored path(s) in worktree ${cleanup.worktreePath} (repository ${cleanup.repository}, branch ${cleanup.branches.join(", ")}); kept worktree, branch and repository: ${examples.join(", ")}${more}`;
+}
+
+/**
+ * Deletes untracked gjc runtime state from a checkout so a non-forced `git worktree remove`
+ * agrees with the dirty check, which discounts exactly these paths. Any other ignored file
+ * appearing after the pre-close check refuses before removal so it is never deleted.
+ */
+async function removeGjcRuntimeState(worktreePath: string): Promise<void> {
+	if (!existsSync(worktreePath)) return;
+	const status = await runGit([
+		"-C",
+		worktreePath,
+		"status",
+		"--porcelain=v1",
+		"-z",
+		"--ignored=traditional",
+		"--untracked-files=all",
+	]);
+	if (status.exitCode !== 0) throw new Error(status.stderr.trim() || `git status exited ${status.exitCode}`);
+	const blocking: string[] = [];
+	const entries = status.stdout.split("\0");
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		if (!entry) continue;
+		const code = entry.slice(0, 2);
+		if (code === "??" || code === "!!") {
+			const path = entry.slice(3);
+			if (gjcSessionRuntimePath(path)) {
+				rmSync(join(worktreePath, path), { recursive: true, force: true });
+				continue;
+			}
+			if (code === "!!") blocking.push(path);
+			continue;
+		}
+		if (code.includes("R") || code.includes("C")) index++;
+	}
+	if (blocking.length > 0) {
+		const named = blocking
+			.slice(0, 5)
+			.map((path) => path)
+			.join(", ");
+		const more = blocking.length > 5 ? `, and ${blocking.length - 5} more` : "";
+		throw new Error(
+			`ignored files present: ${blocking.length} ignored path(s) in worktree ${worktreePath} appeared during cleanup; kept the worktree: ${named}${more}`,
+		);
+	}
+}
+
+type CheckoutReadout =
+	| { readonly ok: false; readonly reason: string }
+	| { readonly ok: true; readonly changes: string[] };
+
+async function readCheckout(repo: string): Promise<CheckoutReadout> {
 	let root: string;
 	try {
 		root = realpathSync(repo);
 	} catch (error) {
 		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
-		return failed(diagnostic(error));
+		if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, changes: [] };
+		return { ok: false, reason: diagnostic(error) };
 	}
 	let uninspectable: string | undefined;
 	try {
@@ -1194,24 +1590,25 @@ export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 		else if (realpathSync(stripGitNewline(probe.stdout)) !== root)
 			uninspectable = "the directory is not its own worktree root";
 	} catch (error) {
-		return failed(diagnostic(error));
+		return { ok: false, reason: diagnostic(error) };
 	}
 	if (uninspectable !== undefined) {
 		const leftovers = workEntries(root);
-		if (leftovers === 0) return undefined;
+		if (leftovers === 0) return { ok: true, changes: [] };
 		const contents =
 			leftovers === undefined
 				? "its contents cannot be listed"
 				: `it holds ${leftovers} entry(ies) besides .git and gjc runtime state`;
-		return failed(`${uninspectable}; ${contents}`);
+		return { ok: false, reason: `${uninspectable}; ${contents}` };
 	}
 	let status: Awaited<ReturnType<typeof runGit>>;
 	try {
 		status = await runGit(["-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"]);
 	} catch (error) {
-		return failed(diagnostic(error));
+		return { ok: false, reason: diagnostic(error) };
 	}
-	if (status.exitCode !== 0) return failed(status.stderr.trim() || `git status exited ${status.exitCode}`);
+	if (status.exitCode !== 0)
+		return { ok: false, reason: status.stderr.trim() || `git status exited ${status.exitCode}` };
 	// `-z` entries are `XY path`; a rename or copy carries its source path as the next entry.
 	const entries = status.stdout.split("\0");
 	const changes: string[] = [];
@@ -1223,8 +1620,28 @@ export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 		if (code === "??" && gjcSessionRuntimePath(entry.slice(3))) continue;
 		changes.push(entry);
 	}
-	if (changes.length === 0) return undefined;
-	return `dirty checkout at ${repo}: ${changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
+	return { ok: true, changes };
+}
+
+/**
+ * Held reason when the task checkout may hold work, or undefined when its release is proven
+ * safe. Only three outcomes release:
+ * - the worktree directory is absent: resolution fails with ENOENT or ENOTDIR;
+ * - `git status` on that exact worktree root succeeds and shows no change;
+ * - git cannot inspect the directory, and the directory holds nothing that can be task work:
+ *   no entry besides git metadata (`.git`) and gjc's own session runtime state under `.gjc`,
+ *   as when a destroyed repository left a worktree directory behind.
+ * Every other outcome holds the lane with a diagnostic, including an inaccessible ancestor,
+ * unsafe ownership, a dangling `.git` pointer beside files, and an unreadable directory.
+ * An untracked file that gjc wrote as session runtime state is not a change; a tracked
+ * change on such a path still is. Ignored files are not changes here; plain retire handles
+ * them separately by keeping the worktree when any are present.
+ */
+export async function dirtyCheckout(repo: string): Promise<string | undefined> {
+	const readout = await readCheckout(repo);
+	if (!readout.ok) return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(readout.reason)}`;
+	if (readout.changes.length === 0) return undefined;
+	return `dirty checkout at ${repo}: ${readout.changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
 }
 
 /**
