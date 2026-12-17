@@ -82,7 +82,7 @@ while :; do
 	jobs+=$page$'\n'
 	offset=$((offset + 100))
 done
-running=$(awk '$2=="running" { print $1 }' <<<"$jobs")
+running=$(awk '$2=="running" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
 [[ -z $running ]] || setup_fail "lanes are running: ${running//$'\n'/ }; a swap would refuse lanes-running"
 
 PIN=$(jq -r '.gjc.version // empty' "$TEST_HOME/bin/package.json" 2>/dev/null)
@@ -211,7 +211,7 @@ if [[ -n $R && -f $R ]]; then
 	else
 		fail "swap log has no restore_ok line"
 	fi
-	if grep -qE "^restore_post_check schema=$SCHEMA_BEFORE$" "$R"; then
+	if grep -qE "^restore_post_check schema=$SCHEMA_BEFORE( |$)" "$R"; then
 		pass "restore post-check schema=$SCHEMA_BEFORE"
 	else
 		fail "restore post-check did not report schema=$SCHEMA_BEFORE"

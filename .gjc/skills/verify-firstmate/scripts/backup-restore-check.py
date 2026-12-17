@@ -192,8 +192,12 @@ def main(argv):
         else:
             fail("restore did not report restore_ok")
         expected_post = f"restore_post_check schema={version}" if version is not None else None
-        if expected_post and expected_post in lines:
-            pass_(f"restore reported {expected_post}")
+        post_line = next(
+            (line for line in lines if line == expected_post or line.startswith(f"{expected_post} ")),
+            None,
+        ) if expected_post else None
+        if post_line:
+            pass_(f"restore reported {post_line}")
         else:
             fail(f"restore did not report {expected_post or 'restore_post_check schema=<version>'}")
 

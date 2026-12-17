@@ -33,6 +33,7 @@ SCRATCH_ROOT = "/home/cheongnet/gajaeway/verify-scratch"
 CHANNEL = "1511208447939706972"
 UNCONFIGURED_CHANNEL = "999999999999999999"
 UNKNOWN_TARGET = "unknown:12345"
+TEST_BOT = "1557246454714736723"
 
 failures = 0
 
@@ -219,6 +220,17 @@ def main(argv):
     key_b = f"discord/thread/{thread_b}/parent={parent_b}"
     print(f"source thread={thread_a} key={key_a} message={msg_a}", flush=True)
     print(f"target thread={thread_b} key={key_b} message={msg_b}", flush=True)
+    # Wait for the persona to answer the thread's opening probe before posting the
+    # drive prompt; otherwise one turn sees both messages and answers only the probe.
+    probe_deadline = time.time() + 120
+    probe_replied = False
+    while time.time() < probe_deadline:
+        msgs = thread_messages(thread_a, msg_a) or []
+        if any(m.get("author") == TEST_BOT and m.get("content", "").strip() for m in msgs):
+            probe_replied = True
+            break
+        time.sleep(3)
+    print(f"probe_replied={str(probe_replied).lower()}", flush=True)
 
     seq = out / "drive.txt"
     seq.write_text(

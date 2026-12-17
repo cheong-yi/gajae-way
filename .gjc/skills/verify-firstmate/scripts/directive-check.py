@@ -105,7 +105,8 @@ def running_jobs():
             break
         for line in lines:
             parts = line.split()
-            if len(parts) >= 2 and parts[1] == "running":
+            has_session = any(p.startswith("session=") and not p.startswith("session=-") for p in parts)
+            if len(parts) >= 2 and parts[1] == "running" and has_session:
                 running.append((parts[0], line))
         offset += len(lines)
         if len(lines) < 100:
