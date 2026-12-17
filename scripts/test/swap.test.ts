@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -15,6 +16,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const SWAP = join(import.meta.dir, "..", "swap.sh");
+const PATCH_DIR = join(import.meta.dir, "..", "..", "packages", "cli", "src", "patches", "gajae-code");
+
+/** The receipt the CLI writes for the pinned lane-switch patch and policy module. */
+function laneSwitchReceipt(version = "0.23.0"): string {
+	return createHash("sha256")
+		.update(readFileSync(join(PATCH_DIR, `${version}-lane-switch.patch`)))
+		.update("\0")
+		.update(readFileSync(join(PATCH_DIR, "gajaeway-lane.ts")))
+		.digest("hex");
+}
+
+function deadPid(): number {
+	return Bun.spawnSync(["/bin/true"]).pid;
+}
 
 /** A fake `systemctl` that tracks unit state; a sticky marker keeps units active. */
 function fakeSystemctl(dir: string): void {
@@ -134,6 +149,7 @@ function makeHome(
 		prefix?: boolean;
 		sticky?: boolean;
 		current?: string;
+		binReady?: string;
 	} = {},
 ): Home {
 	const root = mkdtempSync(join(tmpdir(), "swap-test-"));
@@ -145,7 +161,7 @@ function makeHome(
 	if (options.prefix !== false) dirs.push(join(state, "gjc", "0.23.0"));
 	for (const dir of dirs) mkdirSync(dir, { recursive: true });
 	const jobs = options.jobs ?? "";
-	fakeCli(join(bin, "gajaeway"), "true", jobs);
+	fakeCli(join(bin, "gajaeway"), options.binReady ?? "true", jobs);
 	fakeGateway(join(bin, "gajaeway-gateway"));
 	writeFileSync(join(bin, "gajaeway-admin"), "old-admin\n");
 	writeFileSync(join(bin, "gajaeway-discord"), "old-discord\n");
@@ -157,6 +173,10 @@ function makeHome(
 		symlinkSync(options.current ?? "0.21.1", join(state, "gjc", "current"));
 	}
 	writeFileSync(join(stage, "marker"), "new-gjc\n");
+	mkdirSync(join(stage, "bin"), { recursive: true });
+	writeFileSync(join(stage, "bin", "gjc"), "#!/usr/bin/env bash\nprintf 'gjc/0.23.0\\n'\n");
+	chmodSync(join(stage, "bin", "gjc"), 0o755);
+	writeFileSync(join(stage, ".lane-switch-patch.sha256"), laneSwitchReceipt());
 
 	fakeCli(join(release, "gajaeway"), options.releaseReady ?? "true", jobs);
 	fakeGateway(join(release, "gajaeway-gateway"));
@@ -252,7 +272,6 @@ describe("swap.sh", () => {
 		// The link already names the pin, so the swap must restore it rather than remove it.
 		const h = makeHome({ releaseReady: "false", current: "0.23.0" });
 		const result = swap(h, ["--gjc", h.stage]);
-		if (result.exitCode !== 1) console.log("DBG3", output(result));
 		expect(result.exitCode).toBe(1);
 		const text = output(result);
 		expect(text).toContain("RESULT ROLLED_BACK");
@@ -264,6 +283,70 @@ describe("swap.sh", () => {
 		const restoredFrom = readFileSync(join(h.bin, ".restored"), "utf8").trim();
 		expect(restoredFrom).toBe(join(h.state, "backups", restoredFrom.split("/").pop() ?? ""));
 		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
+	});
+
+	test("a binary-only failed health check rolls back and exits 1", () => {
+		const h = makeHome({ releaseReady: "false" });
+		const result = swap(h, []);
+		expect(result.exitCode).toBe(1);
+		expect(output(result)).toContain("RESULT ROLLED_BACK");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
+	});
+
+	test("a failed health check after rollback reports ROLLBACK_FAILED with manual steps", () => {
+		const h = makeHome({ releaseReady: "false", binReady: "false" });
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(3);
+		const text = output(result);
+		expect(text).toContain("RESULT ROLLBACK_FAILED stage=health-after-rollback");
+		expect(text).toContain("manual: start");
+	});
+
+	test("a gjc prefix built for another pin is refused before any stop", () => {
+		const h = makeHome();
+		writeFileSync(join(h.stage, "bin", "gjc"), "#!/usr/bin/env bash\nprintf 'gjc/0.21.1\\n'\n");
+		chmodSync(join(h.stage, "bin", "gjc"), 0o755);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		const text = output(result);
+		expect(text).toContain("RESULT REFUSED reason=gjc-version-mismatch expect=0.23.0 got=0.21.1");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+	});
+
+	test("a gjc prefix without the matching patch receipt is refused before any stop", () => {
+		const h = makeHome();
+		writeFileSync(join(h.stage, ".lane-switch-patch.sha256"), "stale-receipt\n");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		const text = output(result);
+		expect(text).toContain("RESULT REFUSED reason=gjc-receipt-mismatch 0.23.0");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+		expect(readFileSync(join(h.state, "gjc", "0.23.0", "marker"), "utf8")).toBe("old-gjc\n");
+	});
+
+	test("stale staging leftovers from an interrupted swap are reclaimed and a success leaves none", () => {
+		const h = makeHome();
+		const stale = join(h.bin, ".swap-staging-leftover");
+		mkdirSync(stale);
+		writeFileSync(join(stale, ".owner"), `${deadPid()}\n`);
+		writeFileSync(join(stale, "gajaeway"), "partial");
+		writeFileSync(join(h.bin, ".gajaeway-admin.swap"), "partial");
+		const live = join(h.bin, ".swap-staging-live");
+		mkdirSync(live);
+		writeFileSync(join(live, ".owner"), `${process.pid}\n`);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		expect(existsSync(stale)).toBe(false);
+		expect(existsSync(join(h.bin, ".gajaeway-admin.swap"))).toBe(false);
+		// A staging dir whose owner is still alive is preserved.
+		expect(existsSync(live)).toBe(true);
+		const staging = readdirSync(h.bin).filter(
+			(name) => name.startsWith(".swap-staging-") && name !== ".swap-staging-live",
+		);
+		expect(staging).toEqual([]);
 	});
 
 	test("a failed binary move before any gjc work leaves the prefix and link alone", () => {
@@ -473,9 +556,7 @@ describe("swap.sh", () => {
 			await Bun.sleep(50);
 			rmSync(executable);
 			h.env.FAKE_MAIN_PID = String(child.pid);
-			const expected = new Bun.CryptoHasher("sha256")
-				.update(readFileSync(`/proc/${child.pid}/exe`))
-				.digest("hex");
+			const expected = new Bun.CryptoHasher("sha256").update(readFileSync(`/proc/${child.pid}/exe`)).digest("hex");
 			const result = swap(h, ["--gjc", h.stage]);
 			const hash = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
 			expect(result.exitCode).toBe(2);

@@ -66,12 +66,33 @@ R=$B/swap.log
 BACKUP=$STATE/backups/swap-$STAMP.db
 PRIOR=$B/prior
 S=
+STAGE=
+GJC_PATCHES=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/packages/cli/src/patches/gajae-code
+
+cleanup() { if [[ -n $STAGE && -d $STAGE ]]; then rm -rf -- "$STAGE" 2>/dev/null || true; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 nex() { env GAJAEWAY_HOME="$STATE" GAJAEWAY_SOCKET="$STATE/gateway.sock" "$@"; }
 log() { echo "$(date -u +%FT%TZ) swap: $*" | tee -a "$R" 2>/dev/null || true; }
 refuse() {
 	log "RESULT REFUSED reason=$*"
 	exit 2
+}
+# Per-run staging dirs carry the owning swap's pid; a dead owner's dir and the
+# old in-place .<name>.swap temp files are leftovers from an interrupted swap.
+reclaim_stage() {
+	local dir pid name
+	for dir in "$BIN"/.swap-staging-*; do
+		[[ -d $dir && ! -L $dir ]] || continue
+		pid=$(cat -- "$dir/.owner" 2>/dev/null) || pid=
+		if [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
+		rm -rf -- "$dir" 2>/dev/null || true
+	done
+	for name in "${DESTS[@]}"; do
+		if [[ -f $BIN/.$name.swap && ! -L $BIN/.$name.swap ]]; then rm -f -- "$BIN/.$name.swap" 2>/dev/null || true; fi
+	done
 }
 stopped() {
 	local i u state busy
@@ -103,6 +124,17 @@ health() {
 		((SECONDS >= deadline)) && return 1
 		sleep 2
 	done
+}
+verify_gjc_stage() {
+	local patch=$GJC_PATCHES/$PIN-lane-switch.patch policy=$GJC_PATCHES/gajaeway-lane.ts expected receipt reported reported_version
+	[[ -f $patch && -f $policy ]] || refuse "gjc-patch-missing $PIN"
+	expected=$({ cat -- "$patch"; printf '\0'; cat -- "$policy"; } | sha256sum | cut -d' ' -f1)
+	receipt=$(cat -- "$GJC/.lane-switch-patch.sha256" 2>/dev/null) || receipt=
+	[[ -n $receipt && $receipt == "$expected" ]] || refuse "gjc-receipt-mismatch $PIN"
+	reported=$("$GJC/bin/gjc" --version 2>&1) || refuse "gjc-version-failed $PIN"
+	reported_version=$(printf '%s\n' "$reported" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?' | head -n 1) || reported_version=
+	[[ -n $reported_version && $reported_version == "$PIN" ]] ||
+		refuse "gjc-version-mismatch expect=$PIN got=${reported_version:-unknown}"
 }
 read_prior() {
 	PRIOR_BINS=() PRIOR_GJC=0 PRIOR_CURRENT=-
@@ -218,8 +250,10 @@ while IFS= read -r name; do
 done < <(cd "$RELEASE" && find . -maxdepth 1 -type f -printf '%f\n' | sort)
 if [[ -n $GJC ]]; then
 	[[ -n $PIN ]] || refuse "release-pin-missing $RELEASE/package.json"
+	[[ $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || refuse "release-pin-invalid $PIN"
 	GJC=$(realpath -m -- "$GJC")
 	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
+	verify_gjc_stage
 	# Only the shapes this swap knows how to move: a directory or nothing at the
 	# pin, and a symlink with a recordable target (or nothing) at current.
 	[[ -d $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN || ! -e $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN ]] ||
@@ -285,6 +319,9 @@ parked=$(awk '$2=="awaiting_operator"||$2=="stalled"||$2=="awaiting_checks" { pr
 # 3. Restore point from the running gateway.
 mkdir -p "$B/bin" || refuse "backup-dir $B"
 : >"$R"
+reclaim_stage
+STAGE=$(mktemp -d "$BIN/.swap-staging-XXXXXX") || refuse "staging-dir $BIN"
+printf '%s\n' "$$" >"$STAGE/.owner" || refuse "staging-owner $STAGE"
 nex "$CLI" ops backup "$BACKUP" >>"$R" 2>&1 || refuse "ops-backup-failed"
 log "backup $BACKUP"
 
@@ -319,7 +356,7 @@ if [[ -n $GJC ]]; then
 	log "gjc prefix $PIN replaced; previous under $B/gjc"
 fi
 for i in "${!DESTS[@]}"; do
-	install -m 0755 "${FILES[i]}" "$BIN/.${DESTS[i]}.swap" && mv -f "$BIN/.${DESTS[i]}.swap" "$BIN/${DESTS[i]}" ||
+	install -m 0755 "${FILES[i]}" "$STAGE/${DESTS[i]}" && mv -f -- "$STAGE/${DESTS[i]}" "$BIN/${DESTS[i]}" ||
 		fail "install-bin ${DESTS[i]}"
 done
 log "installed ${DESTS[*]}"

@@ -14,7 +14,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { homeLayout } from "@gajae-gateway/home";
+import { acquireLease, homeLayout } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
 import laneSwitchPatch023 from "./patches/gajae-code/0.23.0-lane-switch.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
@@ -143,6 +143,24 @@ async function pruneVersions(prefix: string, keep: readonly string[]): Promise<v
 		if (!retained.has(version)) await rm(join(prefix, version), { recursive: true, force: true });
 }
 
+const STALE_INSTALL_DIR = /^\.(?:staging|replacing)-/;
+
+/**
+ * Remove staging and replacement directories left behind by an install that was
+ * killed partway. Callers hold the update lease, so no live install owns them.
+ */
+async function reclaimStaleInstallDirs(prefix: string): Promise<void> {
+	const entries = await readdir(prefix, { withFileTypes: true }).catch(() => []);
+	for (const entry of entries) {
+		if (!entry.isDirectory() || !STALE_INSTALL_DIR.test(entry.name)) continue;
+		await rm(join(prefix, entry.name), { recursive: true, force: true }).catch((error) => {
+			console.error(
+				`warning: could not remove stale gjc install directory ${entry.name}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		});
+	}
+}
+
 /**
  * Install the gateway-pinned gjc into its versioned private prefix without
  * flipping the current symlink. This is used by `gajaeway update` which
@@ -159,6 +177,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 	const runner = options.runner ?? defaultRunner;
 	await mkdir(layout.gjcPrefix, { recursive: true, mode: 0o700 });
 	await chmod(layout.gjcPrefix, 0o700);
+	await reclaimStaleInstallDirs(layout.gjcPrefix);
 
 	const versionDir = join(layout.gjcPrefix, version);
 	let staging: string | undefined;
@@ -189,7 +208,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 		}
 
 		if (!installed) {
-			staging = await mkdtemp(join(layout.gjcPrefix, ".staging-"));
+			staging = await mkdtemp(join(layout.gjcPrefix, `.staging-${process.pid}-`));
 			await chmod(staging, 0o700);
 			await writeFile(
 				join(staging, "package.json"),
@@ -205,9 +224,27 @@ export async function installPinnedGjcWithoutFlip(options: {
 			await mkdir(binDir, { mode: 0o700 });
 			await symlink("../node_modules/.bin/gjc", join(binDir, "gjc"), "file");
 			await verifyGjc(join(binDir, "gjc"), staging, version, runner);
-			if (stale) await rm(versionDir, { recursive: true, force: true });
-			await rename(staging, versionDir);
-			staging = undefined;
+			if (stale) {
+				// Move the old copy aside instead of deleting it first, so a failure
+				// while placing the replacement keeps the old working copy in reach.
+				const aside = join(layout.gjcPrefix, `.replacing-${randomUUID()}`);
+				await rename(versionDir, aside);
+				try {
+					await rename(staging, versionDir);
+					staging = undefined;
+				} catch (error) {
+					await rename(aside, versionDir).catch(() => undefined);
+					throw error;
+				}
+				await rm(aside, { recursive: true, force: true }).catch((error) => {
+					console.error(
+						`warning: could not remove replaced gjc directory ${aside}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+			} else {
+				await rename(staging, versionDir);
+				staging = undefined;
+			}
 		} else {
 			await verifyGjc(join(versionDir, "bin", "gjc"), versionDir, version, runner);
 		}
@@ -255,7 +292,12 @@ export async function installPinnedGjc(options: {
 	readonly runner?: GjcInstallRunner;
 }): Promise<string> {
 	const { home, version } = options;
-	await installPinnedGjcWithoutFlip(options);
-	await flipGjcPin({ home, version });
+	const lease = await acquireLease(home, "update");
+	try {
+		await installPinnedGjcWithoutFlip(options);
+		await flipGjcPin({ home, version });
+	} finally {
+		await lease.release();
+	}
 	return homeLayout(home).gjcExecutable();
 }

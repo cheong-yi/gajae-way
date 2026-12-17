@@ -799,7 +799,7 @@ test("decodeStreamLine: notifications frames are not turn content; thinking bloc
 	const [idle] = decodeStreamLine(JSON.stringify({ type: "activity", state: "idle" }));
 	expect(idle).toMatchObject({ kind: "activity", idle: true });
 });
-test("decodeStreamLine keeps a short digest of a tool result and not the result itself", () => {
+test("decodeStreamLine never forwards a tool result payload", () => {
 	const [frame] = decodeStreamLine(
 		JSON.stringify({
 			type: "event",
@@ -811,33 +811,14 @@ test("decodeStreamLine keeps a short digest of a tool result and not the result 
 			},
 		}),
 	);
-	expect(frame?.payload.toolCallId).toBe("tc-1");
+	expect(frame).toMatchObject({
+		kind: "tool_execution_end",
+		eventId: "tool_execution_end:tc-1",
+		payload: { toolName: "bash" },
+	});
 	expect(frame?.payload.result).toBeUndefined();
-	expect(frame?.payload.resultDigest).toMatch(/^[0-9a-f]{16}$/);
-	const [again] = decodeStreamLine(
-		JSON.stringify({
-			type: "event",
-			kind: "tool_execution_end",
-			payload: { event: { toolName: "bash", result: "gone", isError: false } },
-		}),
-	);
-	expect(again?.payload.resultDigest).toBe(frame?.payload.resultDigest);
-	const [other] = decodeStreamLine(
-		JSON.stringify({
-			type: "event",
-			kind: "tool_execution_end",
-			payload: { event: { toolName: "bash", result: "still there", isError: false } },
-		}),
-	);
-	expect(other?.payload.resultDigest).not.toBe(frame?.payload.resultDigest);
-	const [missing] = decodeStreamLine(
-		JSON.stringify({
-			type: "event",
-			kind: "tool_execution_end",
-			payload: { event: { toolName: "bash" } },
-		}),
-	);
-	expect(missing?.payload.resultDigest).toBeUndefined();
+	expect(frame?.payload.toolCallId).toBeUndefined();
+	expect(frame?.payload.resultDigest).toBeUndefined();
 });
 
 test("relay loss retains the receipt turn identity when a successor starts before callback admission", async () => {

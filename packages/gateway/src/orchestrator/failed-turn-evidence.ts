@@ -1,4 +1,4 @@
-import { constants, lstatSync, readdirSync, realpathSync } from "node:fs";
+import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -165,47 +165,6 @@ export async function searchSavedTranscript(
 		return (await realpath(path)) === path ? { kind: "found", path } : INCONCLUSIVE;
 	} catch {
 		return INCONCLUSIVE;
-	}
-}
-
-/**
- * Synchronous form of {@link searchSavedTranscript} for the one report a
- * force-retired attempt builds inside a synchronous callback. Same guards; a
- * search that cannot finish reads as not found.
- */
-export function locateSavedTranscriptSync(agentDir: string | undefined, sessionId: string): string | undefined {
-	try {
-		if (!agentDir || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(sessionId)) return undefined;
-		const root = realpathSync(agentDir);
-		const sessions = join(root, "sessions");
-		let sessionsStat: ReturnType<typeof lstatSync>;
-		try {
-			sessionsStat = lstatSync(sessions);
-		} catch {
-			return undefined;
-		}
-		if (sessionsStat.isSymbolicLink() || realpathSync(sessions) !== sessions) return undefined;
-		const buckets = readdirSync(sessions, { withFileTypes: true });
-		if (buckets.length > MAX_LINES) return undefined;
-		const candidates: string[] = [];
-		let scanned = 0;
-		for (const bucket of buckets) {
-			if (bucket.isSymbolicLink() || !bucket.isDirectory()) continue;
-			const directory = join(sessions, bucket.name);
-			if (realpathSync(directory) !== directory) return undefined;
-			const files = readdirSync(directory, { withFileTypes: true });
-			scanned += files.length;
-			if (scanned > MAX_LINES) return undefined;
-			for (const file of files) {
-				if (!file.name.endsWith(`_${sessionId}.jsonl`)) continue;
-				if (!file.isFile() || file.isSymbolicLink()) return undefined;
-				candidates.push(join(directory, file.name));
-			}
-		}
-		const only = candidates[0];
-		return candidates.length === 1 && only !== undefined && realpathSync(only) === only ? only : undefined;
-	} catch {
-		return undefined;
 	}
 }
 

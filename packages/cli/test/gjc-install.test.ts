@@ -428,6 +428,26 @@ test("an existing pin with a stale receipt is replaced, not reused", async () =>
 	}
 });
 
+test("stale staging and replacement dirs from a killed install are removed and live ones kept", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const layout = homeLayout(directory);
+		await mkdir(layout.gjcPrefix, { recursive: true });
+		await mkdir(join(layout.gjcPrefix, ".staging-stale"), { recursive: true });
+		await mkdir(join(layout.gjcPrefix, ".replacing-stale"), { recursive: true });
+		await writeFile(join(layout.gjcPrefix, ".staging-stale", "partial"), "x");
+		await installPinnedGjc({ home: directory, version: "0.18.8", runner });
+		const entries = await readdir(layout.gjcPrefix);
+		expect(entries).not.toContain(".staging-stale");
+		expect(entries).not.toContain(".replacing-stale");
+		expect(entries).toContain("0.18.8");
+		expect(entries).toContain("current");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a failed reinstall of a stale pin keeps the old prefix in place", async () => {
 	const directory = await home();
 	try {
