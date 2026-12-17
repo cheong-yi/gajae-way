@@ -191,15 +191,16 @@ def main(argv):
             pass_("restore reported restore_ok")
         else:
             fail("restore did not report restore_ok")
-        expected_post = f"restore_post_check schema={version}" if version is not None else None
-        post_line = next(
-            (line for line in lines if line == expected_post or line.startswith(f"{expected_post} ")),
-            None,
-        ) if expected_post else None
-        if post_line:
+        post_line = next((line for line in lines if line.startswith("restore_post_check ")), None)
+        post_fields = dict(part.split("=", 1) for part in post_line.split()[1:] if "=" in part) if post_line else {}
+        schema_ok = post_line is not None and (
+            (version is not None and post_fields.get("fork") == str(version))
+            or (version is not None and post_fields.get("schema") == str(version) and post_fields.get("fork") == "0")
+        )
+        if schema_ok:
             pass_(f"restore reported {post_line}")
         else:
-            fail(f"restore did not report {expected_post or 'restore_post_check schema=<version>'}")
+            fail(f"restore did not report restore_post_check schema=<schemaVersion> fork={version}")
 
         restored = home / "gateway.db"
         if restored.is_file():
