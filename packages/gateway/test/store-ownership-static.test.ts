@@ -30,7 +30,7 @@ function sourceSql(node: ts.Node): string | undefined {
 
 function writeOwnerViolation(file: string, sql: string): SqlWrite | undefined {
 	const fileRelative = file.replaceAll("\\", "/");
-	if (fileRelative === "store/migrations.ts") return undefined;
+	if (fileRelative === "store/migrations.ts" || fileRelative === "store/fork-migrations.ts") return undefined;
 	const classification = classifySql(sql);
 	if (classification?.kind !== "write") {
 		const writePrefix =

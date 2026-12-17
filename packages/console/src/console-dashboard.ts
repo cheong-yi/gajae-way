@@ -149,7 +149,7 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 			line(`Socket: ${socket}`);
 			line(`Uptime: ${uptime()}`);
 			line(`Memory (RSS): ${rss}`);
-			line(`Database: ${status ? `schema ${status.schemaVersion}` : "unavailable"}`);
+			line(`Database: ${status ? `schema ${status.schemaVersion} fork ${status.forkSchemaVersion}` : "unavailable"}`);
 			line(`Health: ${status?.readiness?.state ?? (status ? "connected (readiness unavailable)" : "unavailable")}`);
 			line(
 				`Adapters connected: ${

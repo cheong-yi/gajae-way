@@ -1,18 +1,24 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { preparePromptImages } from "@gajae-gateway/images";
 import {
 	type Frame,
 	type GatewayReadinessResult,
+	MAX_FRAME_BYTES,
+	MAX_REQUEST_ID_BYTES,
 	type MemoryOperationStatusResult,
 	OrderedFrameWriter,
 	originKey,
 	type PromptImage,
 	ProtocolError,
+	SESSION_LIST_MAX_BOOTSTRAP_ITEMS,
+	SESSION_LIST_MAX_LIMIT,
+	SESSION_LIST_MAX_RESPONSE_BYTES,
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
 	type WorkApproveParams,
@@ -26,6 +32,7 @@ import { createLaneJobRecord, MAX_STALLED_CONTINUATIONS, parseLaneJobRecord } fr
 import { GajaewayClient } from "../../sdk/src/client";
 import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
+import { SecretGuard } from "../src/guard/secret-guard";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { readLanePane } from "../src/orchestrator/firstmate-pane";
@@ -35,7 +42,7 @@ import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { WorkLaneManager } from "../src/orchestrator/work-lane";
 import { formatRestartDrainBlockerDetail, type GatewayServer, startUnixServer } from "../src/server/server";
-import { type FirstmateStore, LATEST_SCHEMA_VERSION, Store } from "../src/store";
+import { type FirstmateStore, FORK_LATEST_SCHEMA_VERSION, LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	attachTestBrokerOwnership,
 	ScriptedSessionPort,
@@ -476,7 +483,7 @@ for (const { output, state, unavailable } of [
 		const independentPath = join(directory, "independent");
 		git("worktree", "add", "-qb", "firstmate/independent", independentPath);
 		if (state === "done") git("-C", path, "push", "-qu", "origin", "HEAD");
-		const headSha = git("-C", path, "rev-parse", "HEAD");
+		let headSha = git("-C", path, "rev-parse", "HEAD");
 		const assignment: WorkFirstmateAssignmentParams = {
 			taskId: "wire-task",
 			name: "wire",
@@ -638,6 +645,11 @@ for (const { output, state, unavailable } of [
 				callerSessionId: database.bindings.getSessionRecord(paneKey)!.sessionId,
 			});
 			if (!start.started) throw new Error("unexpected initial hold");
+			if (state === "done") {
+				git("-C", path, "commit", "--allow-empty", "-qm", "FirstMate lane result");
+				git("-C", path, "push", "-qu", "origin", "HEAD");
+				headSha = git("-C", path, "rev-parse", "HEAD");
+			}
 			/** Opens a second assignment's pane and lets that pane create its lane. */
 			const startPinnedPane = async (candidate: WorkFirstmateAssignmentParams) => {
 				const paneOpen = await sdk.workStart({ firstmate: candidate });
@@ -1997,6 +2009,7 @@ test("requires negotiation then serves status, shutdown, and validates chat para
 	client.send({ v: "0.1", type: "request", id: "status", verb: "gateway.status" });
 	await waitFor(client.frames, 3);
 	expect(client.frames[2].result.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+	expect(client.frames[2].result.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
 	expect(client.frames[2].result.startedAt).toBe("2026-01-01T00:00:00.000Z");
 	expect(client.frames[2].result.readiness).toMatchObject({ ready: true, state: "ready", reason: null, failure: null });
 	expect(client.frames[2].result.contextDiff).toEqual({
@@ -4157,6 +4170,72 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	client.close();
 });
 
+test("repeated restart prepare verifies the existing drain without re-entering the active-turn wait", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-recheck-ready-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	const infos: string[] = [];
+	const originalInfo = console.info;
+	console.info = (line: unknown) => void infos.push(String(line));
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-once",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ready-recheck", waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-once");
+		expect(client.frames.find((frame) => frame.id === "prepare-once")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-recheck",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ready-recheck", waitMs: 120_000 },
+		});
+		await client.waitForFrame("prepare-recheck");
+		expect(client.frames.find((frame) => frame.id === "prepare-recheck")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		expect(infos.filter((line) => line.includes("persona_restart_drain_started id=ready-recheck"))).toHaveLength(1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-recheck",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "ready-recheck" },
+		});
+		await client.waitForFrame("cancel-recheck");
+		expect(client.frames.find((frame) => frame.id === "cancel-recheck")?.result).toEqual({ cancelled: true });
+	} finally {
+		console.info = originalInfo;
+		client.close();
+	}
+});
+
 test("restart prepare identifies an ordinary active turn without recommending escalated hold inspection", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-active-timeout-"));
 	const config: GatewayConfig = {
@@ -4669,6 +4748,93 @@ test("restart prepare waits for a terminal delivery whose actor settled before t
 		});
 		await client.waitForFrame("cancel-predrain-delivery");
 		expect(client.frames.find((frame) => frame.id === "cancel-predrain-delivery")?.result).toEqual({ cancelled: true });
+	} finally {
+		client.close();
+	}
+});
+
+test("independent terminal delivery check waits for a recent inflight ACK without a restart drain", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-terminal-check-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "terminal reply for independent check",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "send-independent-terminal",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "terminal-check", peerId: "p1" },
+				text: "send a reply for the independent terminal check",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await client.waitForFrame("send-independent-terminal");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					frame.payload.text === "terminal reply for independent check",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = client.frames.find(
+			(frame) =>
+				frame.type === "event" &&
+				frame.event === "chat.message" &&
+				frame.payload.text === "terminal reply for independent check",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("terminal reply was not broadcast");
+		await Bun.sleep(30);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "check-terminal-pending",
+			verb: "gateway.restart.terminalDeliveries",
+			params: { waitMs: 40 },
+		});
+		await client.waitForFrame("check-terminal-pending");
+		expect(client.frames.find((frame) => frame.id === "check-terminal-pending")?.error?.code).toBe("verb_failed");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-independent-terminal",
+			verb: "delivery.confirm",
+			params: { deliveryId: terminalReply.payload.deliveryId },
+		});
+		await client.waitForFrame("confirm-independent-terminal");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "check-terminal-confirmed",
+			verb: "gateway.restart.terminalDeliveries",
+			params: { waitMs: 1_000 },
+		});
+		await client.waitForFrame("check-terminal-confirmed");
+		expect(client.frames.find((frame) => frame.id === "check-terminal-confirmed")?.result).toEqual({ ready: true });
 	} finally {
 		client.close();
 	}
@@ -7268,7 +7434,7 @@ test("control tokens never leak: a silence token inside a preamble silences, and
 	expect(messages.map((m: any) => m.text)).toEqual(["This is a real bug report. 알겠고 인정"]);
 	expect(messages[0].replyToMessageId).toBe("1544704223634260038");
 });
-async function workSocketFixture() {
+async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-async-socket-"));
 	const target = { platform: "discord" as const, kind: "channel" as const, conversationId: "results" };
 	const config: GatewayConfig = {
@@ -7290,6 +7456,7 @@ async function workSocketFixture() {
 		config,
 		database,
 		sessionPort: port,
+		...(options.secretGuard ? { secretGuard: options.secretGuard } : {}),
 		onStop: () => {
 			openAtShutdown = database.work.workAttemptOpen().length;
 			database.close();
@@ -7580,6 +7747,429 @@ for (const verb of ["work.start", "work.run"] as const) {
 	});
 }
 
+test("session.list returns a frame-safe unpaged list beyond the default count and page byte budget", async () => {
+	const f = await workSocketFixture();
+	f.database.transaction((tx) => {
+		for (let i = 0; i < 101; i++) {
+			const origin = { platform: "discord", kind: "channel", conversationId: `c${i}` };
+			const key = originKey(origin as never);
+			f.database.bindings.incrementTurnCount(tx, key, JSON.stringify(origin));
+			f.database.bindings.markSessionBootstrapped(tx, key, 0, {
+				includedSections: Array(16).fill("x".repeat(200)),
+				byteCount: 1,
+				truncated: false,
+				diagnostics: Array(16).fill("y".repeat(200)),
+			});
+		}
+	});
+	f.client.send({ v: "0.1", type: "request", id: "all", verb: "session.list" });
+	await waitFrame(f.client.frames, "all");
+	const frame = f.client.frames.find((frame) => frame.id === "all");
+	expect(frame.type).toBe("response");
+	expect(frame.result.sessions).toHaveLength(101);
+	expect(Buffer.byteLength(JSON.stringify(frame))).toBeGreaterThan(SESSION_LIST_MAX_RESPONSE_BYTES);
+	f.client.close();
+});
+
+test("session.list pages, filters and bounds rows on the gateway so a small --limit fits the frame (#814)", async () => {
+	const f = await workSocketFixture();
+	// 400 conversations whose bootstrap recorded many long diagnostics: unpaged,
+	// this list is ~40 MB and no client-side --limit could make it fit a frame.
+	const diagnostics = Array.from({ length: 60 }, (_, i) => `MEMORY link rejected: ${"x".repeat(400)} ${i}`);
+	f.database.transaction((tx) => {
+		for (let i = 0; i < 400; i++) {
+			const origin = { platform: "discord", kind: "channel", conversationId: `c${String(i).padStart(4, "0")}` };
+			const key = originKey(origin as never);
+			f.database.bindings.incrementTurnCount(tx, key, JSON.stringify(origin));
+			f.database.bindings.markSessionBootstrapped(tx, key, 0, {
+				includedSections: diagnostics,
+				byteCount: 1,
+				truncated: false,
+				diagnostics,
+			});
+		}
+	});
+	const ask = async (id: string, params?: unknown) => {
+		f.client.send({ v: "0.1", type: "request", id, verb: "session.list", ...(params === undefined ? {} : { params }) });
+		await waitFrame(f.client.frames, id);
+		return { frame: f.client.frames.find((frame) => frame.id === id) };
+	};
+	const wireBytes = (id: string) =>
+		Buffer.byteLength(f.client.wireLines.find((line) => JSON.parse(line).id === id) ?? "", "utf8");
+
+	const five = (await ask("five", { limit: 5 })).frame.result;
+	expect(five.total).toBe(400);
+	expect(five.offset).toBe(0);
+	expect(five.sessions.map((session: any) => session.origin.conversationId)).toEqual([
+		"c0000",
+		"c0001",
+		"c0002",
+		"c0003",
+		"c0004",
+	]);
+	expect(five.sessions[0].bootstrap.diagnostics).toHaveLength(SESSION_LIST_MAX_BOOTSTRAP_ITEMS + 1);
+	expect(five.sessions[0].bootstrap.diagnostics.at(-1)).toBe(`(${60 - SESSION_LIST_MAX_BOOTSTRAP_ITEMS} more omitted)`);
+	expect(wireBytes("five")).toBeLessThan(64 * 1024);
+
+	for (const [id, params] of [
+		["legacy", undefined],
+		["empty", {}],
+	] as const) {
+		const { frame } = await ask(id, params);
+		expect(frame.error.code).toBe("invalid_params");
+		expect(frame.error.message).toContain("limit and offset");
+		expect(frame.result).toBeUndefined();
+	}
+	// Every page fits the frame whatever the limit; a full page stops at the byte budget.
+	for (const [id, params] of [
+		["default", { offset: 0 }],
+		["max", { limit: SESSION_LIST_MAX_LIMIT }],
+	] as const) {
+		const page = (await ask(id, params)).frame.result;
+		expect(page.total).toBe(400);
+		expect(page.sessions.length).toBeGreaterThan(0);
+		expect(wireBytes(id)).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+		expect(Buffer.byteLength(JSON.stringify(page.sessions))).toBeLessThanOrEqual(SESSION_LIST_MAX_RESPONSE_BYTES);
+	}
+	const first = (await ask("first", { limit: SESSION_LIST_MAX_LIMIT })).frame.result;
+	const next = (await ask("next", { limit: 1, offset: first.sessions.length })).frame.result;
+	expect(next.sessions[0].origin.conversationId).toBe(`c${String(first.sessions.length).padStart(4, "0")}`);
+
+	const inspected = (await ask("inspect", { limit: 1, originKey: "discord/channel/c0123" })).frame.result;
+	expect(inspected.total).toBe(1);
+	expect(inspected.sessions.map((session: any) => session.origin.conversationId)).toEqual(["c0123"]);
+	expect((await ask("tail", { limit: 5, offset: 399 })).frame.result.sessions).toHaveLength(1);
+
+	for (const [id, params] of [
+		["zero", { limit: 0 }],
+		["over", { limit: SESSION_LIST_MAX_LIMIT + 1 }],
+		["negative", { offset: -1 }],
+		["key", { originKey: 7 }],
+	] as const) {
+		const { frame } = await ask(id, params);
+		expect(frame.type).toBe("error");
+		expect(frame.error.code).toBe("invalid_params");
+	}
+	f.client.close();
+});
+
+test("session.list accepts a protocol-valid canonical origin key longer than 512 characters", async () => {
+	const f = await workSocketFixture();
+	const origin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "c".repeat(256),
+		parentId: "p".repeat(256),
+	} as const;
+	const key = originKey(origin);
+	expect(key.length).toBeGreaterThan(512);
+	f.database.transaction((tx) => f.database.bindings.incrementTurnCount(tx, key, JSON.stringify(origin)));
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: "long-key",
+		verb: "session.list",
+		params: { limit: 1, originKey: key },
+	});
+	await waitFrame(f.client.frames, "long-key");
+	const frame = f.client.frames.find((item) => item.id === "long-key");
+	expect(frame.type).toBe("response");
+	expect(frame.result.total).toBe(1);
+	expect(frame.result.sessions[0].origin).toEqual(origin);
+	f.client.close();
+});
+
+test("session.list bounds near-limit and overlong request ids to encodable frames", async () => {
+	const f = await workSocketFixture();
+	const accepted = "r".repeat(MAX_REQUEST_ID_BYTES);
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: accepted,
+		verb: "session.list",
+		params: { limit: 1 },
+	});
+	await f.client.waitForFrame(accepted);
+	expect(f.client.frames.find((frame) => frame.id === accepted)?.type).toBe("response");
+
+	const line = JSON.stringify({
+		v: "0.1",
+		type: "request",
+		id: "r".repeat(MAX_FRAME_BYTES - 200),
+		verb: "session.list",
+		params: { limit: 1 },
+	});
+	expect(Buffer.byteLength(line)).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+	const before = f.client.frames.length;
+	f.client.send(JSON.parse(line));
+	await waitFor(f.client.frames, before + 1);
+	const error = f.client.frames.at(-1);
+	expect(error.type).toBe("error");
+	expect(error.error.code).toBe("invalid_params");
+	expect(error.id).toBeUndefined();
+	expect(Buffer.byteLength(f.client.wireLines.at(-1) ?? "")).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+	f.client.send({ v: "0.1", type: "request", id: "after", verb: "session.list", params: { limit: 1 } });
+	await f.client.waitForFrame("after");
+	expect(f.client.frames.find((frame) => frame.id === "after")?.result.total).toBe(0);
+	f.client.close();
+});
+
+test("work.progress answers from the transcript tail without reaching the lane (#814)", async () => {
+	// The same outbound guard chat uses; a known env value stands in for a host credential.
+	const hostSecret = "Hq4Lm8Np2Rs6Tv0Wx3Yz";
+	const shortSecret = "s7K2p9";
+	const partialSecret = "Z9y8X7w6V5u4T3s2";
+	const f = await workSocketFixture({
+		secretGuard: new SecretGuard(
+			{
+				files: [],
+				envNames: [],
+				env: { DEPLOY_TOKEN: hostSecret, SHORT_TOKEN: shortSecret, PARTIAL_TOKEN: partialSecret },
+			},
+			{ log: () => {} },
+		),
+	});
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: "start",
+		verb: "work.start",
+		params: { name: "a", text: "work", cwd: directory },
+	});
+	await waitFrame(f.client.frames, "start");
+	const receipt = f.client.frames.find((frame) => frame.id === "start").result;
+	expect(receipt.started).toBe(true);
+
+	const operatorToken = "ab".repeat(32);
+	const askProgress = async (id: string, params: unknown) => {
+		const began = performance.now();
+		f.client.send({ v: "0.1", type: "request", id, verb: "work.progress", params });
+		await f.client.waitForFrame(id);
+		const elapsed = performance.now() - began;
+		const line = f.client.wireLines.find((candidate) => JSON.parse(candidate).id === id) ?? "";
+		return { frame: JSON.parse(line), bytes: Buffer.byteLength(line), elapsed };
+	};
+	const progress = async (id: string, params: object) => {
+		const previous = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		try {
+			process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+			return await askProgress(id, { operatorToken, ...params });
+		} finally {
+			if (previous === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+			else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previous;
+		}
+	};
+	// No transcript saved yet: say so instead of inventing progress.
+	expect((await progress("none", { name: "a" })).frame.result).toMatchObject({
+		name: "a",
+		sessionId: receipt.sessionId,
+		transcript: { status: "unavailable", reason: "not_found" },
+		toolInFlight: null,
+		assistantTexts: [],
+	});
+
+	// The lane's saved transcript, mid tool call, after ~6 MB of earlier turns.
+	const secret = `sk-ant-${"Q7w8E9r0".repeat(6)}`;
+	const at = (ms: number) => new Date(Date.parse("2026-11-15T10:00:00.000Z") + ms).toISOString();
+	let id = 0;
+	const row = (ms: number, role: string, fields: Record<string, unknown>) =>
+		JSON.stringify({
+			type: "message",
+			id: `e${++id}`,
+			parentId: id === 1 ? null : `e${id - 1}`,
+			timestamp: at(ms),
+			message: { role, timestamp: Date.parse(at(ms)), ...fields },
+		});
+	const rows = [
+		JSON.stringify({ type: "session", version: 5, id: receipt.sessionId, cwd: directory, timestamp: at(0) }),
+	];
+	for (let i = 0; i < 60; i++) {
+		rows.push(row(i * 10, "user", { content: [{ type: "text", text: `old turn ${i}` }] }));
+		rows.push(
+			row(i * 10 + 1, "assistant", {
+				content: [
+					{ type: "text", text: `old step ${i}` },
+					{ type: "toolCall", id: `old-${i}`, name: "read", arguments: { path: "x", _i: "Reading" } },
+				],
+			}),
+		);
+		rows.push(
+			row(i * 10 + 2, "toolResult", {
+				toolCallId: `old-${i}`,
+				toolName: "read",
+				isError: false,
+				content: [{ type: "text", text: "z".repeat(100_000) }],
+			}),
+		);
+	}
+	rows.push(row(10_000, "user", { content: [{ type: "text", text: "ship the fix" }] }));
+	rows.push(
+		row(10_001, "assistant", {
+			content: [
+				{
+					type: "text",
+					text: `Deploying with ${secret} now (token ${hostSecret}, short ${shortSecret}, reversed ${Array.from(shortSecret).reverse().join("")}).`,
+				},
+				{
+					type: "toolCall",
+					id: "live",
+					name: "bash",
+					arguments: { command: "deploy", _i: `Deploying with ${secret}` },
+				},
+			],
+		}),
+	);
+	const bucket = join(directory, "agent", "sessions", "--lane-a--");
+	await mkdir(bucket, { recursive: true });
+	const transcript = join(bucket, `2026-11-15T10-00-00-000Z_${receipt.sessionId}.jsonl`);
+	await writeFile(transcript, `${rows.join("\n")}\n`);
+	const before = { bytes: await readFile(transcript), stat: await stat(transcript) };
+	expect(before.stat.size).toBeGreaterThan(5 * 1024 * 1024);
+	const sends = f.port.sends.length;
+	const steers = f.port.steers.length;
+	const reports = f.database.work.laneReportCounts("a");
+
+	for (const [id, params] of [
+		["missing-token", { operatorToken: undefined }],
+		["forged-session", { operatorToken: undefined, callerSessionId: receipt.sessionId }],
+		["wrong-token", { operatorToken: "cd".repeat(32) }],
+	] as const) {
+		const { frame } = await progress(id, { name: "a", ...params });
+		expect(frame.error.code).toBe("unauthorized");
+		expect(frame.result).toBeUndefined();
+		expect(JSON.stringify(frame)).not.toContain("Deploying");
+	}
+
+	for (let i = 0; i < 5; i++) {
+		const { frame, bytes, elapsed } = await progress(`progress-${i}`, { name: "a", limit: 3 });
+		expect(frame.type).toBe("response");
+		expect(elapsed).toBeLessThan(1000);
+		expect(bytes).toBeLessThan(16 * 1024);
+		expect(JSON.stringify(frame)).not.toContain(secret);
+		expect(JSON.stringify(frame)).not.toContain(hostSecret);
+		expect(JSON.stringify(frame)).not.toContain(shortSecret);
+		expect(JSON.stringify(frame)).not.toContain(Array.from(shortSecret).reverse().join(""));
+		expect(frame.result).toMatchObject({
+			name: "a",
+			state: "running",
+			sessionId: receipt.sessionId,
+			attempt: { opRef: receipt.opRef },
+			transcript: { status: "ok", bytes: before.stat.size, complete: true, skippedRows: 0 },
+			turnStartedAt: at(10_000),
+			toolInFlight: {
+				name: "bash",
+				intent: "Deploying with [REDACTED:anthropic_key]",
+				at: at(10_001),
+				status: "running",
+			},
+		});
+		expect(frame.result.assistantTexts).toEqual([
+			{ at: at(581), text: "old step 58", truncated: false },
+			{ at: at(591), text: "old step 59", truncated: false },
+			{
+				at: at(10_001),
+				text: "Deploying with [REDACTED:anthropic_key] now (token [REDACTED:known_secret], short [REDACTED:known_secret], reversed [REDACTED:known_secret]).",
+				truncated: false,
+			},
+		]);
+		expect(frame.result.transcript.scannedBytes).toBeLessThan(1024 * 1024);
+		expect(frame.result.toolCalls.map((call: any) => call.status)).toEqual(["ok", "ok", "running"]);
+	}
+
+	// Read-only: the lane got no prompt or steer, its report queue and transcript are untouched,
+	// and its attempt is still the same open one.
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.port.steers).toHaveLength(steers);
+	expect(f.database.work.laneReportCounts("a")).toEqual(reports);
+	const after = await stat(transcript);
+	expect(await readFile(transcript)).toEqual(before.bytes);
+	expect(after.mtimeMs).toBe(before.stat.mtimeMs);
+	expect(after.size).toBe(before.stat.size);
+	expect(f.database.work.workAttemptGet(receipt.opRef)?.settledAt).toBeNull();
+
+	// A format-shaped key split across five punctuated assistant blocks and an
+	// unregistered short secret are redacted from the progress response.
+	const splitKey = `sk-ant-${"M3n4P5q6".repeat(4)}`;
+	const parts = [
+		splitKey.slice(0, 7),
+		splitKey.slice(7, 13),
+		splitKey.slice(13, 19),
+		splitKey.slice(19, 25),
+		splitKey.slice(25),
+	];
+	await appendFile(
+		transcript,
+		`${row(11_000, "assistant", {
+			content: parts.map((part, index) => ({
+				type: "text",
+				text: `${index + 1}) ${part}${[",", ";", ".", ":", "!"][index]}`,
+			})),
+		})}\n`,
+	);
+	const split = await progress("split-key", { name: "a", limit: 10 });
+	expect(split.frame.type).toBe("response");
+	const splitJson = JSON.stringify(split.frame);
+	expect(splitJson).not.toContain(splitKey);
+	for (const part of parts) expect(splitJson).not.toContain(part);
+	expect(splitJson).toContain("REDACTED");
+
+	const partialPrefix = partialSecret.slice(0, 15);
+	await appendFile(
+		transcript,
+		`${row(11_500, "assistant", {
+			content: [
+				{ type: "text", text: `assistant leaked ${partialPrefix} here` },
+				{
+					type: "toolCall",
+					id: "partial-secret",
+					name: "bash",
+					arguments: { _i: `intent leaked ${partialPrefix} here` },
+				},
+			],
+		})}\n`,
+	);
+	const partialProgress = await progress("partial-secret-progress", { name: "a", limit: 10 });
+	expect(partialProgress.frame.type).toBe("response");
+	const partialJson = JSON.stringify(partialProgress.frame);
+	expect(partialJson).not.toContain(partialPrefix);
+	expect(partialJson).toContain("REDACTED");
+	expect(partialProgress.frame.result.assistantTexts.some((item: any) => item.text.includes("REDACTED"))).toBe(true);
+	expect(partialProgress.frame.result.toolInFlight?.intent ?? "").toContain("REDACTED");
+
+	await appendFile(
+		transcript,
+		`${row(11_750, "assistant", {
+			content: [
+				{ type: "text", text: `marker-shaped [REDACTED:${shortSecret}] text` },
+				{
+					type: "toolCall",
+					id: "marker-secret",
+					name: "bash",
+					arguments: { _i: `intent [REDACTED:${shortSecret}]` },
+				},
+			],
+		})}\n`,
+	);
+	const markerProgress = await progress("marker-secret-progress", { name: "a", limit: 10 });
+	expect(markerProgress.frame.type).toBe("response");
+	const markerJson = JSON.stringify(markerProgress.frame);
+	expect(markerJson).not.toContain(shortSecret);
+	expect(markerProgress.frame.result.assistantTexts.some((item: any) => item.text.includes("REDACTED"))).toBe(true);
+	expect(markerProgress.frame.result.toolInFlight?.intent ?? "").toContain("REDACTED");
+
+	for (const [errorId, params] of [
+		["bad-limit", { name: "a", limit: 21 }],
+		["bad-field", { name: "a", text: "report progress" }],
+		["unknown", { name: "nope" }],
+	] as const) {
+		const { frame } = await progress(errorId, params);
+		expect(frame.type).toBe("error");
+		expect(frame.error.code).toBe("invalid_params");
+	}
+	expect(f.port.steers).toHaveLength(steers);
+	f.client.close();
+});
+
 test("status reports each connected client's generation and flags an adapter older than the gateway", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-generation-"));
 	const config: GatewayConfig = {
@@ -7655,8 +8245,12 @@ test("status reports each connected client's generation and flags an adapter old
 	anonymous.close();
 });
 
-for (const state of ["running", "indeterminate"] as const) {
-	test(`#713: an inherited ${state} restart drain stays held and is reported until it is recovered`, async () => {
+for (const fixture of [
+	{ state: "running" as const, label: "running", drainReleasePending: false },
+	{ state: "indeterminate" as const, label: "indeterminate", drainReleasePending: false },
+	{ state: "failed" as const, label: "failed pending release", drainReleasePending: true },
+]) {
+	test(`#713: an inherited ${fixture.label} restart drain stays held and is reported until it is recovered`, async () => {
 		directory = await mkdtemp(join(tmpdir(), "gajaeway-server-inherited-drain-"));
 		const config: GatewayConfig = {
 			schemaVersion: 1,
@@ -7670,9 +8264,16 @@ for (const state of ["running", "indeterminate"] as const) {
 		};
 		const stackPath = join(directory, "restart-stack.json");
 		// The supervisor that wrote this receipt is gone; that alone never releases the fence.
-		await writeFile(stackPath, JSON.stringify({ id: "inherited-drain", state, drainPrepared: true }), {
-			mode: 0o600,
-		});
+		await writeFile(
+			stackPath,
+			JSON.stringify({
+				id: "inherited-drain",
+				state: fixture.state,
+				drainPrepared: true,
+				...(fixture.drainReleasePending ? { drainReleasePending: true } : {}),
+			}),
+			{ mode: 0o600 },
+		);
 		const database = await Store.open(config.dbPath);
 		const sessionPort = sessionPortFromResponder({
 			bind: (key, epoch) => bindWorkFixture(key, epoch),

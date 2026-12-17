@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { acquireLease, homeLayout } from "@gajae-gateway/home";
 import { loadConfig } from "../src/config";
 import { runCutover } from "../src/ops/cutover";
-import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
+import { FORK_LATEST_SCHEMA_VERSION, LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import { StoreCore } from "../src/store/core";
 
 const homes: string[] = [];
@@ -61,6 +61,7 @@ test("cutover backs up, exports open work, then quarantines under one lease", as
 	try {
 		expect(backupDb.core.quickCheckDetail()).toBe("ok");
 		expect(backupDb.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(backupDb.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
 	} finally {
 		backupDb.close();
 	}

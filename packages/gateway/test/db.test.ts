@@ -277,6 +277,23 @@ test("refuses a database from a newer schema", async () => {
 	}
 });
 
+test("refuses a database from a newer fork schema", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-fork-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const raw = new Database(path);
+		raw.exec(
+			"CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (1006, 'now')",
+		);
+		raw.close();
+		await expect(Store.open(path)).rejects.toMatchObject({
+			code: "newer_schema",
+		} satisfies Partial<DatabaseStartupError>);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("configures SQLite journal mode and changes an existing WAL database", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-journal-mode-"));
 	try {

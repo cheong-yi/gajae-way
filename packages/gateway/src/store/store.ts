@@ -114,6 +114,10 @@ export class Store {
 		return this.core.schemaVersion;
 	}
 
+	get forkSchemaVersion(): number {
+		return this.core.forkSchemaVersion;
+	}
+
 	get instanceId(): string {
 		return this.core.instanceId;
 	}

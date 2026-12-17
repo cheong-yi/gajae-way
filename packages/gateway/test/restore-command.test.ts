@@ -194,6 +194,13 @@ test("restore refuses a held lease, corrupt/newer backups, sidecar sources and n
 	);
 	newerDb.close();
 	expect(await quietly(() => runRestore(newer, { home: f.home }))).toBe(1);
+	const newerFork = join(f.root, "newer-fork.db");
+	const newerForkDb = new Database(newerFork);
+	newerForkDb.exec(
+		"CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (1006, 'now')",
+	);
+	newerForkDb.close();
+	expect(await quietly(() => runRestore(newerFork, { home: f.home }))).toBe(1);
 	const nonSelfContained = join(f.root, "non-self-contained.db");
 	await copyFile(f.backup, nonSelfContained);
 	await writeFile(`${nonSelfContained}-wal`, "committed-but-unmerged");
@@ -204,14 +211,14 @@ test("restore refuses a held lease, corrupt/newer backups, sidecar sources and n
 });
 
 test("restore replaces corrupt and newer live databases without opening them first", async () => {
-	for (const kind of ["corrupt", "newer"] as const) {
+	for (const kind of ["corrupt", "newer", "newer-fork"] as const) {
 		const f = await fixture();
 		if (kind === "corrupt") await writeFile(f.livePath, "not a live database");
 		else {
-			const newerPath = join(f.root, "newer-live.db");
+			const newerPath = join(f.root, `${kind}-live.db`);
 			const newerDb = new Database(newerPath);
 			newerDb.exec(
-				"CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (99, 'now')",
+				`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (${kind === "newer" ? 99 : 1006}, 'now')`,
 			);
 			newerDb.close();
 			await copyFile(newerPath, f.livePath);

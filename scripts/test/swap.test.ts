@@ -83,7 +83,7 @@ case $1 in
     ;;
   status)
     [ -n "\${FAKE_STICKY:-}" ] && touch "$FAKE_STICKY" 2>/dev/null
-    printf '{"readiness":{"ready":${ready}},"schemaVersion":50,"clients":[]}\\n'
+    printf '{"readiness":{"ready":${ready}},"schemaVersion":48,"forkSchemaVersion":1005,"clients":[]}\\n'
     ;;
   *) exit 1 ;;
 esac
@@ -251,7 +251,9 @@ describe("swap.sh", () => {
 		const h = makeHome();
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(0);
-		expect(output(result)).toContain("RESULT OK");
+		const text = output(result);
+		expect(text).toContain("RESULT OK");
+		expect(text).toContain('"forkSchemaVersion":1005');
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("new-admin\n");
 		expect(readFileSync(join(h.state, "gjc", "0.23.0", "marker"), "utf8")).toBe("new-gjc\n");
 		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.23.0");

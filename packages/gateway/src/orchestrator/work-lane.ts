@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -16,6 +16,8 @@ import {
 	parseOriginKey,
 	WORK_REFUSAL_CODES as refusalCodes,
 	validateOriginRef,
+	WORK_PROGRESS_DEFAULT_LIMIT,
+	WORK_PROGRESS_MAX_LIMIT,
 	type WorkApproveParams,
 	type WorkApproveResult,
 	type WorkDirective,
@@ -25,6 +27,7 @@ import {
 	type WorkFirstmateRetireParams,
 	type WorkFirstmateRetireResult,
 	type WorkInspectionReceipts,
+	type WorkProgressResult,
 	type WorkStartResult,
 	type WorkStatusResult,
 	type WorkSteerResult,
@@ -88,7 +91,7 @@ import {
 import type { WriteTx } from "../store/tx";
 import { type BrokerWaitOptions, GjcCliUnavailableError, isBrokerUnavailable, waitForBroker } from "./broker";
 import { isEmbeddedModuleDir } from "./embedded-module";
-import { readFailedTransportCause } from "./failed-turn-evidence";
+import { locateSavedTranscript, readFailedTransportCause } from "./failed-turn-evidence";
 import { paneClosed, paneDeliveryGuard, readChildPane, readLanePane } from "./firstmate-pane";
 import { GIT_COMMAND_TIMEOUT_MS, runGit, stripGitNewline } from "./git-command";
 import {
@@ -119,6 +122,7 @@ import {
 } from "./session-port";
 import { SweepLimiter } from "./sweep-limiter";
 import { isRelayTransportFailure, type TailHandle } from "./tail-runner";
+import { readTranscriptTail } from "./transcript-tail";
 
 const owners = new WeakSet<Store>();
 
@@ -170,6 +174,13 @@ export interface FirstmateInspection {
 	readonly receipts: WorkInspectionReceipts;
 }
 /** Consecutive failed reconciliations between authority re-checks through recovery. */
+/** Attempt end states recorded without broker-confirmed terminality (mirrors LaneGovernor). */
+const UNPROVEN_ATTEMPT_END_STATES = new Set([
+	"attempt_ended",
+	"terminal_uncertain",
+	"terminal_missing_receipt",
+	"failed",
+]);
 const FAILURES_PER_READOPTION = 8;
 /** Ceiling for the failure backoff between reconciliation polls. */
 const MAX_FAILURE_BACKOFF_MS = 30_000;
@@ -3448,6 +3459,128 @@ export class WorkLaneManager {
 		};
 	}
 	/**
+	 * Read-only lane progress (#814): durable job state plus the tail of the
+	 * lane's saved session transcript. It is the answer to "how is the lane
+	 * going". Unlike {@link status} it makes no broker call, and unlike
+	 * {@link steer} it never reaches the lane: no prompt, no steer, no activity
+	 * touch, no write of any kind. Every returned string has passed `redact`.
+	 */
+	async progress(
+		params: unknown,
+		redact: (text: string) => string,
+		redactFields?: (fields: readonly string[]) => {
+			readonly fields: readonly string[];
+			readonly counts: Readonly<Record<string, number>>;
+		},
+	): Promise<WorkProgressResult> {
+		const { name, limit } = parseProgressParams(params);
+		const existing = this.#job(name);
+		const admission = !existing || existing.attempts.length === 0 ? this.#admissions.get(name) : undefined;
+		if (admission)
+			return {
+				name,
+				jobId: laneJobIdentity(name).jobId,
+				state: admission.failedAt === undefined ? "admitting" : "admission_failed",
+				sessionId: "",
+				lastActivityAt: null,
+				attempt: null,
+				transcript: { status: "unavailable", reason: "no_session" },
+				turnStartedAt: null,
+				toolInFlight: null,
+				assistantTexts: [],
+				toolCalls: [],
+			};
+		return this.#port.runExclusive(workSessionKey(name), () => this.#progressLocked(name, limit, redact, redactFields));
+	}
+
+	async #progressLocked(
+		name: string,
+		limit: number,
+		redact: (text: string) => string,
+		redactFields:
+			| ((fields: readonly string[]) => {
+					readonly fields: readonly string[];
+					readonly counts: Readonly<Record<string, number>>;
+			  })
+			| undefined,
+	): Promise<WorkProgressResult> {
+		const empty = { turnStartedAt: null, toolInFlight: null, assistantTexts: [], toolCalls: [] } as const;
+		const existing = this.#job(name);
+		const admission = !existing || existing.attempts.length === 0 ? this.#admissions.get(name) : undefined;
+		if (admission)
+			return {
+				name,
+				jobId: laneJobIdentity(name).jobId,
+				state: admission.failedAt === undefined ? "admitting" : "admission_failed",
+				sessionId: "",
+				lastActivityAt: null,
+				attempt: null,
+				transcript: { status: "unavailable", reason: "no_session" },
+				...empty,
+			};
+		const job = existing ?? this.#job(name, true)!;
+		const key = workSessionKey(name);
+		const attempt = job.attempts.at(-1);
+		// A retired lane has no binding, but its last attempt's transcript still tells how it went.
+		const sessionId = this.#db.bindings.getSessionRecord(key)?.sessionId || attempt?.sessionId || "";
+		const snapshot = {
+			name,
+			jobId: job.jobId,
+			state: job.state,
+			sessionId,
+			lastActivityAt: this.#db.bindings.workLaneRows().find((row) => row.origin_key === key)?.last_activity_at ?? null,
+			attempt: attempt
+				? {
+						opRef: attempt.opRef,
+						startedAt: attempt.startedAt,
+						...(attempt.endedAt ? { endedAt: attempt.endedAt } : {}),
+						...(attempt.endState ? { endState: attempt.endState } : {}),
+					}
+				: null,
+		};
+		if (!sessionId) return { ...snapshot, transcript: { status: "unavailable", reason: "no_session" }, ...empty };
+		// The transcript lives under the broker authority's agent dir, the same one failed-turn evidence reads.
+		const path = await locateSavedTranscript(this.#db.bindings.authority?.canonicalAgentDir, sessionId);
+		if (path === undefined)
+			return { ...snapshot, transcript: { status: "unavailable", reason: "not_found" }, ...empty };
+		let tail: Awaited<ReturnType<typeof readTranscriptTail>>;
+		try {
+			tail = await readTranscriptTail(path, { limit, redact, ...(redactFields ? { redactFields } : {}) });
+		} catch {
+			return { ...snapshot, transcript: { status: "unavailable", reason: "unreadable" }, ...empty };
+		}
+		// `attempt.endedAt` is the gateway observation, not broker-confirmed
+		// termination: an attempt that ended without a terminal receipt may still
+		// have an operation running on the broker. Without making a broker call,
+		// expose that uncertainty instead of labeling the call settled.
+		const ended = attempt !== undefined && attempt.endedAt !== undefined;
+		const confirmed = ended && attempt.endState !== undefined && !UNPROVEN_ATTEMPT_END_STATES.has(attempt.endState);
+		const settled = attempt === undefined || confirmed;
+		const unconfirmed = ended && !confirmed;
+		return {
+			...snapshot,
+			transcript: {
+				status: "ok",
+				bytes: tail.bytes,
+				scannedBytes: tail.scannedBytes,
+				complete: tail.complete,
+				skippedRows: tail.skippedRows,
+			},
+			turnStartedAt: tail.turnStartedAt,
+			toolInFlight: settled
+				? null
+				: tail.toolInFlight && unconfirmed
+					? { ...tail.toolInFlight, status: "unknown" }
+					: tail.toolInFlight,
+			assistantTexts: tail.assistantTexts,
+			toolCalls: settled
+				? tail.toolCalls.map((call) => (call.status === "running" ? { ...call, status: "no_result" } : call))
+				: unconfirmed
+					? tail.toolCalls.map((call) => (call.status === "running" ? { ...call, status: "unknown" } : call))
+					: tail.toolCalls,
+		};
+	}
+	/**
 	 * Standing operator directives (#604). They are stored durably, prepended to
 	 * every later attempt of a matching lane, and steered into matching lanes that
 	 * are running when one is added, so a mid-conversation prohibition reaches
@@ -4342,6 +4475,16 @@ export class WorkLaneManager {
 					classification: progressed ? "progressed" : endState === "completed" ? "held" : "stalled",
 				});
 			}
+			// A new checks cycle needs observed HEAD movement past admission (not proof of authorship),
+			// and only binds a PR whose head is that same commit.
+			const headSha = facts?.headSha;
+			const laneHead =
+				headSha !== undefined &&
+				(job.baselineSha !== undefined
+					? headSha !== job.baselineSha
+					: job.checkpoints.some((checkpoint) => checkpoint.sha === headSha));
+			const laneChecks = laneHead && facts?.checkStatus?.headSha === headSha ? facts.checkStatus : undefined;
+			const continuesChecksCycle = job.awaitingChecks !== undefined;
 			if (endState === "completed") {
 				const checks = facts?.checkStatus;
 				const previousCycle = job.awaitingChecks;
@@ -4352,20 +4495,22 @@ export class WorkLaneManager {
 						prNumber: previousCycle.prNumber ?? (facts?.pushed !== false ? (checks?.prNumber ?? null) : null),
 						headSha: facts?.pushed === true && facts.headSha !== undefined ? facts.headSha : previousCycle.headSha,
 					});
-				} else if (facts?.headSha && checks) {
+				} else if (laneChecks !== undefined && headSha !== undefined) {
 					job = transitionToAwaitingChecks({
 						record: job,
 						at,
-						prNumber: checks.prNumber,
-						headSha: facts.headSha,
+						prNumber: laneChecks.prNumber,
+						headSha,
 					});
 				} else if (
+					laneHead &&
 					facts?.headSha &&
 					facts.branch &&
 					facts.branch !== "HEAD" &&
 					facts.pushed !== false &&
 					!facts.noCheckRepository &&
-					checks === undefined &&
+					// No PR lookup yet, or one that still shows another head: poll for this head's PR.
+					(checks === undefined || (checks !== null && checks.headSha !== facts.headSha)) &&
 					this.#options.checkStatusClient
 				) {
 					job = transitionToAwaitingChecks({ record: job, at, prNumber: null, headSha: facts.headSha });
@@ -4381,13 +4526,19 @@ export class WorkLaneManager {
 			}
 			if (job.state !== "awaiting_checks") job = clearAwaitingChecks(job);
 
+			// Report a PR snapshot only for an existing cycle or for this lane's own head.
+			const reportFacts =
+				facts?.checkStatus && !continuesChecksCycle && laneChecks === undefined
+					? { ...facts, checkStatus: undefined }
+					: facts;
+
 			const text = reportText(
 				name,
 				endState,
 				reason,
 				runtime.opRef,
 				output,
-				facts,
+				reportFacts,
 				runtime.terminal?.status,
 				false,
 				runtime.terminal?.refusalCode,
@@ -4539,7 +4690,7 @@ export class WorkLaneManager {
 		const observed = this.#job(name);
 		const cycle = observed?.awaitingChecks;
 		if (observed?.state !== "awaiting_checks" || !cycle) return;
-		const facts = await collectRepoFacts(
+		const observedFacts = await collectRepoFacts(
 			observed.lane.worktreePath,
 			this.#gitTimeouts(),
 			client,
@@ -4547,6 +4698,11 @@ export class WorkLaneManager {
 			cycle.headSha,
 			cycle.prNumber ?? undefined,
 		);
+		// An unbound cycle waits for a PR at its own head; a snapshot of another head is not that PR.
+		const facts =
+			cycle.prNumber === null && observedFacts?.checkStatus && observedFacts.checkStatus.headSha !== cycle.headSha
+				? { ...observedFacts, checkStatus: null }
+				: observedFacts;
 		const effects = await this.#port.runExclusive(workSessionKey(name), async () => {
 			if (this.#stopped) return undefined;
 			let job = this.#job(name);
@@ -5639,6 +5795,28 @@ function parseName(params: unknown): string {
 	const name = (params as { name?: unknown } | null)?.name;
 	if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) invalid("name");
 	return name;
+}
+function parseProgressParams(params: unknown): { name: string; limit: number } {
+	if (!params || typeof params !== "object" || Array.isArray(params)) invalid("params");
+	// Socket access and callerSessionId do not distinguish a persona from an
+	// operator. Keep only the verifier on the gateway (and in its children).
+	const verifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	const { operatorToken } = params as { operatorToken?: unknown };
+	if (
+		!verifier ||
+		!/^[a-f0-9]{64}$/i.test(verifier) ||
+		typeof operatorToken !== "string" ||
+		!/^[a-f0-9]{64}$/i.test(operatorToken) ||
+		!timingSafeEqual(createHash("sha256").update(operatorToken).digest(), Buffer.from(verifier, "hex"))
+	)
+		throw new ProtocolError("unauthorized", "work.progress requires a valid operator token");
+	for (const field of Object.keys(params))
+		if (field !== "name" && field !== "limit" && field !== "operatorToken") invalid(field);
+	const name = parseName(params);
+	const { limit = WORK_PROGRESS_DEFAULT_LIMIT } = params as { limit?: unknown };
+	if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > WORK_PROGRESS_MAX_LIMIT)
+		invalid("limit");
+	return { name, limit };
 }
 
 function laneReportClaimHash(reportId: string, claimSeq: number): string {

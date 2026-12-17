@@ -26,6 +26,7 @@ import {
 	type GjcServiceTier,
 	type SessionHostConfig,
 } from "../config";
+import { LocalizationResolver, type SupportedLocale } from "../server/localization";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
 	editedOriginalId,
@@ -118,8 +119,6 @@ const STATUS_RECHECK_MAX_MS = 5_000;
  */
 const TERMINAL_TEXT_RECOVERY_WINDOW_MS = 60_000;
 const TERMINAL_TEXT_RECOVERY_MAX_ATTEMPTS = 12;
-const TERMINAL_TEXT_UNRECOVERABLE_NOTICE =
-	"[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.";
 const HOST_TERMINATION_RECHECK_MS = 1_000;
 /**
  * A transcript row is judged against the turn's dispatch floor with this much
@@ -1024,14 +1023,10 @@ export interface PersonaBindHoldInput {
 export const UNRESOLVED_HOLD_ESCALATED = "unresolved_hold_escalated";
 /** How often a parked dead retired hold is still probed for a late terminal, instead of every sweep. */
 export const RETIRED_HOLD_PARKED_PROBE_MS = 60 * 60_000;
-const UNRESOLVED_HOLD_NOTICE =
-	"[turn held] I could not confirm whether my answer to an earlier message finished, so I will not run it again. Newer messages continue in a fresh session; if that earlier answer still arrives, it will be posted here.";
 
 export const AGENT_RUN_GRACE_MS = 120_000;
 export const AGENT_RUN_MAX_MS = 6 * 60 * 60_000;
 const AGENT_RUN_NOTICE_DELAY_MS = 3_000;
-const AGENT_RUN_NOTICE =
-	"[Gateway notice] The runtime started one or more runs on its own (background job / subagent results) since your last reply that reached this conversation. Text you wrote in those runs was NOT delivered, except replies you gave to user messages. If anything the user should see is still undelivered, send it now in full; otherwise reply [SILENT].";
 
 type AgentRunObserver = {
 	readonly sessionId: string;
@@ -1166,6 +1161,8 @@ export interface PersonaSessionManagerOptions {
 			payload: { method: string; payload: unknown };
 		};
 	}) => void | Promise<void>;
+	/** Default locale for gateway system notices. */
+	readonly defaultLocale?: SupportedLocale;
 	readonly log?: (line: string, level?: LogLevel) => void;
 }
 
@@ -1212,6 +1209,7 @@ export class PersonaSessionManager {
 	readonly #onRestartDrainCancelled: PersonaSessionManagerOptions["onRestartDrainCancelled"];
 	readonly #onRestartDrainTransferred: PersonaSessionManagerOptions["onRestartDrainTransferred"];
 	readonly #log: (line: string, level?: LogLevel) => void;
+	readonly #localizationResolver: LocalizationResolver;
 	readonly #actors = new Map<string, OriginActor>();
 	/** Host slots claimed by bind attempts that have not yet become live actors. */
 	readonly #hostAdmissionReservations = new Map<OriginActor, "free" | "replacement">();
@@ -1224,6 +1222,7 @@ export class PersonaSessionManager {
 	#retiredHoldAbandonMs: number;
 	#draining = false;
 	#restartDrainId: string | undefined;
+	#restartDrainDrained = false;
 	#stopped = false;
 
 	constructor(options: PersonaSessionManagerOptions) {
@@ -1279,6 +1278,7 @@ export class PersonaSessionManager {
 		this.#onRestartDrainStarted = options.onRestartDrainStarted;
 		this.#onRestartDrainCancelled = options.onRestartDrainCancelled;
 		this.#onRestartDrainTransferred = options.onRestartDrainTransferred;
+		this.#localizationResolver = new LocalizationResolver(options.defaultLocale ?? "en");
 	}
 
 	#observeRestartDrain(event: string, notify: () => void): void {
@@ -1329,6 +1329,11 @@ export class PersonaSessionManager {
 
 	get restartDrainId(): string | undefined {
 		return this.#restartDrainId;
+	}
+
+	/** True once the current restart drain completed its active-turn wait. */
+	get restartDrainDrained(): boolean {
+		return this.#restartDrainId !== undefined && this.#restartDrainDrained;
 	}
 
 	get onReverseRequest(): PersonaSessionManagerOptions["onReverseRequest"] {
@@ -1852,6 +1857,7 @@ export class PersonaSessionManager {
 			throw new Error(`restart drain already owned by ${this.#restartDrainId}`);
 		const firstEntry = this.#restartDrainId === undefined;
 		this.#restartDrainId = restartId;
+		this.#restartDrainDrained = false;
 		const deadline = Date.now() + waitMs;
 		this.#lastDrainBlockers = [];
 		this.#log(`persona_restart_drain_started id=${restartId} waitMs=${waitMs}`);
@@ -1879,6 +1885,7 @@ export class PersonaSessionManager {
 			}
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
 			if (unsettled !== timedOut && !unsettled.some(Boolean)) {
+				this.#restartDrainDrained = true;
 				this.#log(`persona_restart_drain_ready id=${restartId}`);
 				return "drained";
 			}
@@ -1898,6 +1905,7 @@ export class PersonaSessionManager {
 	async cancelRestartDrain(restartId: string): Promise<boolean> {
 		if (this.#restartDrainId !== restartId) return false;
 		this.#restartDrainId = undefined;
+		this.#restartDrainDrained = false;
 		this.#log(`persona_restart_drain_cancelled id=${restartId}`);
 		this.#observeRestartDrain("cancel", () => this.#onRestartDrainCancelled?.(restartId));
 		for (const actor of this.#actors.values())
@@ -1914,6 +1922,7 @@ export class PersonaSessionManager {
 		if (!/^[A-Za-z0-9_-]{1,128}$/.test(nextRestartId)) throw new Error("invalid restart id");
 		if (this.#restartDrainId !== restartId) return false;
 		this.#restartDrainId = nextRestartId;
+		this.#restartDrainDrained = false;
 		this.#log(`persona_restart_drain_transferred from=${restartId} to=${nextRestartId}`);
 		this.#observeRestartDrain("transfer", () => this.#onRestartDrainTransferred?.(restartId, nextRestartId));
 		return true;
@@ -2055,6 +2064,39 @@ export class PersonaSessionManager {
 			this.#log(`escalation_notice_confirm_failed origin=${originKey} detail=${safeDiagnostic(error)}`, "error");
 			return "unconfirmed";
 		}
+	}
+
+	/** Render a localized system notice based on the trigger's detected language or provided message text. */
+	renderLocalizedNotice(
+		messageId: string,
+		vars?: Record<string, string>,
+		trigger?: InboundMessageRow,
+		originKey = trigger?.origin_key,
+	): string {
+		try {
+			// A report or bot prompt can be in a different language from the conversation.
+			const humanTrigger =
+				trigger?.source === "platform" &&
+				(!trigger.engagement_json || !JSON.parse(trigger.engagement_json)?.authorIsBot);
+			const lastHumanMessage = humanTrigger
+				? trigger.body
+				: originKey && this.database.inbox.latestHumanBody(originKey);
+			return this.#localizationResolver.render(messageId, vars, lastHumanMessage);
+		} catch (error) {
+			this.#log(`localized_notice_render_failed messageId=${messageId} detail=${safeDiagnostic(error)}`, "error");
+			// Fall back to the live configured locale.
+			return this.#localizationResolver.render(messageId, vars);
+		}
+	}
+
+	/** Update the default locale when config reloads. */
+	setDefaultLocale(locale: SupportedLocale): void {
+		this.#localizationResolver.setDefaultLocale(locale);
+	}
+
+	/** Get the localization resolver for rendering localized notices outside persona sessions. */
+	get localizationResolver(): LocalizationResolver {
+		return this.#localizationResolver;
 	}
 
 	/** False when the notice hook failed; a durable notice intent is then retried. */
@@ -2334,11 +2376,16 @@ class OriginActor {
 		this.#hostHeldSince ??= this.#manager.now();
 		if (this.#lastBindHoldReason !== "host_capacity") {
 			this.#lastBindHoldReason = "host_capacity";
+			const notice = this.#manager.renderLocalizedNotice(
+				"turn.held.capacity",
+				{ live: String(live), max: String(max) },
+				trigger,
+			);
 			await this.#manager.emitBindHold({
 				originKey: this.originKey,
 				trigger,
 				reason: "host_capacity",
-				notice: `[turn held] session hosts at capacity (${live}/${max} busy). Starting as soon as one frees.`,
+				notice,
 				verdict: undefined,
 			});
 		}
@@ -3155,11 +3202,12 @@ class OriginActor {
 				continue;
 			}
 			this.#linkEscalationNotice(trigger);
+			const notice = this.#manager.renderLocalizedNotice("turn.held.unresolved", undefined, trigger);
 			const delivered = await this.#manager.emitBindHold({
 				originKey: this.originKey,
 				trigger,
 				reason: UNRESOLVED_HOLD_ESCALATED,
-				notice: UNRESOLVED_HOLD_NOTICE,
+				notice,
 				verdict: undefined,
 			});
 			if (delivered) database.core.metaDelete(key);
@@ -4507,7 +4555,36 @@ class OriginActor {
 				);
 				if (hold.reason !== this.#lastBindHoldReason) {
 					this.#lastBindHoldReason = hold.reason;
-					await this.#manager.emitBindHold({ originKey: this.originKey, trigger, ...hold, verdict });
+					// Render localized notice based on the broker hold reason
+					let messageId: string;
+					let vars: Record<string, string> = {};
+					if (hold.reason === "broker_wedged" && verdict?.state === "wedged") {
+						messageId = "turn.held.broker_wedged";
+						vars = {
+							since: new Date(verdict.heartbeatAt).toISOString(),
+							why:
+								verdict.reason === "pid_dead"
+									? `daemon pid ${verdict.pid} is dead`
+									: `daemon pid ${verdict.pid} stopped heartbeating`,
+							failures: `${this.#sameDetailBindFailures} consecutive bind failures: ${detail}`,
+							exitDetails: hold.brokerExitReason ? ` (broker exit: ${hold.brokerExitReason})` : "",
+						};
+					} else if (hold.reason === "broker_discovery_absent") {
+						messageId = "turn.held.broker_discovery_absent";
+						vars = {
+							failures: `${this.#sameDetailBindFailures} consecutive bind failures: ${detail}`,
+							exitDetails: hold.brokerExitReason ? ` (broker exit: ${hold.brokerExitReason})` : "",
+						};
+					} else {
+						messageId = "turn.held.sdk_unavailable";
+						vars = {
+							verdict: verdict ? "is live" : "liveness unknown",
+							failures: `${this.#sameDetailBindFailures} consecutive bind failures: ${detail}`,
+							exitDetails: hold.brokerExitReason ? ` (broker exit: ${hold.brokerExitReason})` : "",
+						};
+					}
+					const notice = this.#manager.renderLocalizedNotice(messageId, vars, trigger);
+					await this.#manager.emitBindHold({ originKey: this.originKey, trigger, ...hold, notice, verdict });
 				}
 			}
 		}
@@ -4984,13 +5061,18 @@ class OriginActor {
 		const origin = this.#manager.database.bindings.getOriginByKey(this.originKey);
 		if (!origin) throw new Error("agent run notice has no bound origin");
 		const messageId = `agent-run/${observer.sessionId}/${observer.batchId}`;
+		const localizedNotice = this.#manager.localizationResolver.render(
+			"notice.agent_run",
+			undefined,
+			this.#manager.database.inbox.latestHumanBody(this.originKey),
+		);
 		const coalesced = this.#manager.database.transaction((tx) => {
 			if (this.#manager.database.inbox.hasPendingAgentRunNotice(this.originKey)) return true;
 			const enqueued = this.#manager.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: this.originKey,
 				originRefJson: JSON.stringify(origin),
-				body: AGENT_RUN_NOTICE,
+				body: localizedNotice,
 				source: "lane_report",
 				receivedAt: new Date(this.#manager.now()).toISOString(),
 			});
@@ -5957,7 +6039,13 @@ class OriginActor {
 					);
 					// The operation completed, so silence is not a valid answer: settle its
 					// trigger with one notice instead of holding the turn forever.
-					text = TERMINAL_TEXT_UNRECOVERABLE_NOTICE;
+					const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+					text = this.#manager.renderLocalizedNotice(
+						"turn.completed.text_unrecoverable",
+						undefined,
+						triggerRow ?? undefined,
+						this.originKey,
+					);
 				}
 				if (bound.lifecycle.onTerminal) {
 					// A recovered callback may still be awaiting files or handoffs. Never
