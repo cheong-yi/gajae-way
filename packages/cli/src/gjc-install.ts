@@ -150,9 +150,13 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+const ASIDE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// The suffix must be exactly the UUID the replacement wrote, so 0.23.0 never
+// claims the aside of a dashed version such as 0.23.0-rc.1.
 function isOwnReplacingAside(name: string, version: string): boolean {
 	const prefix = `.replacing-${version}-`;
-	return name.startsWith(prefix) && name.length > prefix.length;
+	return name.startsWith(prefix) && ASIDE_UUID.test(name.slice(prefix.length));
 }
 
 /**

@@ -611,6 +611,26 @@ test("reclaim leaves a legacy unversioned aside untouched", async () => {
 	}
 });
 
+test("reclaim does not claim the aside of a version that 0.23.0 prefixes", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const layout = homeLayout(directory);
+		const rcAside = join(layout.gjcPrefix, ".replacing-0.23.0-rc.1-55555555-5555-5555-5555-555555555555");
+		await mkdir(rcAside, { recursive: true });
+		await writeFile(join(rcAside, "marker"), "rc");
+		// gjc/0.23.0 is missing: the rc aside must not be renamed onto it.
+		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		expect(await readFile(join(rcAside, "marker"), "utf8")).toBe("rc");
+		await expect(access(join(layout.gjcPrefix, "0.23.0", "marker"))).rejects.toThrow();
+		// gjc/0.23.0 now carries the current receipt: the rc aside must not be deleted.
+		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		expect(await readFile(join(rcAside, "marker"), "utf8")).toBe("rc");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a failed reinstall of a stale pin keeps the old prefix in place", async () => {
 	const directory = await home();
 	try {
