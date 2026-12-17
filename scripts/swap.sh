@@ -127,7 +127,7 @@ health() {
 		out=$(nex "$CLI" status 2>&1)
 		rc=$?
 		ready=$(jq -r '.readiness.ready' <<<"$out" 2>/dev/null)
-		S=$(jq -c '{ready:.readiness.ready,schemaVersion,clients:[.clients[]?.name]}' <<<"$out" 2>/dev/null)
+		S=$(jq -c '{ready:.readiness.ready,schemaVersion,forkSchemaVersion,clients:[.clients[]?.name]}' <<<"$out" 2>/dev/null)
 		((ok)) && ((rc == 0)) && [[ $ready == true ]] && return 0
 		((SECONDS >= deadline)) && return 1
 		sleep 2

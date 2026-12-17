@@ -15,6 +15,7 @@ export interface CensusAuthorityCounts {
 
 export interface CensusReport {
 	readonly schemaVersion: number;
+	readonly forkSchemaVersion: number;
 	readonly authority: BrokerAuthority | null;
 	readonly authorityCounts: CensusAuthorityCounts;
 	readonly tableCounts: Readonly<Record<string, number>>;
@@ -125,6 +126,7 @@ export async function runCensus(config: GatewayConfig): Promise<CensusReport> {
 
 			const report: CensusReport = {
 				schemaVersion: database.schemaVersion,
+				forkSchemaVersion: database.forkSchemaVersion,
 				authority: authorityCounts.authority,
 				authorityCounts,
 				tableCounts: database.core.tableRowCounts(),

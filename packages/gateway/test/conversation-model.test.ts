@@ -102,7 +102,9 @@ describe("conversation model override", () => {
 		const reopened = await Store.open(path);
 		expect(reopened.bindings.modelGet("discord:c1")?.selection).toEqual({ preset: "lunamaxxing-local" });
 		const raw = new Database(path);
-		const row = raw.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations").get();
+		const row = raw
+			.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations WHERE version < 1000")
+			.get();
 		expect(row?.v).toBe(LATEST_SCHEMA_VERSION);
 		raw.close();
 		reopened.close();

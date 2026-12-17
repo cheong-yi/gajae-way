@@ -20,6 +20,11 @@ import { homeLayout, LeaseHeldError } from "@gajae-gateway/home";
 import { gatewayHome } from "../config";
 import { withGatewayLease } from "../offline";
 import { StoreCore } from "../store/core";
+import {
+	describeAmbiguousSchemaHistory,
+	FORK_LATEST_SCHEMA_VERSION,
+	type SchemaHistory,
+} from "../store/fork-migrations";
 import { LATEST_SCHEMA_VERSION } from "../store/migrations";
 
 type RestorePhase = "preserving" | "preserved" | "installed";
@@ -208,6 +213,14 @@ async function updateJournal(
 	return updated;
 }
 
+function schemaHistoryRefusal(history: SchemaHistory): string | undefined {
+	if (history.kind === "ambiguous") return `ambiguous_schema ${describeAmbiguousSchemaHistory(history)}`;
+	const upstreamVersion = history.kind === "legacy" ? history.legacyEffectiveUpstreamVersion : history.upstreamVersion;
+	if (upstreamVersion > LATEST_SCHEMA_VERSION) return `newer_schema version=${upstreamVersion}`;
+	if (history.forkVersion > FORK_LATEST_SCHEMA_VERSION) return `newer_schema fork_version=${history.forkVersion}`;
+	return undefined;
+}
+
 async function checkBackup(
 	path: string,
 	liveDb: string,
@@ -236,8 +249,8 @@ async function checkBackup(
 	try {
 		const detail = db.integrityCheckDetail();
 		if (detail !== "ok") throw new RestoreRefusedError(`backup_integrity_check_failed detail=${detail}`);
-		if (db.schemaVersion > LATEST_SCHEMA_VERSION)
-			throw new RestoreRefusedError(`backup_newer_schema version=${db.schemaVersion}`);
+		const refusal = schemaHistoryRefusal(db.schemaHistory);
+		if (refusal !== undefined) throw new RestoreRefusedError(`backup_${refusal}`);
 	} finally {
 		db.close();
 	}
@@ -468,9 +481,12 @@ async function postCheck(
 	try {
 		const detail = database.integrityCheckDetail();
 		if (detail !== "ok") throw new RestoreUnrecoverableError(`restore_post_check_integrity_failed detail=${detail}`);
-		if (database.schemaVersion > LATEST_SCHEMA_VERSION)
-			throw new RestoreUnrecoverableError(`restore_post_check_newer_schema version=${database.schemaVersion}`);
-		console.log(`restore_post_check schema=${database.schemaVersion}`);
+		const history = database.schemaHistory;
+		const refusal = schemaHistoryRefusal(history);
+		if (refusal !== undefined) throw new RestoreUnrecoverableError(`restore_post_check_${refusal}`);
+		console.log(
+			`restore_post_check schema=${database.schemaVersion} fork=${database.forkSchemaVersion} history=${history.kind}`,
+		);
 	} finally {
 		database.close();
 	}

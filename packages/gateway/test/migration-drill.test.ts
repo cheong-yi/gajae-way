@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MonitorRegistry } from "../src/monitors/registry";
-import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
+import { runRestore } from "../src/ops/restore";
+import { FORK_LATEST_SCHEMA_VERSION, LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
 function dropFirstmateApprovalSchema(database: Database): void {
 	// Drop dependent receipts before attribution; SQLite also removes each table's immutable triggers.
@@ -49,9 +50,25 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 
 		const persisted = new Database(path, { readonly: true });
 		try {
-			// Old binaries read this same maximum before allowing any migrations or work.
-			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 51 });
-			expect(persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 46").get()).toEqual({
+			// Old binaries read the raw maximum before allowing any migrations or work; fork rows move it past 1000.
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+				version: FORK_LATEST_SCHEMA_VERSION,
+			});
+			expect(
+				persisted.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+			).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
+			expect(
+				persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?").get(LATEST_SCHEMA_VERSION),
+			).toEqual({
+				count: 1,
+			});
+			expect(
+				persisted
+					.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?")
+					.get(FORK_LATEST_SCHEMA_VERSION),
+			).toEqual({
 				count: 1,
 			});
 		} finally {
@@ -640,18 +657,12 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 	}
 });
 
-test("FirstMate is one migration at schema 47 after the upstream schema 46", async () => {
+test("FirstMate is one fork migration at schema 1001 after upstream's steps", async () => {
 	const source = await Bun.file(new URL("../src/store/migrations.ts", import.meta.url)).text();
-	const marker = "if (current " + String.fromCharCode(60) + " 46)";
-	const start = source.indexOf(marker);
-	expect(LATEST_SCHEMA_VERSION).toBe(51);
-	expect(source.slice(0, start)).toContain("session.close_if_idle");
-	expect(start).toBeGreaterThan(0);
-	const nextMarker = "if (current " + String.fromCharCode(60);
-	const next = source.indexOf(nextMarker, start + marker.length);
-	const body = next === -1 ? source.slice(start) : source.slice(start, next);
-	expect(source.slice(0, start)).not.toContain("firstmate_");
-	expect(source.slice(start + body.length)).not.toContain("firstmate_");
+	const forkSource = await Bun.file(new URL("../src/store/fork-migrations.ts", import.meta.url)).text();
+	expect(LATEST_SCHEMA_VERSION).toBe(48);
+	expect(FORK_LATEST_SCHEMA_VERSION).toBe(1005);
+	expect(source).not.toContain("firstmate_");
 	for (const table of [
 		"firstmate_assignments",
 		"firstmate_attempts",
@@ -660,33 +671,18 @@ test("FirstMate is one migration at schema 47 after the upstream schema 46", asy
 		"firstmate_release_intents",
 		"firstmate_release_receipts",
 	])
-		expect(body).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
+		expect(forkSource).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-firstmate-one-migration-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const latest = await Store.open(path);
+		expect(latest.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(latest.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
 		latest.close();
-		const rewound = new Database(path);
-		rewound.exec(`
-			DROP TABLE firstmate_release_receipts;
-			DROP TABLE firstmate_release_intents;
-			DROP TABLE firstmate_approvals;
-			DROP TABLE firstmate_attempts;
-			DROP TABLE firstmate_abandonments;
-			DROP TABLE firstmate_assignments;
-			DELETE FROM schema_migrations WHERE version > 45;
-		`);
-		expect(rewound.query<{ n: number }, []>("SELECT MAX(version) AS n FROM schema_migrations").get()?.n).toBe(45);
-		rewound.close();
-
-		const upgraded = await Store.open(path);
-		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		const added = after
-			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version > 45 AND version < 48")
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 1001")
 			.all();
-		expect(added).toEqual([{ version: 46 }, { version: 47 }]);
 		const tables = after
 			.query<{ name: string }, []>(
 				"SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'firstmate_%' ORDER BY name",
@@ -694,6 +690,7 @@ test("FirstMate is one migration at schema 47 after the upstream schema 46", asy
 			.all()
 			.map((row) => row.name);
 		after.close();
+		expect(added).toEqual([{ version: 1001 }]);
 		expect(tables).toEqual([
 			"firstmate_abandonments",
 			"firstmate_approvals",
@@ -707,7 +704,7 @@ test("FirstMate is one migration at schema 47 after the upstream schema 46", asy
 	}
 });
 
-test("schema 48 adds images_json when migration 42 was recorded without it", async () => {
+test("fork schema 1002 adds images_json when migration 42 was recorded without it", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-images-json-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -719,6 +716,7 @@ test("schema 48 adds images_json when migration 42 was recorded without it", asy
 
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(upgraded.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
 		upgraded.close();
 
 		const after = new Database(path, { readonly: true });
@@ -726,18 +724,18 @@ test("schema 48 adds images_json when migration 42 was recorded without it", asy
 			.query<{ name: string }, []>("PRAGMA table_info(inbound_messages)")
 			.all()
 			.map((column) => column.name);
-		const added = after
-			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 48")
+		const recorded = after
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 1002")
 			.all();
 		after.close();
 		expect(columns).toContain("images_json");
-		expect(added).toEqual([{ version: 48 }]);
+		expect(recorded).toEqual([{ version: 1002 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
 });
 
-test("schema 49 rebuilds broker_operations when recorded schema 43 lacks session.close_if_idle", async () => {
+test("fork schema 1003 rebuilds broker_operations when recorded schema 43 lacks session.close_if_idle", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-close-if-idle-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -781,23 +779,25 @@ test("schema 49 rebuilds broker_operations when recorded schema 43 lacks session
 		const sql = String(
 			after.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE name = 'broker_operations'").get()?.sql,
 		);
-		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 49").all();
+		const heal = after
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 1003")
+			.all();
 		after.close();
 		expect(sql).toContain("session.close_if_idle");
-		expect(heal).toEqual([{ version: 49 }]);
+		expect(heal).toEqual([{ version: 1003 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
 });
 
-test("schema 50 adds source_op_ref and fills it only for an attempt's own report", async () => {
+test("fork schema 1004 adds source_op_ref and fills it only for an attempt's own report", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-report-source-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const current = await Store.open(path);
 		current.close();
 		const raw = new Database(path);
-		raw.exec("ALTER TABLE lane_reports DROP COLUMN source_op_ref; DELETE FROM schema_migrations WHERE version = 50");
+		raw.exec("ALTER TABLE lane_reports DROP COLUMN source_op_ref; DELETE FROM schema_migrations WHERE version = 1004");
 		const report = (id: string, ref: string) =>
 			raw.run(
 				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_seq, created_at, updated_at) VALUES (?, 'parent', 'child', ?, 'body', NULL, 'pending', 0, ?, ?)",
@@ -831,19 +831,21 @@ test("schema 50 adds source_op_ref and fills it only for an attempt's own report
 				"SELECT child_op_ref, source_op_ref FROM lane_reports ORDER BY report_id",
 			)
 			.all();
-		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 50").all();
+		const heal = after
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 1004")
+			.all();
 		after.close();
 		expect(rows).toEqual([
 			{ child_op_ref: "gw-own-attempt", source_op_ref: "gw-own-attempt" },
 			{ child_op_ref: "checks-child-event", source_op_ref: null },
 		]);
-		expect(heal).toEqual([{ version: 50 }]);
+		expect(heal).toEqual([{ version: 1004 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
 });
 
-test("schema 51 heals a database that recorded the fork's old schema 44 and 45 without upstream's objects", async () => {
+test("fork schema 1005 heals a database that recorded the fork's old schema 44 and 45 without upstream's objects", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-upstream-objects-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -884,7 +886,7 @@ test("schema 51 heals a database that recorded the fork's old schema 44 and 45 w
 				SELECT message_id, origin_key, author_id, author_name, body, received_at, consumed_at FROM conversation_context;
 			DROP TABLE conversation_context;
 			ALTER TABLE conversation_context_old RENAME TO conversation_context;
-			DELETE FROM schema_migrations WHERE version = 51;
+			DELETE FROM schema_migrations WHERE version = 1005;
 		`);
 		legacy
 			.query(
@@ -915,14 +917,16 @@ test("schema 51 heals a database that recorded the fork's old schema 44 and 45 w
 				"SELECT context_row_id, message_id FROM conversation_context",
 			)
 			.all();
-		const heal = after.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 51").all();
+		const heal = after
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 1005")
+			.all();
 		after.close();
 		expect(jobs).toContain("'disposed'");
 		expect(journal).toContain("'lane_job_disposed'");
 		expect(keptJob).toEqual({ state: "done" });
 		expect(keptSeq?.seq).toBeGreaterThan(0);
 		expect(context).toEqual([{ context_row_id: 1, message_id: "m-1" }]);
-		expect(heal).toEqual([{ version: 51 }]);
+		expect(heal).toEqual([{ version: 1005 }]);
 		// The rebuilt journal still admits the disposition event upstream added.
 		const disposition = await Store.open(path);
 		try {
@@ -945,14 +949,13 @@ test("schema 51 heals a database that recorded the fork's old schema 44 and 45 w
 	}
 });
 
-test("a database that recorded schema 47 without the FirstMate tables gets them created once", async () => {
+test("a database that recorded fork schema 1001 without the FirstMate tables gets them created once", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-firstmate-gap-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const current = await Store.open(path);
 		current.close();
 		const legacy = new Database(path);
-		// A fork database recorded 47 (the images_json heal) without the FirstMate tables.
 		legacy.exec(`
 			DROP TABLE firstmate_release_receipts;
 			DROP TABLE firstmate_release_intents;
@@ -960,13 +963,13 @@ test("a database that recorded schema 47 without the FirstMate tables gets them 
 			DROP TABLE firstmate_attempts;
 			DROP TABLE firstmate_abandonments;
 			DROP TABLE firstmate_assignments;
-			DELETE FROM schema_migrations WHERE version > 47;
 		`);
 		legacy.close();
 
 		for (let reopen = 0; reopen < 2; reopen++) {
 			const upgraded = await Store.open(path);
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
 			upgraded.close();
 		}
 
@@ -979,7 +982,7 @@ test("a database that recorded schema 47 without the FirstMate tables gets them 
 			.map((row) => row.name);
 		const recorded = after
 			.query<{ version: number; count: number }, []>(
-				"SELECT version, COUNT(*) AS count FROM schema_migrations WHERE version = 47 GROUP BY version",
+				"SELECT version, COUNT(*) AS count FROM schema_migrations WHERE version = 1001 GROUP BY version",
 			)
 			.all();
 		const duplicates = after
@@ -996,77 +999,385 @@ test("a database that recorded schema 47 without the FirstMate tables gets them 
 			"firstmate_release_intents",
 			"firstmate_release_receipts",
 		]);
-		expect(recorded).toEqual([{ version: 47, count: 1 }]);
+		expect(recorded).toEqual([{ version: 1001, count: 1 }]);
 		expect(duplicates?.count).toBe(0);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
 });
 
-test("a fork database that recorded the old 46 through 50 ends at 51 with no duplicate rows and no data loss", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-fork-renumber-"));
+/** Rewinds a freshly migrated database to the fork's pre-1000 legacy 1-51 history: old fork objects, no upstream 47/48 objects. */
+function downgradeToLegacyForkHistory(path: string): Map<number, string> {
+	const raw = new Database(path);
+	try {
+		raw.exec(`
+			DROP TABLE monitor_delivery_facts;
+			DROP TABLE monitor_fact_reservations;
+			DROP TABLE monitor_delivered_facts;
+			ALTER TABLE monitors DROP COLUMN change_only_policy;
+			ALTER TABLE authored_outputs DROP COLUMN fact_key;
+			ALTER TABLE authored_outputs DROP COLUMN revision;
+			DELETE FROM schema_migrations WHERE version >= 47;
+		`);
+		const timestamps = new Map<number, string>();
+		for (const version of [47, 48, 49, 50, 51]) {
+			const appliedAt = `2026-12-0${version - 40}T00:00:00.000Z`;
+			raw.query("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(version, appliedAt);
+			timestamps.set(version, appliedAt);
+		}
+		return timestamps;
+	} finally {
+		raw.close();
+	}
+}
+
+function schemaMigrationSnapshot(path: string): { version: number; applied_at: string }[] {
+	const raw = new Database(path, { readonly: true });
+	try {
+		return raw
+			.query<{ version: number; applied_at: string }, []>(
+				"SELECT version, applied_at FROM schema_migrations ORDER BY version",
+			)
+			.all();
+	} finally {
+		raw.close();
+	}
+}
+
+test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and runs upstream 47/48", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-legacy-relabel-"));
 	const path = join(directory, "gateway.db");
 	try {
-		const current = await Store.open(path);
-		current.transaction((tx) =>
-			current.work.putLaneJob(tx, {
-				jobId: "job-renumber",
-				laneKey: "work/task/renumber",
-				state: "done",
-				lane: { branch: "lane/renumber", worktreePath: "/tmp/renumber" },
-				json: JSON.stringify({ jobId: "job-renumber" }),
-				createdAt: "2026-12-01T00:00:00.000Z",
-				updatedAt: "2026-12-01T00:00:00.000Z",
-			}),
-		);
-		current.close();
-		const legacy = new Database(path);
-		legacy.exec("DELETE FROM schema_migrations WHERE version = 51");
-		legacy.exec(
-			"INSERT INTO conversation_context (message_id, origin_key, body, received_at) VALUES ('m-renumber', 'loopback/loopback/one', 'kept', '2026-12-01T00:00:00.000Z')",
-		);
+		const initial = await Store.open(path);
+		initial.close();
+		const timestamps = downgradeToLegacyForkHistory(path);
+		const before = new Database(path, { readonly: true });
 		expect(
-			legacy.query<{ n: number }, []>("SELECT MAX(version) AS n FROM schema_migrations").get()?.n,
-		).toBe(50);
-		legacy.close();
+			before.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version = 47").get(),
+		).toEqual({
+			version: 47,
+		});
+		expect(before.query<{ n: number }, []>("SELECT MAX(version) AS n FROM schema_migrations").get()?.n).toBe(51);
+		before.close();
 
-		for (let reopen = 0; reopen < 2; reopen++) {
-			const upgraded = await Store.open(path);
-			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			upgraded.close();
-		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(upgraded.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
+		upgraded.close();
 
 		const after = new Database(path, { readonly: true });
-		const max = after.query<{ n: number }, []>("SELECT MAX(version) AS n FROM schema_migrations").get()?.n;
+		const forkRows = after
+			.query<{ version: number; applied_at: string }, []>(
+				"SELECT version, applied_at FROM schema_migrations WHERE version BETWEEN 1000 AND 1005 ORDER BY version",
+			)
+			.all();
+		const upstreamRows = after
+			.query<{ version: number }, []>(
+				"SELECT version FROM schema_migrations WHERE version BETWEEN 47 AND 51 ORDER BY version",
+			)
+			.all()
+			.map((row) => row.version);
 		const duplicates = after
 			.query<{ count: number }, []>(
 				"SELECT COUNT(*) AS count FROM (SELECT version FROM schema_migrations GROUP BY version HAVING COUNT(*) > 1)",
 			)
 			.get();
-		const latest = after
-			.query<{ version: number; count: number }, []>(
-				"SELECT version, COUNT(*) AS count FROM schema_migrations WHERE version BETWEEN 46 AND 51 GROUP BY version ORDER BY version",
+		const tables = new Set(
+			after
+				.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'")
+				.all()
+				.map((row) => row.name),
+		);
+		const monitorColumns = after
+			.query<{ name: string }, []>("PRAGMA table_info(monitors)")
+			.all()
+			.map((row) => row.name);
+		const outputColumns = after
+			.query<{ name: string }, []>("PRAGMA table_info(authored_outputs)")
+			.all()
+			.map((row) => row.name);
+		after.close();
+		expect(forkRows[0]?.version).toBe(1000);
+		for (let index = 0; index < 5; index++)
+			expect(forkRows[index + 1]).toEqual({
+				version: 1001 + index,
+				applied_at: timestamps.get(47 + index)!,
+			});
+		expect(upstreamRows).toEqual([47, 48]);
+		expect(duplicates?.count).toBe(0);
+		for (const table of ["monitor_delivered_facts", "monitor_fact_reservations", "monitor_delivery_facts"])
+			expect(tables.has(table)).toBe(true);
+		for (const table of [
+			"firstmate_assignments",
+			"firstmate_attempts",
+			"firstmate_abandonments",
+			"firstmate_approvals",
+			"firstmate_release_intents",
+			"firstmate_release_receipts",
+		])
+			expect(tables.has(table)).toBe(true);
+		expect(monitorColumns).toContain("change_only_policy");
+		expect(outputColumns).toContain("fact_key");
+		expect(outputColumns).toContain("revision");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a fresh database records upstream 1-48, base 1000 and fork 1001-1005 exactly once", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-fresh-fork-range-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(fresh.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
+		fresh.close();
+		const rows = schemaMigrationSnapshot(path);
+		expect(rows.map((row) => row.version)).toEqual([
+			...Array.from({ length: 48 }, (_, index) => index + 1),
+			1000,
+			1001,
+			1002,
+			1003,
+			1004,
+			1005,
+		]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a second start leaves the schema history and timestamps unchanged", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-second-start-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const first = await Store.open(path);
+		first.close();
+		const before = schemaMigrationSnapshot(path);
+		const second = await Store.open(path);
+		expect(second.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(second.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
+		second.close();
+		expect(schemaMigrationSnapshot(path)).toEqual(before);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a crash after the legacy relabel and before upstream 47 resumes without relabeling again", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-relabel-crash-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const timestamps = downgradeToLegacyForkHistory(path);
+		const raw = new Database(path);
+		raw.exec("UPDATE schema_migrations SET version = version + 954 WHERE version BETWEEN 47 AND 51");
+		raw.query("INSERT INTO schema_migrations(version, applied_at) VALUES (1000, ?)").run("2026-12-10T00:00:00.000Z");
+		raw.close();
+
+		const resumed = await Store.open(path);
+		expect(resumed.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(resumed.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
+		resumed.close();
+
+		const after = new Database(path, { readonly: true });
+		const base = after
+			.query<{ version: number; applied_at: string }, []>(
+				"SELECT version, applied_at FROM schema_migrations WHERE version = 1000",
+			)
+			.get();
+		const forkRows = after
+			.query<{ version: number; applied_at: string }, []>(
+				"SELECT version, applied_at FROM schema_migrations WHERE version BETWEEN 1001 AND 1005 ORDER BY version",
 			)
 			.all();
-		const job = after
-			.query<{ state: string }, []>("SELECT state FROM lane_jobs WHERE job_id = 'job-renumber'")
-			.get();
-		const context = after
-			.query<{ body: string }, []>("SELECT body FROM conversation_context WHERE message_id = 'm-renumber'")
+		const monitor = after
+			.query<{ name: string }, []>(
+				"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'monitor_delivered_facts'",
+			)
 			.get();
 		after.close();
-		expect(max).toBe(51);
-		expect(duplicates?.count).toBe(0);
-		expect(latest).toEqual([
-			{ version: 46, count: 1 },
-			{ version: 47, count: 1 },
-			{ version: 48, count: 1 },
-			{ version: 49, count: 1 },
-			{ version: 50, count: 1 },
-			{ version: 51, count: 1 },
+		expect(base).toEqual({ version: 1000, applied_at: "2026-12-10T00:00:00.000Z" });
+		expect(forkRows).toEqual(
+			[47, 48, 49, 50, 51].map((version) => ({ version: version + 954, applied_at: timestamps.get(version)! })),
+		);
+		expect(monitor).toEqual({ name: "monitor_delivered_facts" });
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a pure upstream 47/48 history is left intact and fork receipts start at 1001", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-pure-upstream-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const raw = new Database(path);
+		raw.exec(`
+			DELETE FROM schema_migrations WHERE version >= 1000;
+			DROP TABLE firstmate_release_receipts;
+			DROP TABLE firstmate_release_intents;
+			DROP TABLE firstmate_approvals;
+			DROP TABLE firstmate_attempts;
+			DROP TABLE firstmate_abandonments;
+			DROP TABLE firstmate_assignments;
+			UPDATE schema_migrations SET applied_at = '2026-11-07T00:00:00.000Z' WHERE version = 47;
+			UPDATE schema_migrations SET applied_at = '2026-11-08T00:00:00.000Z' WHERE version = 48;
+		`);
+		raw.close();
+
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(upgraded.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
+		upgraded.close();
+
+		const after = new Database(path, { readonly: true });
+		const upstreamRows = after
+			.query<{ version: number; applied_at: string }, []>(
+				"SELECT version, applied_at FROM schema_migrations WHERE version BETWEEN 47 AND 48 ORDER BY version",
+			)
+			.all();
+		const forkRows = after
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 1000 ORDER BY version")
+			.all()
+			.map((row) => row.version);
+		const firstmate = after
+			.query<{ name: string }, []>(
+				"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'firstmate_assignments'",
+			)
+			.get();
+		after.close();
+		expect(upstreamRows).toEqual([
+			{ version: 47, applied_at: "2026-11-07T00:00:00.000Z" },
+			{ version: 48, applied_at: "2026-11-08T00:00:00.000Z" },
 		]);
-		expect(job).toEqual({ state: "done" });
-		expect(context).toEqual({ body: "kept" });
+		expect(forkRows).toEqual([1000, 1001, 1002, 1003, 1004, 1005]);
+		expect(firstmate).toEqual({ name: "firstmate_assignments" });
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("ambiguous histories with rows in 47-51 and no fork receipts are refused before writing", async () => {
+	const shapes: readonly { name: string; mutate: (path: string) => void }[] = [
+		{
+			name: "partial-fork-with-upstream-objects",
+			mutate: (path) => {
+				const raw = new Database(path);
+				try {
+					raw.exec(
+						"DELETE FROM schema_migrations WHERE version >= 1000; DELETE FROM schema_migrations WHERE version = 48;",
+					);
+				} finally {
+					raw.close();
+				}
+			},
+		},
+		{
+			name: "legacy-rows-with-monitor-objects",
+			mutate: (path) => {
+				downgradeToLegacyForkHistory(path);
+				const mixed = new Database(path);
+				try {
+					mixed.exec("CREATE TABLE monitor_delivered_facts (monitor_id TEXT NOT NULL)");
+				} finally {
+					mixed.close();
+				}
+			},
+		},
+	];
+	for (const shape of shapes) {
+		const directory = await mkdtemp(join(tmpdir(), `gajaeway-drill-ambiguous-${shape.name}-`));
+		const path = join(directory, "gateway.db");
+		try {
+			const initial = await Store.open(path);
+			initial.close();
+			shape.mutate(path);
+			const before = schemaMigrationSnapshot(path);
+			await expect(Store.open(path)).rejects.toMatchObject({ code: "ambiguous_schema" });
+			expect(schemaMigrationSnapshot(path)).toEqual(before);
+			expect(before.some((row) => row.version >= 1000)).toBe(false);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	}
+});
+
+test("a newer fork schema ceiling is refused before any repair or relabel writes", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-newer-fork-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const raw = new Database(path);
+		raw.exec("ALTER TABLE inbound_messages DROP COLUMN images_json");
+		raw.query("INSERT INTO schema_migrations(version, applied_at) VALUES (1006, ?)").run("2026-12-12T00:00:00.000Z");
+		raw.close();
+		const before = schemaMigrationSnapshot(path);
+		await expect(Store.open(path)).rejects.toMatchObject({ code: "newer_schema" });
+		expect(schemaMigrationSnapshot(path)).toEqual(before);
+		const after = new Database(path, { readonly: true });
+		const columns = after
+			.query<{ name: string }, []>("PRAGMA table_info(inbound_messages)")
+			.all()
+			.map((row) => row.name);
+		after.close();
+		expect(columns).not.toContain("images_json");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a recognized legacy 51 backup stays restorable without mutating the backup", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-legacy-backup-"));
+	try {
+		const backupPath = join(directory, "legacy-51.db");
+		const source = await Store.open(backupPath);
+		source.close();
+		downgradeToLegacyForkHistory(backupPath);
+		const backupBytes = await readFile(backupPath);
+		const home = join(directory, "home");
+		await mkdir(home);
+		const live = await Store.open(join(home, "gateway.db"));
+		live.close();
+		const originalLog = console.log;
+		const originalError = console.error;
+		console.log = () => {};
+		console.error = () => {};
+		let code: number;
+		try {
+			code = await runRestore(backupPath, { home });
+		} finally {
+			console.log = originalLog;
+			console.error = originalError;
+		}
+		expect(code).toBe(0);
+		expect(await readFile(backupPath)).toEqual(backupBytes);
+		const restored = new Database(join(home, "gateway.db"), { readonly: true });
+		const legacyRows = restored
+			.query<{ version: number }, []>(
+				"SELECT version FROM schema_migrations WHERE version BETWEEN 47 AND 51 ORDER BY version",
+			)
+			.all()
+			.map((row) => row.version);
+		const forkRows = restored
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 1000")
+			.all();
+		const backupCheck = new Database(backupPath, { readonly: true });
+		const backupForkRows = backupCheck
+			.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 1000")
+			.all();
+		backupCheck.close();
+		restored.close();
+		expect(legacyRows).toEqual([47, 48, 49, 50, 51]);
+		expect(forkRows).toEqual([]);
+		expect(backupForkRows).toEqual([]);
+		const migrated = await Store.open(join(home, "gateway.db"));
+		expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(migrated.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
+		migrated.close();
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

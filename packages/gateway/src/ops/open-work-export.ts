@@ -17,6 +17,7 @@ import type { OpenWorkReport } from "../store/open-work";
 export interface OpenWorkExportInput extends OpenWorkReport {
 	readonly reason: "cutover" | "migration-35";
 	readonly schemaVersion: number;
+	readonly forkSchemaVersion: number;
 	readonly authority: BrokerAuthority | null;
 	readonly createdAt?: string;
 }
@@ -113,6 +114,7 @@ export function writeOpenWorkExport(backupPath: string, report: OpenWorkExportIn
 		reason: report.reason,
 		createdAt: report.createdAt ?? new Date().toISOString(),
 		schemaVersion: report.schemaVersion,
+		forkSchemaVersion: report.forkSchemaVersion,
 		authority: report.authority,
 		backup: { path: backup, sha256: backupSha256 },
 		cutoverIds: cutoverIds(report),

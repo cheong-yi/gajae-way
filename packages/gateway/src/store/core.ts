@@ -5,9 +5,21 @@ import { dirname } from "node:path";
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { isSqliteJournalMode, SQLITE_JOURNAL_MODES, type SqliteJournalMode } from "../sqlite-journal";
 import { BrokerAuthorityError, DatabaseStartupError } from "./errors";
+import {
+	assertSchemaCeilings,
+	classifySchemaHistory,
+	describeAmbiguousSchemaHistory,
+	FIRST_MATE_TABLES,
+	FORK_LATEST_SCHEMA_VERSION,
+	FORK_SCHEMA_BASE_VERSION,
+	LEGACY_FORK_VERSION_OFFSET,
+	runForkMigrations,
+	type SchemaHistory,
+	type SchemaMigrationRow,
+} from "./fork-migrations";
 import { BindingsGroup } from "./groups/bindings";
 import { WorkAttemptStateError, WorkGroup } from "./groups/work";
-import { LATEST_SCHEMA_VERSION, type MigrationStatement, runMigrations } from "./migrations";
+import { LATEST_SCHEMA_VERSION, type MigrationHost, type MigrationStatement, runMigrations } from "./migrations";
 import { collectOpenWork as collectOpenWorkReport, type OpenWorkRows, type OpenWorkScope } from "./open-work";
 import type { OwnedTable, OwnerGroup } from "./ownership";
 import { TABLE_OWNER } from "./ownership";
@@ -126,10 +138,10 @@ export class StoreCore {
 		const core = new StoreCore(database);
 		try {
 			database.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864;");
-			if (core.schemaVersion !== LATEST_SCHEMA_VERSION)
+			if (core.schemaVersion !== LATEST_SCHEMA_VERSION || core.forkSchemaVersion !== FORK_LATEST_SCHEMA_VERSION)
 				throw new DatabaseStartupError(
 					"schema_mismatch",
-					`database schema ${core.schemaVersion} does not match ${LATEST_SCHEMA_VERSION}`,
+					`database schema ${core.schemaVersion} does not match ${LATEST_SCHEMA_VERSION} and fork schema ${core.forkSchemaVersion} does not match ${FORK_LATEST_SCHEMA_VERSION}`,
 				);
 			const detail = core.quickCheckDetail();
 			if (detail !== "ok") throw new DatabaseStartupError("quick_check_failed", `SQLite quick_check failed: ${detail}`);
@@ -140,17 +152,50 @@ export class StoreCore {
 		}
 	}
 
-	get schemaVersion(): number {
+	private schemaMigrationRows(): SchemaMigrationRow[] {
 		try {
-			return (
-				this.#database
-					.query<{ version: number }, []>("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations")
-					.get()?.version ?? 0
-			);
+			return this.#database
+				.query<SchemaMigrationRow, []>("SELECT version, applied_at FROM schema_migrations ORDER BY version")
+				.all();
 		} catch (error) {
-			if ((error as Error).message.includes("no such table: schema_migrations")) return 0;
+			if ((error as Error).message.includes("no such table: schema_migrations")) return [];
 			throw error;
 		}
+	}
+
+	get schemaVersion(): number {
+		let version = 0;
+		for (const row of this.schemaMigrationRows())
+			if (row.version < FORK_SCHEMA_BASE_VERSION && row.version > version) version = row.version;
+		return version;
+	}
+
+	get forkSchemaVersion(): number {
+		let version = 0;
+		for (const row of this.schemaMigrationRows())
+			if (row.version >= FORK_SCHEMA_BASE_VERSION && row.version > version) version = row.version;
+		return version;
+	}
+
+	get schemaHistory(): SchemaHistory {
+		const placeholders = FIRST_MATE_TABLES.map(() => "?").join(",");
+		const firstMateTableCount =
+			this.#database
+				.query<{ count: number }, string[]>(
+					`SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`,
+				)
+				.get(...FIRST_MATE_TABLES)?.count ?? 0;
+		const hasMonitorDeliveredFacts =
+			this.#database
+				.query<{ name: string }, []>(
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'monitor_delivered_facts'",
+				)
+				.get() !== null;
+		return classifySchemaHistory({
+			versions: this.schemaMigrationRows(),
+			firstMateTableCount,
+			hasMonitorDeliveredFacts,
+		});
 	}
 
 	getJournalMode(): string {
@@ -421,11 +466,16 @@ export class StoreCore {
 
 	migrate(): void {
 		const core = this;
+		const history = this.schemaHistory;
+		assertSchemaCeilings(history);
+		if (history.kind === "legacy") this.relabelLegacyForkMigrations();
+		else if (history.kind === "fresh" || history.kind === "upstream") this.insertForkBaseMarker();
+		const database: MigrationHost["database"] = {
+			statement: <T = unknown>(sql: string) => this.#database.query(sql) as unknown as MigrationStatement<T>,
+			execute: (sql) => this.#database.exec(sql),
+		};
 		runMigrations({
-			database: {
-				statement: <T = unknown>(sql: string) => this.#database.query(sql) as unknown as MigrationStatement<T>,
-				execute: (sql) => this.#database.exec(sql),
-			},
+			database,
 			get schemaVersion() {
 				return core.schemaVersion;
 			},
@@ -434,6 +484,77 @@ export class StoreCore {
 			},
 			withTransaction: (operation) => this.transaction(() => operation()),
 			assertNotQuarantined: (kind, id) => this.assertNotQuarantined(kind, id),
+		});
+		runForkMigrations({
+			database,
+			get forkSchemaVersion() {
+				return core.forkSchemaVersion;
+			},
+			withTransaction: (operation) => this.transaction(() => operation()),
+		});
+	}
+
+	private relabelLegacyForkMigrations(): void {
+		this.transaction(() => {
+			const before = this.schemaHistory;
+			if (before.kind !== "legacy") {
+				throw new DatabaseStartupError(
+					"ambiguous_schema",
+					before.kind === "ambiguous"
+						? describeAmbiguousSchemaHistory(before)
+						: "legacy schema relabel predicate changed",
+				);
+			}
+			const applied = new Map(
+				before.rows.filter((row) => row.version >= 47 && row.version <= 51).map((row) => [row.version, row.applied_at]),
+			);
+			const occupied = this.#database
+				.query<{ version: number }, [number, number]>(
+					"SELECT version FROM schema_migrations WHERE version >= ? AND version <= ?",
+				)
+				.all(FORK_SCHEMA_BASE_VERSION, FORK_LATEST_SCHEMA_VERSION);
+			if (occupied.length !== 0)
+				throw new DatabaseStartupError("ambiguous_schema", "fork migration relabel destination is occupied");
+			this.#database
+				.query("UPDATE schema_migrations SET version = version + ? WHERE version BETWEEN 47 AND 51")
+				.run(LEGACY_FORK_VERSION_OFFSET);
+			const leftover =
+				this.#database
+					.query<{ count: number }, []>(
+						"SELECT COUNT(*) AS count FROM schema_migrations WHERE version BETWEEN 47 AND 51",
+					)
+					.get()?.count ?? 0;
+			const moved = this.#database
+				.query<{ version: number; applied_at: string }, []>(
+					"SELECT version, applied_at FROM schema_migrations WHERE version BETWEEN 1001 AND 1005 ORDER BY version",
+				)
+				.all();
+			const verified =
+				leftover === 0 &&
+				moved.length === 5 &&
+				moved.every((row, index) => {
+					const legacyVersion = 47 + index;
+					return (
+						row.version === legacyVersion + LEGACY_FORK_VERSION_OFFSET && row.applied_at === applied.get(legacyVersion)
+					);
+				});
+			if (!verified)
+				throw new DatabaseStartupError("migration_corrupt", "legacy fork migration relabel verification failed");
+			this.#database
+				.query("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(FORK_SCHEMA_BASE_VERSION, new Date().toISOString());
+		});
+	}
+
+	private insertForkBaseMarker(): void {
+		this.transaction(() => {
+			const existing = this.#database
+				.query<{ version: number }, [number]>("SELECT version FROM schema_migrations WHERE version >= ? LIMIT 1")
+				.get(FORK_SCHEMA_BASE_VERSION);
+			if (existing !== null) return;
+			this.#database
+				.query("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(FORK_SCHEMA_BASE_VERSION, new Date().toISOString());
 		});
 	}
 

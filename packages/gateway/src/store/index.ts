@@ -7,6 +7,7 @@ export {
 } from "./core";
 export { BrokerAuthorityError, DatabaseStartupError } from "./errors";
 export { type FirstmateAssignment, type FirstmatePrepare, firstmateAssert } from "./firstmate";
+export { FORK_LATEST_SCHEMA_VERSION, FORK_SCHEMA_BASE_VERSION } from "./fork-migrations";
 export {
 	BindingsGroup,
 	type BrokerAuthority,

@@ -112,8 +112,7 @@ gajaeway ops restart-stack --status
 Before census, stop the gateway service and disable managed startup for the entire cutover window; follow [Explicit broker-authority cutover](runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) and retain its census and cutover evidence. The final restart loads a missing macOS LaunchAgent from its plist, including `dev.gajaeway.broker` once its provision manifest exists.
 
 
-Check `schemaVersion` in the census report before cutover. This procedure requires the current schema 51; cutover refuses older databases. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
-v
+Check `schemaVersion` and `forkSchemaVersion` in the census report before cutover. This procedure requires the current schema 48 with fork schema 1005; cutover refuses older or unclassified databases. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
 
 ## Home and configuration
 
@@ -561,7 +560,7 @@ If a service command times out with an indeterminate outcome, the restart receip
 An update-triggered restart stops the broker, runs journaled `broker-agent provision --mode update` under the broker lease, then starts the broker. If provisioning is unrecoverable, the restart receipt says to run `gajaeway setup --broker-agent`; inspect the provision status before restarting. On Linux, the service manager names the broker unit `gajaeway-broker.service`; on macOS the supervisor uses `dev.gajaeway.broker`.
 
 
-`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 51; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
+`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 48 with fork schema 1005; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
 
 ## Swapping a release
 
@@ -581,8 +580,7 @@ From the first stop onward a failure is a rollback, never a refusal. The rollbac
 
 When any rollback step fails, the script changes nothing further and prints `RESULT ROLLBACK_FAILED` with the stage, the backup path and the moved-files directory, then the manual steps for the work that is still undone: stop the units, move `<moved>/bin/<name>` back to `--bin`, restore or remove `gjc/<pin>` and `gjc/current` only if the swap touched them, run `gajaeway-gateway restore <backup>`, and start the units. A binary-only swap never mentions the prefix or the link. Exit 3. A refusal exits 2 and happens only before a unit stops.
 
-Anything written between the backup and a rollback is lost. The failed database stays under `backups/pre-restore-<id>/` for reconciliation. Rolling back past a schema upgrade means restoring the pre-upgrade backup: the previous binary refuses a newer schema, so the database goes back with the binaries. Restoring the files alone leaves a gateway that cannot open its database.
-v
+Anything written between the backup and a rollback is lost. The failed database stays under `backups/pre-restore-<id>/` for reconciliation. Rolling back past a schema upgrade means restoring the pre-upgrade backup: the previous binary refuses a newer schema, so the database goes back with the binaries. Restoring the files alone leaves a gateway that cannot open its database. Upstream schema 47 adds the opt-in monitor change-only publication policy and its delivered-fact table, and schema 48 adds persisted authored facts and the outbox fact reservations, confirmations and associations.
 
 ## Speech gate
 

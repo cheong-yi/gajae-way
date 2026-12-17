@@ -1,6 +1,7 @@
 export class DatabaseStartupError extends Error {
 	readonly code:
 		| "newer_schema"
+		| "ambiguous_schema"
 		| "integrity_check_failed"
 		| "migration_corrupt"
 		| "schema_mismatch"

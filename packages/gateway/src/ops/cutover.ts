@@ -73,6 +73,7 @@ export async function runCutover(input: {
 						...openWork,
 						reason: "cutover",
 						schemaVersion: database.schemaVersion,
+						forkSchemaVersion: database.forkSchemaVersion,
 						authority: recordedAuthority,
 					});
 					console.info(
@@ -102,7 +103,13 @@ export async function runCutover(input: {
 				const report = openWork;
 				console.log(
 					JSON.stringify(
-						{ schemaVersion: database.schemaVersion, authority: recordedAuthority, counts: census, openWork: report },
+						{
+							schemaVersion: database.schemaVersion,
+							forkSchemaVersion: database.forkSchemaVersion,
+							authority: recordedAuthority,
+							counts: census,
+							openWork: report,
+						},
 						null,
 						2,
 					),

@@ -4,7 +4,7 @@ import { lstat, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeOpenWorkExport } from "../src/ops/open-work-export";
-import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
+import { FORK_LATEST_SCHEMA_VERSION, LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
 const roots: string[] = [];
 
@@ -94,6 +94,7 @@ test("open-work export publishes v1 atomically with 0600 mode, backup hash and c
 			...report,
 			reason: "cutover",
 			schemaVersion: f.database.schemaVersion,
+			forkSchemaVersion: f.database.forkSchemaVersion,
 			authority: null,
 		});
 		expect(receipt.path).toBe(join(f.root, "pre-cutover-2026-10-09.open-work.json"));
@@ -110,6 +111,7 @@ test("open-work export publishes v1 atomically with 0600 mode, backup hash and c
 			version: 1,
 			reason: "cutover",
 			schemaVersion: LATEST_SCHEMA_VERSION,
+			forkSchemaVersion: FORK_LATEST_SCHEMA_VERSION,
 			backup: { path: backupPath, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) },
 			cutoverIds: ["cutover-inbound", "cutover-invalid"],
 			counts: receipt.counts,
@@ -131,6 +133,7 @@ test("export failure leaves no published output or temporary file", async () => 
 				...report,
 				reason: "cutover",
 				schemaVersion: f.database.schemaVersion,
+				forkSchemaVersion: f.database.forkSchemaVersion,
 				authority: null,
 			}),
 		).toThrow();
