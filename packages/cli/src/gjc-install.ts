@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import { acquireLease, homeLayout } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
 import laneSwitchPatch023 from "./patches/gajae-code/0.23.0-lane-switch.patch" with { type: "text" };
+import noSoulPatch023 from "./patches/gajae-code/0.23.0-no-soul.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
 // file is imported directly by lane-extension.test.ts.
 import lanePolicyModule from "./patches/gajae-code/gajaeway-lane.ts" with { type: "text" };
@@ -32,20 +33,35 @@ export interface GjcInstallRunResult {
 export type GjcInstallRunner = (command: readonly string[], cwd: string) => Promise<GjcInstallRunResult>;
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const LANE_SWITCH_PATCHES: Readonly<Record<string, string>> = {
-	"0.23.0": laneSwitchPatch023,
+
+interface InstallPatch {
+	readonly name: string;
+	readonly text: string;
+}
+
+// Applied in this order. The no-soul patch deletes GJC's built-in <soul> block
+// from the top-level system prompt.
+const INSTALL_PATCHES: Readonly<Record<string, readonly InstallPatch[]>> = {
+	"0.23.0": [
+		{ name: "lane-switch", text: laneSwitchPatch023 },
+		{ name: "no-soul", text: noSoulPatch023 },
+	],
 };
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";
 /** Where the patched session host loads the lane policy; derived from its own module. */
 export const LANE_POLICY_PATH = "node_modules/@gajae-code/coding-agent/src/sdk/gajaeway-lane.ts";
 
-function laneSwitchPatch(version: string): string | undefined {
-	return LANE_SWITCH_PATCHES[version];
+function installPatches(version: string): readonly InstallPatch[] | undefined {
+	return INSTALL_PATCHES[version];
 }
 
+/** sha256 of each patch followed by a NUL, then the policy module. */
 function laneSwitchDigest(version: string): string | undefined {
-	const patch = laneSwitchPatch(version);
-	return patch === undefined ? undefined : createHash("sha256").update(`${patch}\0${LANE_POLICY_SOURCE}`).digest("hex");
+	const patches = installPatches(version);
+	if (patches === undefined) return undefined;
+	const hash = createHash("sha256");
+	for (const patch of patches) hash.update(`${patch.text}\0`);
+	return hash.update(LANE_POLICY_SOURCE).digest("hex");
 }
 
 async function defaultRunner(command: readonly string[], cwd: string): Promise<GjcInstallRunResult> {
@@ -82,38 +98,40 @@ async function verifyGjc(path: string, cwd: string, version: string, runner: Gjc
 }
 
 /**
- * Apply the pinned lane-switch patch inside the installed package tree. The patch
- * paths are relative to `node_modules/@gajae-code`. Unlike git apply, patch does
+ * Apply the pinned version's patches, in order, inside the installed package tree.
+ * The patch paths are relative to `node_modules/@gajae-code`. Unlike git apply, patch does
  * not silently skip paths when staging is inside a Git checkout. A patch that does not apply
  * cleanly fails the install; staging is discarded and `current` never moves.
  */
-async function applyInstallPatch(staging: string, version: string, runner: GjcInstallRunner): Promise<void> {
-	const patch = laneSwitchPatch(version);
+async function applyInstallPatches(staging: string, version: string, runner: GjcInstallRunner): Promise<void> {
+	const patches = installPatches(version);
 	const digest = laneSwitchDigest(version);
-	if (patch === undefined || digest === undefined) return;
-	const patchPath = join(staging, ".gjc-lane-switch.patch");
-	await writeFile(patchPath, patch, { mode: 0o600 });
-	try {
-		const command = [
-			"patch",
-			"--batch",
-			"--forward",
-			"--fuzz=0",
-			"--strip=1",
-			"--directory=node_modules/@gajae-code",
-			"--input",
-			patchPath,
-		];
-		assertSuccessful(command, await runner(command, staging));
-		// The receipt covers the patch and the policy module, so an existing prefix
-		// that predates either is refused instead of running a half-installed lane.
-		const policyPath = join(staging, LANE_POLICY_PATH);
-		await mkdir(dirname(policyPath), { recursive: true, mode: 0o700 });
-		await writeFile(policyPath, LANE_POLICY_SOURCE, { mode: 0o600 });
-		await writeFile(join(staging, LANE_SWITCH_RECEIPT), digest, { mode: 0o600 });
-	} finally {
-		await rm(patchPath, { force: true });
+	if (patches === undefined || digest === undefined) return;
+	for (const patch of patches) {
+		const patchPath = join(staging, `.gjc-${patch.name}.patch`);
+		await writeFile(patchPath, patch.text, { mode: 0o600 });
+		try {
+			const command = [
+				"patch",
+				"--batch",
+				"--forward",
+				"--fuzz=0",
+				"--strip=1",
+				"--directory=node_modules/@gajae-code",
+				"--input",
+				patchPath,
+			];
+			assertSuccessful(command, await runner(command, staging));
+		} finally {
+			await rm(patchPath, { force: true });
+		}
 	}
+	// The receipt covers every patch and the policy module, so an existing prefix
+	// that predates any of them is refused instead of running a half-installed lane.
+	const policyPath = join(staging, LANE_POLICY_PATH);
+	await mkdir(dirname(policyPath), { recursive: true, mode: 0o700 });
+	await writeFile(policyPath, LANE_POLICY_SOURCE, { mode: 0o600 });
+	await writeFile(join(staging, LANE_SWITCH_RECEIPT), digest, { mode: 0o600 });
 }
 
 async function currentVersion(prefix: string, current: string): Promise<string | undefined> {
@@ -245,7 +263,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
-		// The receipt covers the patch and the policy module. A prefix installed from
+		// The receipt covers every patch and the policy module. A prefix installed from
 		// other bytes cannot run this build's lane host, so it is replaced rather than
 		// reused. The old prefix stays until the replacement is staged and verified, so
 		// a failed install leaves the working one in place.
@@ -272,7 +290,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 			);
 			const installCommand = ["bun", "install", "--production"];
 			assertSuccessful(installCommand, await runner(installCommand, staging));
-			await applyInstallPatch(staging, version, runner);
+			await applyInstallPatches(staging, version, runner);
 			const installedBin = join(staging, "node_modules", ".bin", "gjc");
 			await access(installedBin);
 			const binDir = join(staging, "bin");

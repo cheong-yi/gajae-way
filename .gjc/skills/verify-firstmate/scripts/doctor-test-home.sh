@@ -12,6 +12,7 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 checkout=$(git -C "$script_dir" rev-parse --show-toplevel) || exit 2
 PIN=$(jq -r '.gjc.version // empty' "$TEST_HOME/bin/package.json" 2>/dev/null)
 PATCH=$checkout/packages/cli/src/patches/gajae-code/${PIN}-lane-switch.patch
+NO_SOUL_PATCH=$checkout/packages/cli/src/patches/gajae-code/${PIN}-no-soul.patch
 POLICY=$checkout/packages/cli/src/patches/gajae-code/gajaeway-lane.ts
 BINARY=$TEST_HOME/bin/gajaeway-gateway.new
 CONFIG=$TEST_HOME/config.json
@@ -31,14 +32,20 @@ else
 	fail "config.work.prewalk is not true ($CONFIG)"
 fi
 
-# 2. The installed pin was patched with this checkout's matching bytes: the patch
-#    and the lane policy module, NUL separated. A leftover receipt for an older
-#    version does not prove the running pin.
+# 2. The installed pin was patched with this checkout's matching bytes: the patches
+#    in order, then the lane policy module, NUL separated. A leftover receipt for
+#    an older version does not prove the running pin.
 expected=$(
-	{ cat -- "$PATCH" 2>/dev/null; printf '\0'; cat -- "$POLICY" 2>/dev/null; } | sha256sum | cut -d' ' -f1
+	{
+		cat -- "$PATCH" 2>/dev/null
+		printf '\0'
+		cat -- "$NO_SOUL_PATCH" 2>/dev/null
+		printf '\0'
+		cat -- "$POLICY" 2>/dev/null
+	} | sha256sum | cut -d' ' -f1
 )
 recorded=$(tr -d '[:space:]' <"$STAMP" 2>/dev/null)
-if [[ -n $PIN && -f $PATCH && -f $POLICY && -n $expected && $recorded == "$expected" ]] &&
+if [[ -n $PIN && -f $PATCH && -f $NO_SOUL_PATCH && -f $POLICY && -n $expected && $recorded == "$expected" ]] &&
 	[[ $(readlink "$TEST_HOME/gjc/current" 2>/dev/null) == "$PIN" ]]; then
 	pass "pin $PIN patch+policy sha256 $expected matches $STAMP"
 else
@@ -59,7 +66,15 @@ else
 	fail "installed policy or patched host does not resolve a readable guidance module ($INSTALLED_POLICY, $ADAPTERS)"
 fi
 
-# 4. The deployed gateway binary carries the flag and the env names it forwards;
+# 4. The installed system prompt carries no GJC <soul> block.
+SYSTEM_PROMPT=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/prompts/system/system-prompt.md
+if [[ -r $SYSTEM_PROMPT ]] && ! grep -q -F -- '<soul>' "$SYSTEM_PROMPT"; then
+	pass "installed system prompt has no <soul> block ($SYSTEM_PROMPT)"
+else
+	fail "installed system prompt still has a <soul> block or is missing ($SYSTEM_PROMPT)"
+fi
+
+# 5. The deployed gateway binary carries the flag and the env names it forwards;
 #    the CLI binary carries the policy module it installs beside the pinned host.
 for needle in prewalk GAJAEWAY_LANE_POLICY; do
 	if grep -a -q -F -- "$needle" "$BINARY" 2>/dev/null; then
@@ -75,7 +90,7 @@ else
 	fail "$CLI_BINARY does not contain the lane policy module"
 fi
 
-# 5. The running gateway daemon for this home is that binary. The broker for the
+# 6. The running gateway daemon for this home is that binary. The broker for the
 #    same home runs bin/gajaeway-gateway; only the daemon serves work lanes.
 daemons=()
 for proc in /proc/[0-9]*; do

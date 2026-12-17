@@ -19,10 +19,12 @@ import { join } from "node:path";
 const SWAP = join(import.meta.dir, "..", "swap.sh");
 const PATCH_DIR = join(import.meta.dir, "..", "..", "packages", "cli", "src", "patches", "gajae-code");
 
-/** The receipt the CLI writes for the pinned lane-switch patch and policy module. */
+/** The receipt the CLI writes for the pinned patches and policy module. */
 function laneSwitchReceipt(version = "0.23.0"): string {
 	return createHash("sha256")
 		.update(readFileSync(join(PATCH_DIR, `${version}-lane-switch.patch`)))
+		.update("\0")
+		.update(readFileSync(join(PATCH_DIR, `${version}-no-soul.patch`)))
 		.update("\0")
 		.update(readFileSync(join(PATCH_DIR, "gajaeway-lane.ts")))
 		.digest("hex");

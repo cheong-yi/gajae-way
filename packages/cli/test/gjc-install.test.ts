@@ -8,9 +8,13 @@ import { homeLayout } from "@gajae-gateway/home";
 import { type GjcInstallRunner, installPinnedGjc } from "../src/gjc-install";
 
 async function combinedDigest(): Promise<string> {
-	const patch = await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.23.0-lane-switch.patch"), "utf8");
+	const laneSwitch = await readFile(
+		join(import.meta.dir, "../src/patches/gajae-code/0.23.0-lane-switch.patch"),
+		"utf8",
+	);
+	const noSoul = await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.23.0-no-soul.patch"), "utf8");
 	const policy = await readFile(join(import.meta.dir, "../src/patches/gajae-code/gajaeway-lane.ts"), "utf8");
-	return createHash("sha256").update(`${patch}\0${policy}`).digest("hex");
+	return createHash("sha256").update(`${laneSwitch}\0${noSoul}\0${policy}`).digest("hex");
 }
 
 async function home(): Promise<string> {
@@ -62,32 +66,39 @@ test("installPinnedGjc installs in a versioned prefix, verifies it, and flips cu
 	}
 });
 
-test("installPinnedGjc applies the 0.23.0 lane-switch patch after bun install and before verification", async () => {
+test("installPinnedGjc applies the 0.23.0 patches after bun install and before verification", async () => {
 	const directory = await home();
 	const { runner, commands, cwds } = installRunner();
 	try {
 		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
 		const installIndex = commands.findIndex((command) => command[0] === "bun");
-		const patchIndex = commands.findIndex((command) => command[0] === "patch");
+		const patchIndexes = commands.flatMap((command, index) => (command[0] === "patch" ? [index] : []));
 		const verifyIndex = commands.findIndex((command) => command[1] === "--version");
 		expect(installIndex).toBe(0);
-		expect(patchIndex).toBeGreaterThan(installIndex);
-		expect(verifyIndex).toBeGreaterThan(patchIndex);
-		expect(commands[patchIndex]).toEqual([
-			"patch",
-			"--batch",
-			"--forward",
-			"--fuzz=0",
-			"--strip=1",
-			"--directory=node_modules/@gajae-code",
-			"--input",
-			expect.stringMatching(/\/\.gjc-lane-switch\.patch$/),
-		]);
-		expect(cwds[patchIndex]).toMatch(/\/\.staging-[^/]+$/);
+		expect(patchIndexes).toHaveLength(2);
+		expect(patchIndexes[0]).toBeGreaterThan(installIndex);
+		expect(patchIndexes[1]).toBeGreaterThan(patchIndexes[0]);
+		expect(verifyIndex).toBeGreaterThan(patchIndexes[1]);
+		for (const [position, name] of ["lane-switch", "no-soul"].entries()) {
+			const patchIndex = patchIndexes[position];
+			expect(commands[patchIndex]).toEqual([
+				"patch",
+				"--batch",
+				"--forward",
+				"--fuzz=0",
+				"--strip=1",
+				"--directory=node_modules/@gajae-code",
+				"--input",
+				expect.stringMatching(new RegExp(`/\\.gjc-${name}\\.patch$`)),
+			]);
+			expect(cwds[patchIndex]).toMatch(/\/\.staging-[^/]+$/);
+		}
 		const layout = homeLayout(directory);
-		expect(await readdir(join(layout.gjcPrefix, "0.23.0"))).not.toContain(".gjc-lane-switch.patch");
+		const installedRoot = await readdir(join(layout.gjcPrefix, "0.23.0"));
+		expect(installedRoot).not.toContain(".gjc-lane-switch.patch");
+		expect(installedRoot).not.toContain(".gjc-no-soul.patch");
 		// The policy module the patched host loads sits beside the session host it was
-		// installed for, and the receipt covers the patch and the module together.
+		// installed for, and the receipt covers every patch and the module together.
 		const policyPath = join(
 			layout.gjcPrefix,
 			"0.23.0",
@@ -249,7 +260,7 @@ test("installing into one home and moving it still loads the executor guidance",
 	}
 });
 
-test("the embedded 0.23.0 lane-switch patch applies to pristine sources with GNU patch --fuzz=0", async () => {
+test("the embedded 0.23.0 patches apply to pristine sources with GNU patch --fuzz=0", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-lane-switch-"));
 	const source =
 		process.env.GAJAEWAY_GJC_0_23_0_PRISTINE ??
@@ -257,12 +268,6 @@ test("the embedded 0.23.0 lane-switch patch applies to pristine sources with GNU
 	try {
 		const version = Bun.spawnSync(["patch", "--version"], { stdout: "pipe", stderr: "pipe" });
 		expect(version.stdout.toString()).toContain("GNU patch");
-		const patchText = await readFile(
-			join(import.meta.dir, "../src/patches/gajae-code/0.23.0-lane-switch.patch"),
-			"utf8",
-		);
-		const patchPath = join(directory, "0.23.0-lane-switch.patch");
-		await writeFile(patchPath, patchText);
 		const installed = [
 			"agent-core/src/agent-loop.ts",
 			"agent-core/src/agent.ts",
@@ -270,31 +275,48 @@ test("the embedded 0.23.0 lane-switch patch applies to pristine sources with GNU
 			"coding-agent/src/extensibility/extensions/types.ts",
 			"coding-agent/src/session/agent-session.ts",
 			"coding-agent/src/sdk/session.ts",
+			"coding-agent/src/prompts/system/system-prompt.md",
 		];
 		for (const relative of installed) {
 			const destination = join(directory, "node_modules", "@gajae-code", relative);
 			await mkdir(dirname(destination), { recursive: true });
 			await writeFile(destination, await readFile(join(source, relative)));
 		}
-		const child = Bun.spawn(
-			[
-				"patch",
-				"--batch",
-				"--forward",
-				"--fuzz=0",
-				"--strip=1",
-				"--directory=node_modules/@gajae-code",
-				"--input",
+		for (const name of ["lane-switch", "no-soul"]) {
+			const patchPath = join(directory, `0.23.0-${name}.patch`);
+			await writeFile(
 				patchPath,
-			],
-			{ cwd: directory, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+				await readFile(join(import.meta.dir, `../src/patches/gajae-code/0.23.0-${name}.patch`), "utf8"),
+			);
+			const child = Bun.spawn(
+				[
+					"patch",
+					"--batch",
+					"--forward",
+					"--fuzz=0",
+					"--strip=1",
+					"--directory=node_modules/@gajae-code",
+					"--input",
+					patchPath,
+				],
+				{ cwd: directory, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+			);
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
+		}
+		const prompt = await readFile(
+			join(directory, "node_modules", "@gajae-code", "coding-agent", "src", "prompts", "system", "system-prompt.md"),
+			"utf8",
 		);
-		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-			child.exited,
-		]);
-		expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
+		expect(prompt).not.toContain("<soul>");
+		expect(prompt).not.toContain("</soul>");
+		expect(prompt).not.toContain("Absolute Obedience");
+		expect(prompt).not.toContain("Guardrails? None");
+		expect(prompt.endsWith("</gajae-code-system-prompt>\n")).toBe(true);
 		const session = await readFile(
 			join(directory, "node_modules", "@gajae-code", "coding-agent", "src", "session", "agent-session.ts"),
 			"utf8",
@@ -393,6 +415,31 @@ test("a failed lane-switch patch fails the install before verification and leave
 	}
 });
 
+test("a failed second install patch leaves current unchanged and removes staging", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const layout = homeLayout(directory);
+		await installPinnedGjc({ home: directory, version: "0.18.8", runner });
+		const failing = installRunner();
+		let patches = 0;
+		const patchFails: GjcInstallRunner = async (command, cwd) => {
+			const result = await failing.runner(command, cwd);
+			if (command[0] === "patch" && ++patches === 2)
+				return { exitCode: 1, stdout: "", stderr: "error: patch does not apply" };
+			return result;
+		};
+		await expect(installPinnedGjc({ home: directory, version: "0.23.0", runner: patchFails })).rejects.toThrow(
+			"error: patch does not apply",
+		);
+		expect(failing.commands.map((command) => command[0])).toEqual(["bun", "patch", "patch"]);
+		expect(await readlink(layout.gjcCurrent)).toBe("0.18.8");
+		expect((await readdir(layout.gjcPrefix)).sort()).toEqual(["0.18.8", "current"]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a failed isolated install leaves the active current link unchanged and removes staging", async () => {
 	const directory = await home();
 	const { runner } = installRunner();
@@ -418,7 +465,7 @@ test("an existing pin with a stale receipt is replaced, not reused", async () =>
 		await mkdir(join(layout.gjcPrefix, "0.23.0"), { recursive: true });
 		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
 		// The prefix is rebuilt from the current patch and policy bytes.
-		expect(commands.map((command) => command[0])).toEqual(["bun", "patch", expect.stringMatching(/gjc$/)]);
+		expect(commands.map((command) => command[0])).toEqual(["bun", "patch", "patch", expect.stringMatching(/gjc$/)]);
 		expect(await readFile(join(layout.gjcPrefix, "0.23.0", ".lane-switch-patch.sha256"), "utf8")).toBe(
 			await combinedDigest(),
 		);
@@ -675,7 +722,7 @@ test("installPinnedGjc prunes old versions while retaining current and its prede
 	}
 });
 
-test("the gateway's GJC pin carries the only lane-switch patch, and installing the pin applies it", async () => {
+test("the gateway's GJC pin carries the install patches, and installing the pin applies them", async () => {
 	// A renewal that takes upstream's newer pin without porting the patch fails here.
 	const manifest = JSON.parse(await readFile(join(import.meta.dir, "../../gateway/package.json"), "utf8")) as {
 		gjc: { version: string };
@@ -683,6 +730,7 @@ test("the gateway's GJC pin carries the only lane-switch patch, and installing t
 	const pin = manifest.gjc.version;
 	expect((await readdir(join(import.meta.dir, "../src/patches/gajae-code"))).sort()).toEqual([
 		`${pin}-lane-switch.patch`,
+		`${pin}-no-soul.patch`,
 		"gajaeway-lane.ts",
 	]);
 	const directory = await home();

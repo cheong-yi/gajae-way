@@ -30,7 +30,7 @@ Do not drive the home at `/home/cheongnet/gajaeway/state`. Do not start a second
 .gjc/skills/verify-firstmate/scripts/doctor-test-home.sh
 ```
 
-Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, the daemon binary, and that the daemon started after `config.json`.
+Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, the installed system prompt has no `<soul>` block, the daemon binary, and that the daemon started after `config.json`.
 
 ## Deterministic command
 
@@ -213,7 +213,7 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 
 ## Upstream renewal
 
-GJC pin on an upstream merge: the rule is stated once, in `AGENTS.md` under `GJC pin on an upstream merge`; this skill does not repeat it. The patch and the lane policy this skill verifies live in `packages/cli/src/patches/gajae-code/`, and the patch must apply to the pin with `patch --fuzz=0`.
+GJC pin on an upstream merge: the rule is stated once, in `AGENTS.md` under `GJC pin on an upstream merge`; this skill does not repeat it. The patches and the lane policy this skill verifies live in `packages/cli/src/patches/gajae-code/`, and each patch must apply to the pin with `patch --fuzz=0`.
 
 ## Maintenance
 
