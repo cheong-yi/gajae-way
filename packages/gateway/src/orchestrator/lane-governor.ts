@@ -402,6 +402,39 @@ export class LaneGovernor {
 				decision === undefined && record !== undefined && HELD_JOB_STATES.has(record.state) ? record : undefined;
 			const heldReason: HeldLaneRetireReason =
 				expected?.reason === "operator_wait_expired" ? "operator_wait_expired" : "operator_retired";
+			// Only a non-forced operator retirement (no sweep nomination) deletes the
+			// runtime-created worktree and branch. Unattended sweep/force retirement keeps
+			// the durable lane path and its unpushed commits resumable, an owner decision
+			// never discards its task checkout, and a parked job keeps its work for every
+			// caller: nobody accepted it yet.
+			const repositoryPath = record?.lane.repositoryPath ?? record?.lane.repository;
+			const cleanup =
+				!expected && !decision && !parkedJob && record?.lane.worktreePath && repositoryPath
+					? {
+							worktreePath: record.lane.worktreePath,
+							repository: repositoryPath,
+							removeRepository: record.lane.repositoryPath !== undefined,
+							branches: laneBranches(name, record),
+						}
+					: undefined;
+			// Deleting the worktree must not lose work: refuse before the session closes, so a
+			// refused lane stays bound and usable.
+			if (cleanup) {
+				// An invalid managed path is reported by cleanup itself; do not mistake it for unlanded work.
+				let managedPathValid = true;
+				if (cleanup.removeRepository) {
+					try {
+						assertManagedRepositoryPath(this.#laneRoot, name, cleanup.repository);
+					} catch {
+						managedPathValid = false;
+					}
+				}
+				const kept = managedPathValid ? await unkeptLaneWork(cleanup) : undefined;
+				if (kept) {
+					this.#log(`lane_retire_refused name=${name} session=${lane.sessionId} reason=${sanitizeDiagnostic(kept)}`);
+					return { retired: false, sessionKey, reason: kept };
+				}
+			}
 			if (decision) {
 				const held = await decision.prepare();
 				if (held) return { retired: false, sessionKey, reason: held };
@@ -416,21 +449,9 @@ export class LaneGovernor {
 			// must keep its checks monitoring.
 			const checks = this.#settleOpenChecks(name, sessionKey);
 			if (checks) return checks;
-			// Only a non-forced operator retirement (no sweep nomination) deletes the
-			// runtime-created worktree and branch. Unattended sweep/force retirement keeps
-			// the durable lane path and its unpushed commits resumable, an owner decision
-			// never discards its task checkout, and a parked job keeps its work for every
-			// caller: nobody accepted it yet.
-			const repositoryPath = record?.lane.repositoryPath ?? record?.lane.repository;
-			if (!expected && !decision && !parkedJob && record?.lane.worktreePath && repositoryPath) {
+			if (cleanup) {
 				try {
-					await this.#cleanupWorktree(
-						name,
-						lane.sessionId,
-						record.lane.worktreePath,
-						repositoryPath,
-						record.lane.repositoryPath !== undefined,
-					);
+					await this.#cleanupWorktree(name, lane.sessionId, cleanup);
 				} catch (error) {
 					const detail = sanitizeDiagnostic(error instanceof Error ? error.message : String(error));
 					this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
@@ -986,13 +1007,8 @@ export class LaneGovernor {
 	}
 
 	/** Cleans up a runtime-created worktree and its branch. Throws on error (issue #480). */
-	async #cleanupWorktree(
-		name: string,
-		sessionId: string,
-		worktreePath: string,
-		repository: string,
-		removeRepository: boolean,
-	): Promise<void> {
+	async #cleanupWorktree(name: string, sessionId: string, cleanup: LaneWorktreeCleanup): Promise<void> {
+		const { worktreePath, repository, removeRepository } = cleanup;
 		if (removeRepository) assertManagedRepositoryPath(this.#laneRoot, name, repository);
 
 		// A previous cleanup can have removed the managed bare repository before
@@ -1001,8 +1017,11 @@ export class LaneGovernor {
 			if (existsSync(worktreePath)) throw new Error("managed repository is missing while the worktree still exists");
 			return;
 		}
-		// Remove the worktree using git worktree remove --force
-		const removeResult = await runGit(["worktree", "remove", "--force", worktreePath], { cwd: repository });
+		// Re-prove the worktree holds nothing unkept right before deleting it.
+		const kept = await unkeptLaneWork(cleanup);
+		if (kept) throw new Error(kept);
+		// Remove the worktree without --force: git refuses if it holds changes the check missed.
+		const removeResult = await runGit(["worktree", "remove", worktreePath], { cwd: repository });
 
 		if (removeResult.exitCode !== 0) {
 			const stderr = removeResult.stderr.trim() || "unknown error";
@@ -1033,7 +1052,7 @@ export class LaneGovernor {
 			if (stillRegistered) throw new Error(`worktree remains registered after pruning: ${stderr}`);
 		}
 
-		// Delete the branch using git branch -D
+		// Delete the branch only after the proof above that it is contained elsewhere.
 		const branchName = managedLaneBranchName(name);
 		// Branch deletion failure (including its deadline) is non-fatal; only log it
 		const branchResult = await runGit(["branch", "-D", branchName], { cwd: repository }).catch((error: unknown) => ({
@@ -1176,6 +1195,79 @@ function gjcSessionRuntimePath(path: string): boolean {
  * An untracked file that gjc wrote as session runtime state is not a change; a tracked
  * change on such a path still is.
  */
+/** The worktree, repository and branch names a retire cleanup would delete. */
+type LaneWorktreeCleanup = {
+	readonly worktreePath: string;
+	readonly repository: string;
+	readonly removeRepository: boolean;
+	readonly branches: readonly string[];
+};
+
+function laneBranches(name: string, record: LaneJobRecord | undefined): string[] {
+	const branches = [managedLaneBranchName(name)];
+	const recorded = record?.lane.branch;
+	if (recorded && !branches.includes(recorded)) branches.push(recorded);
+	return branches;
+}
+
+/**
+ * Refuses deleting a worktree that holds uncommitted changes or commits no other
+ * local branch, tag or remote-tracking ref contains. `undefined` when deletion keeps nothing.
+ */
+async function unkeptLaneWork(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
+	const reasons: string[] = [];
+	const dirty = await dirtyCheckout(cleanup.worktreePath);
+	if (dirty) reasons.push(dirty);
+	const unlanded = await unlandedLaneCommits(cleanup);
+	if (unlanded) reasons.push(unlanded);
+	if (reasons.length === 0) return undefined;
+	return `retire keeps worktree ${cleanup.worktreePath}: ${reasons.join("; ")}`;
+}
+
+/** Commits reachable from the lane's worktree or branches but from no other ref of the repository. */
+async function unlandedLaneCommits(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
+	const { repository, worktreePath } = cleanup;
+	try {
+		// A missing repository is reported by cleanup itself, not as an unlanded commit.
+		if (!existsSync(repository)) return undefined;
+		const tips = new Set<string>();
+		const head = await checkoutHead(worktreePath);
+		if (head) tips.add(head);
+		const excluded = new Set(cleanup.branches);
+		if (existsSync(worktreePath)) {
+			const current = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktreePath }).catch(
+				() => undefined,
+			);
+			const branch = current?.exitCode === 0 ? current.stdout.trim() : "";
+			if (branch) excluded.add(branch);
+		}
+		for (const branch of cleanup.branches) {
+			const tip = await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], {
+				cwd: repository,
+			});
+			if (tip.exitCode !== 0) continue;
+			const sha = tip.stdout.trim();
+			if (/^[0-9a-f]{40,64}$/.test(sha)) tips.add(sha);
+		}
+		if (tips.size === 0) return undefined;
+		const args = ["rev-list", ...tips, "--not"];
+		for (const branch of excluded) args.push(`--exclude=${branch}`);
+		args.push("--branches", "--tags", "--remotes");
+		const listed = await runGit(args, { cwd: repository });
+		if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git rev-list exited ${listed.exitCode}`);
+		const commits = listed.stdout.split(/\r?\n/).filter(Boolean);
+		if (commits.length === 0) return undefined;
+		const named = commits
+			.slice(0, 10)
+			.map((sha) => sha.slice(0, 12))
+			.join(", ");
+		const more = commits.length > 10 ? `, and ${commits.length - 10} more` : "";
+		return `${commits.length} unlanded commit(s) not reachable from any other local branch, tag or remote-tracking ref: ${named}${more}`;
+	} catch (error) {
+		return `cannot verify that lane commits exist in another ref: ${sanitizeDiagnostic(diagnostic(error))}`;
+	}
+}
+
 export async function dirtyCheckout(repo: string): Promise<string | undefined> {
 	const failed = (reason: string) => `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(reason)}`;
 	let root: string;

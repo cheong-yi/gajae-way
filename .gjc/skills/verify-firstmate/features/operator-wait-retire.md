@@ -90,7 +90,7 @@ Build `46122eb4a` (gateway sha256 `fd7ab92a31852c8b4559d32c8328e9e1908259b85a111
 
 - A FirstMate-mapped lane is never retired by this sweep. Its owner path (abandon or release) still owns it, and `work retire` answers `firstmate_scoped_release_required`. Approval rules are unchanged.
 - An attempt that is still open is never nominated, and a close refused while the session is busy leaves the lane bound for a later sweep. There is no forced fallback.
-- A plain `work retire` of a bound lane whose job is parked keeps the worktree and branch, the same as the sweep. A plain `work retire` of a bound lane whose job is not parked still deletes a runtime-created worktree, and sends no retirement report.
+- A plain `work retire` of a bound lane whose job is parked keeps the worktree and branch, the same as the sweep. A plain `work retire` of a bound lane whose job is not parked deletes a runtime-created worktree and branch only when the checkout is clean and every lane commit is reachable from another local branch, tag or remote-tracking ref; otherwise it refuses with `retired: false`, names the worktree, the uncommitted change count and the unlanded commits, and keeps the worktree and branch. It sends no retirement report.
 - The parent is the one recorded by the latest attempt that named a parent. A lane parked on a continuation or a wake still reports to the conversation or lane that started it.
 - `head=` is the checkout's HEAD read at retirement. When the checkout cannot be read the line is `head=unreadable (last recorded <sha>)`.
 - A parent lane that cannot take the report, with no root conversation behind it, gets none. The job's escalation then ends `parent report undeliverable: work lane <parent>` and the log has `lane_retire_report_undeliverable`.
