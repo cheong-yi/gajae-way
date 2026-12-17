@@ -150,11 +150,17 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+function isOwnReplacingAside(name: string, version: string): boolean {
+	const prefix = `.replacing-${version}-`;
+	return name.startsWith(prefix) && name.length > prefix.length;
+}
+
 /**
  * Remove staging dirs and replaced copies left behind by an install that was
  * killed partway. Callers hold the update lease, so no live install owns them.
- * A .replacing-* dir is only removed when the live version dir exists and has
- * the current receipt; otherwise it is the only working copy and is restored.
+ * A versioned .replacing-<version>-<id> dir is only handled by that version's
+ * install: it is restored when the version dir is missing, and deleted only when
+ * the version dir exists and carries the current lane-switch receipt.
  */
 async function reclaimStaleInstallDirs(prefix: string, version: string): Promise<void> {
 	const versionDir = join(prefix, version);
@@ -170,6 +176,10 @@ async function reclaimStaleInstallDirs(prefix: string, version: string): Promise
 			continue;
 		}
 		if (!STALE_REPLACING_DIR.test(entry.name)) continue;
+		if (!isOwnReplacingAside(entry.name, version)) {
+			console.error(`gjc_replaced_untouched aside=${entry.name}`);
+			continue;
+		}
 		const versionInfo = await lstat(versionDir).catch(() => undefined);
 		if (versionInfo === undefined) {
 			try {
@@ -183,12 +193,16 @@ async function reclaimStaleInstallDirs(prefix: string, version: string): Promise
 			console.error(`gjc_replaced_restored version=${version} aside=${entry.name}`);
 			continue;
 		}
-		if (!versionInfo.isDirectory()) continue;
-		const receipt =
-			digest === undefined
-				? digest
-				: await readFile(join(versionDir, LANE_SWITCH_RECEIPT), "utf8").catch(() => undefined);
-		if (digest !== undefined && receipt !== digest) {
+		if (!versionInfo.isDirectory()) {
+			console.error(`gjc_replaced_kept version=${version} aside=${entry.name} reason=version-not-directory`);
+			continue;
+		}
+		if (digest === undefined) {
+			console.error(`gjc_replaced_kept version=${version} aside=${entry.name} reason=no-patch`);
+			continue;
+		}
+		const receipt = await readFile(join(versionDir, LANE_SWITCH_RECEIPT), "utf8").catch(() => undefined);
+		if (receipt !== digest) {
 			console.error(`gjc_replaced_kept version=${version} aside=${entry.name} reason=version-receipt-not-current`);
 			continue;
 		}
@@ -264,7 +278,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 			if (stale) {
 				// Move the old copy aside instead of deleting it first, so a failure
 				// while placing the replacement keeps the old working copy in reach.
-				const aside = join(layout.gjcPrefix, `.replacing-${randomUUID()}`);
+				const aside = join(layout.gjcPrefix, `.replacing-${version}-${randomUUID()}`);
 				await rename(versionDir, aside);
 				try {
 					await rename(staging, versionDir);
