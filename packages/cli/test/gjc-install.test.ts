@@ -428,21 +428,109 @@ test("an existing pin with a stale receipt is replaced, not reused", async () =>
 	}
 });
 
-test("stale staging and replacement dirs from a killed install are removed and live ones kept", async () => {
+test("stale staging dirs from a killed install are removed", async () => {
 	const directory = await home();
 	const { runner } = installRunner();
 	try {
 		const layout = homeLayout(directory);
 		await mkdir(layout.gjcPrefix, { recursive: true });
 		await mkdir(join(layout.gjcPrefix, ".staging-stale"), { recursive: true });
-		await mkdir(join(layout.gjcPrefix, ".replacing-stale"), { recursive: true });
 		await writeFile(join(layout.gjcPrefix, ".staging-stale", "partial"), "x");
 		await installPinnedGjc({ home: directory, version: "0.18.8", runner });
 		const entries = await readdir(layout.gjcPrefix);
 		expect(entries).not.toContain(".staging-stale");
-		expect(entries).not.toContain(".replacing-stale");
 		expect(entries).toContain("0.18.8");
 		expect(entries).toContain("current");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an aside left without its version dir is restored, not reclaimed", async () => {
+	const directory = await home();
+	try {
+		const layout = homeLayout(directory);
+		const aside = join(layout.gjcPrefix, ".replacing-killed");
+		await mkdir(join(aside, "bin"), { recursive: true });
+		await writeFile(join(aside, "marker"), "old-copy");
+		await writeFile(join(aside, "bin", "gjc"), "old");
+		const runner: GjcInstallRunner = async (command) => ({
+			exitCode: 0,
+			stdout: command[1] === "--version" ? "gjc/0.18.8" : "",
+			stderr: "",
+		});
+		await installPinnedGjc({ home: directory, version: "0.18.8", runner });
+		expect(await readFile(join(layout.gjcPrefix, "0.18.8", "marker"), "utf8")).toBe("old-copy");
+		const entries = await readdir(layout.gjcPrefix);
+		expect(entries).not.toContain(".replacing-killed");
+		expect(entries).toContain("0.18.8");
+		expect(entries).toContain("current");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a failed place restores the replaced version dir", async () => {
+	const directory = await home();
+	const { runner: baseRunner } = installRunner();
+	try {
+		const layout = homeLayout(directory);
+		await mkdir(join(layout.gjcPrefix, "0.23.0"), { recursive: true });
+		await writeFile(join(layout.gjcPrefix, "0.23.0", "marker"), "old-copy");
+		const runner: GjcInstallRunner = async (command, cwd) => {
+			if (command[1] === "--version") {
+				await rm(cwd, { recursive: true, force: true });
+				return { exitCode: 0, stdout: "gjc/0.23.0", stderr: "" };
+			}
+			return await baseRunner(command, cwd);
+		};
+		await expect(installPinnedGjc({ home: directory, version: "0.23.0", runner })).rejects.toThrow();
+		expect(await readFile(join(layout.gjcPrefix, "0.23.0", "marker"), "utf8")).toBe("old-copy");
+		const entries = await readdir(layout.gjcPrefix);
+		expect(entries.filter((name) => name.startsWith(".replacing-"))).toEqual([]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("reclaim removes an aside only when the version dir carries the current receipt", async () => {
+	const directory = await home();
+	try {
+		const layout = homeLayout(directory);
+		const versionDir = join(layout.gjcPrefix, "0.23.0");
+		await mkdir(join(versionDir, "bin"), { recursive: true });
+		await writeFile(join(versionDir, ".lane-switch-patch.sha256"), await combinedDigest());
+		await writeFile(join(versionDir, "bin", "gjc"), "good");
+		await mkdir(join(layout.gjcPrefix, ".replacing-old"), { recursive: true });
+		await writeFile(join(layout.gjcPrefix, ".replacing-old", "marker"), "old");
+		const runner: GjcInstallRunner = async (command) => ({
+			exitCode: 0,
+			stdout: command[1] === "--version" ? "gjc/0.23.0" : "",
+			stderr: "",
+		});
+		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		const entries = await readdir(layout.gjcPrefix);
+		expect(entries).not.toContain(".replacing-old");
+		expect(entries).toContain("0.23.0");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("reclaim keeps an aside when the version dir lacks the current receipt", async () => {
+	const directory = await home();
+	try {
+		const layout = homeLayout(directory);
+		const versionDir = join(layout.gjcPrefix, "0.23.0");
+		await mkdir(versionDir, { recursive: true });
+		await writeFile(join(versionDir, "marker"), "stale");
+		const aside = join(layout.gjcPrefix, ".replacing-old");
+		await mkdir(aside, { recursive: true });
+		await writeFile(join(aside, "marker"), "aside");
+		const failing: GjcInstallRunner = async () => ({ exitCode: 1, stdout: "", stderr: "registry unavailable" });
+		await expect(installPinnedGjc({ home: directory, version: "0.23.0", runner: failing })).rejects.toThrow();
+		expect(await readFile(join(aside, "marker"), "utf8")).toBe("aside");
+		expect(await readFile(join(layout.gjcPrefix, "0.23.0", "marker"), "utf8")).toBe("stale");
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

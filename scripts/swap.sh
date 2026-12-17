@@ -82,12 +82,20 @@ refuse() {
 }
 # Per-run staging dirs carry the owning swap's pid; a dead owner's dir and the
 # old in-place .<name>.swap temp files are leftovers from an interrupted swap.
+# An ownerless dir is reclaimed only when it is older than this reclaim, so a
+# concurrent swap's fresh staging is left alone.
 reclaim_stage() {
-	local dir pid name
+	local dir pid name mtime start
+	start=$(date +%s)
 	for dir in "$BIN"/.swap-staging-*; do
 		[[ -d $dir && ! -L $dir ]] || continue
 		pid=$(cat -- "$dir/.owner" 2>/dev/null) || pid=
-		if [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then continue; fi
+		if [[ ! $pid =~ ^[1-9][0-9]*$ ]]; then
+			mtime=$(stat -c %Y -- "$dir" 2>/dev/null) || mtime=$start
+			((mtime >= start)) && continue
+		elif kill -0 "$pid" 2>/dev/null; then
+			continue
+		fi
 		rm -rf -- "$dir" 2>/dev/null || true
 	done
 	for name in "${DESTS[@]}"; do
@@ -316,7 +324,11 @@ parked=$(awk '$2=="awaiting_operator"||$2=="stalled"||$2=="awaiting_checks" { pr
 [[ -z $stale ]] || log "rows with no session are not running: ${stale//$'\n'/ }"
 [[ -z $parked ]] || log "lanes that hold no process: ${parked//$'\n'/ }"
 
-# 3. Restore point from the running gateway.
+# 3. Serialize the swap, then take the restore point from the running gateway.
+command -v flock >/dev/null 2>&1 || refuse flock-missing
+: >>"$BIN/.swap.lock" || refuse "swap-lock $BIN/.swap.lock"
+exec 9>>"$BIN/.swap.lock" || refuse "swap-lock $BIN/.swap.lock"
+flock -n 9 || refuse swap-locked
 mkdir -p "$B/bin" || refuse "backup-dir $B"
 : >"$R"
 reclaim_stage

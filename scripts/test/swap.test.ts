@@ -10,6 +10,7 @@ import {
 	readlinkSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -347,6 +348,44 @@ describe("swap.sh", () => {
 			(name) => name.startsWith(".swap-staging-") && name !== ".swap-staging-live",
 		);
 		expect(staging).toEqual([]);
+	});
+
+	test("an ownerless fresh staging dir is preserved and an old ownerless one is reclaimed", () => {
+		const h = makeHome();
+		const fresh = join(h.bin, ".swap-staging-fresh");
+		const old = join(h.bin, ".swap-staging-old");
+		mkdirSync(fresh);
+		mkdirSync(old);
+		const future = new Date(Date.now() + 60_000);
+		const past = new Date(Date.now() - 60_000);
+		utimesSync(fresh, future, future);
+		utimesSync(old, past, past);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		expect(existsSync(fresh)).toBe(true);
+		expect(existsSync(old)).toBe(false);
+	});
+
+	test("a concurrent swap holding the lock is refused before any change", async () => {
+		const h = makeHome();
+		const lock = join(h.bin, ".swap.lock");
+		const holder = Bun.spawn(["flock", lock, "sleep", "5"], { stdout: "ignore", stderr: "ignore" });
+		try {
+			for (let attempt = 0; attempt < 100; attempt++) {
+				const probe = Bun.spawnSync(["flock", "-n", lock, "/bin/true"]);
+				if (probe.exitCode !== 0) break;
+				await Bun.sleep(20);
+			}
+			const before = readFileSync(join(h.bin, "gajaeway-admin"), "utf8");
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(2);
+			expect(output(result)).toContain("RESULT REFUSED reason=swap-locked");
+			expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe(before);
+			expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+		} finally {
+			holder.kill();
+			await holder.exited;
+		}
 	});
 
 	test("a failed binary move before any gjc work leaves the prefix and link alone", () => {

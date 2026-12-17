@@ -143,20 +143,57 @@ async function pruneVersions(prefix: string, keep: readonly string[]): Promise<v
 		if (!retained.has(version)) await rm(join(prefix, version), { recursive: true, force: true });
 }
 
-const STALE_INSTALL_DIR = /^\.(?:staging|replacing)-/;
+const STALE_STAGING_DIR = /^\.staging-/;
+const STALE_REPLACING_DIR = /^\.replacing-/;
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
 
 /**
- * Remove staging and replacement directories left behind by an install that was
+ * Remove staging dirs and replaced copies left behind by an install that was
  * killed partway. Callers hold the update lease, so no live install owns them.
+ * A .replacing-* dir is only removed when the live version dir exists and has
+ * the current receipt; otherwise it is the only working copy and is restored.
  */
-async function reclaimStaleInstallDirs(prefix: string): Promise<void> {
+async function reclaimStaleInstallDirs(prefix: string, version: string): Promise<void> {
+	const versionDir = join(prefix, version);
+	const digest = laneSwitchDigest(version);
 	const entries = await readdir(prefix, { withFileTypes: true }).catch(() => []);
 	for (const entry of entries) {
-		if (!entry.isDirectory() || !STALE_INSTALL_DIR.test(entry.name)) continue;
-		await rm(join(prefix, entry.name), { recursive: true, force: true }).catch((error) => {
-			console.error(
-				`warning: could not remove stale gjc install directory ${entry.name}: ${error instanceof Error ? error.message : String(error)}`,
-			);
+		if (!entry.isDirectory()) continue;
+		const dir = join(prefix, entry.name);
+		if (STALE_STAGING_DIR.test(entry.name)) {
+			await rm(dir, { recursive: true, force: true }).catch((error) => {
+				console.error(`warning: could not remove stale gjc install directory ${entry.name}: ${errorMessage(error)}`);
+			});
+			continue;
+		}
+		if (!STALE_REPLACING_DIR.test(entry.name)) continue;
+		const versionInfo = await lstat(versionDir).catch(() => undefined);
+		if (versionInfo === undefined) {
+			try {
+				await rename(dir, versionDir);
+			} catch (error) {
+				throw new Error(
+					`could not restore replaced gjc directory ${entry.name} to ${versionDir}: ${errorMessage(error)}`,
+					{ cause: error },
+				);
+			}
+			console.error(`gjc_replaced_restored version=${version} aside=${entry.name}`);
+			continue;
+		}
+		if (!versionInfo.isDirectory()) continue;
+		const receipt =
+			digest === undefined
+				? digest
+				: await readFile(join(versionDir, LANE_SWITCH_RECEIPT), "utf8").catch(() => undefined);
+		if (digest !== undefined && receipt !== digest) {
+			console.error(`gjc_replaced_kept version=${version} aside=${entry.name} reason=version-receipt-not-current`);
+			continue;
+		}
+		await rm(dir, { recursive: true, force: true }).catch((error) => {
+			console.error(`warning: could not remove replaced gjc directory ${entry.name}: ${errorMessage(error)}`);
 		});
 	}
 }
@@ -177,7 +214,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 	const runner = options.runner ?? defaultRunner;
 	await mkdir(layout.gjcPrefix, { recursive: true, mode: 0o700 });
 	await chmod(layout.gjcPrefix, 0o700);
-	await reclaimStaleInstallDirs(layout.gjcPrefix);
+	await reclaimStaleInstallDirs(layout.gjcPrefix, version);
 
 	const versionDir = join(layout.gjcPrefix, version);
 	let staging: string | undefined;
@@ -233,14 +270,20 @@ export async function installPinnedGjcWithoutFlip(options: {
 					await rename(staging, versionDir);
 					staging = undefined;
 				} catch (error) {
-					await rename(aside, versionDir).catch(() => undefined);
+					try {
+						await rename(aside, versionDir);
+					} catch (restoreError) {
+						throw new Error(
+							`could not restore replaced gjc directory ${aside} to ${versionDir}: ${errorMessage(restoreError)}`,
+							{ cause: restoreError },
+						);
+					}
 					throw error;
 				}
 				await rm(aside, { recursive: true, force: true }).catch((error) => {
-					console.error(
-						`warning: could not remove replaced gjc directory ${aside}: ${error instanceof Error ? error.message : String(error)}`,
-					);
+					console.error(`warning: could not remove replaced gjc directory ${aside}: ${errorMessage(error)}`);
 				});
+				await reclaimStaleInstallDirs(layout.gjcPrefix, version);
 			} else {
 				await rename(staging, versionDir);
 				staging = undefined;
