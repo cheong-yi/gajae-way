@@ -43,3 +43,9 @@ Preconditions:
 
 - On `pp-20261216T214440Z`, plain `work retire` exited 1 with `not retired: firstmate_scoped_release_required`. `release-lane.py` exited 0 for `pp-20261216T214440Z` and `fmc-20261216T214636Z`: approval recorded with `accept_outcome`, lane retired with `preserved=True`, slot freed, worktree kept, and the runtime-state dirty check passed.
 - `release-held-by-abandonment` and `release-after-child-report` were not driven live; their unit tests are named in the feature file.
+
+## Observed in the full sweep 2026-12-17
+
+- On `slf2-20261217T044612Z`, plain `work retire` exited 1 with `not retired: firstmate_scoped_release_required`. `release-lane.py` exited 0: approval recorded with `accept_outcome`, lane retired with `preserved=True`, slot freed, worktree kept.
+- `release-lane.py` exited 0 for `fmc-20261217T045724Z` and `pp-20261217T043944Z` with the same preserved release. On `fmc`, `git status --short` showed only `.gjc/_session-308e203c-7bad-4994-8419-031d31830c6a/runtime/...` and `.gjc/state/sdk/...` untracked runtime state. The session JSONL for `slf2-20261217T044612Z`, `fmc-20261217T045724Z`, and `pp-20261217T043944Z` was still present after release.
+- `release-held-by-abandonment` and `release-after-child-report` stayed unit-tested only; their unit tests are named in the feature file.

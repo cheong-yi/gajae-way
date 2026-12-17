@@ -67,3 +67,8 @@ Add NOTES.md with the exact line "pane-parent: <run>". Commit it. Stop after tha
 ## Observed in the full sweep 2026-12-16
 
 - Run `pp-20261216T214440Z`, operator-bot stand-in: `scripts/operator-post.py channel 1582876257916559492` returned `parent_id=1570682840037728449`, the expected live `repo-gajae-way` channel. Lane `pp-20261216T214440Z` ended `attempt_ended` at 21:45:45.030Z in session `8a08d9a4-a27d-42fa-9cc2-63f428b9a76f`; `release-lane.py` exited 0 and the repository was destroyed after release.
+
+## Observed in the full sweep 2026-12-17
+
+- Run `pp-20261217T043944Z`, operator-bot stand-in: `scripts/operator-post.py channel 1582980690113331365` returned `thread_id=1582980690113331365` and `parent_id=1570682840037728449`, the expected live `repo-gajae-way` channel. The `firstmate-pane/lane/pp-20261217T043944Z` meta row recorded `childOrigin.parentId: 1570682840037728449` and `parentOrigin.conversationId: 1582980599776284763`. Lane `pp-20261217T043944Z` ended `attempt_ended` at 04:40:45.944Z in session `3ff3d7d4-9205-4a21-a209-e4d125d4d6ee`; `release-lane.py` exited 0 and kept the worktree.
+- `fallback-parent` and the recorded-parent no-parent path stayed unit-tested only; `pane-order-check.sh` exited 0 in `det-20261217T042504Z`.

@@ -55,3 +55,8 @@ Steps:
 
 - Monitor `5cd95fc9-2356-48af-afb8-52b5aeee38ac`, name `pr-966-watch-prw-20261216T223214Z`, watched PR 966 (created 2026-12-14T03:55:01Z and still watched on 2026-12-16, showing no age limit). `gajaeway monitors inspect` before removal showed one delivered `pr.changed` event `afc020f1-4ecf-4caa-b90c-c362ce839f0f` at 22:32:17.004Z and no further event on later quiet ticks. The Discord note appeared at 22:32:27.620Z and mentioned only `<@1557246454714736723>`, with no owner or human mention.
 - `gajaeway monitors remove 5cd95fc9-2356-48af-afb8-52b5aeee38ac` returned `{"removed":true}`, the monitor list count became 0, and the state file was removed. The merge/close final line and the removal after it stay script-tested only; no owned pull request was closed live.
+
+## Observed in the full sweep 2026-12-17
+
+- Monitor `8fbde01a-c83a-4f79-8e0f-4c6b325b5b23`, name `pr-966-watch-prw-20261217T043600Z`, watched PR 966 (opened 2026-12-14 and still open on 2026-12-17). `gajaeway monitors inspect` showed one delivered `pr.changed` event `b32b35de-1bfb-400c-a8ef-dd86ee8d4b02` at 04:36:03.531Z with head `9f9bcc8`. The persona authored the note at 04:36:12.825Z and the gateway confirmed one delivery at 04:36:12.836Z to channel `1511208447939706972` with text `<@1557246454714736723> Monitor pr-966-watch-prw-20261217T043600Z: PR #966 ...`, mentioning only the review bot. A later quiet tick left `recentEvents` at one event.
+- `gajaeway monitors remove 8fbde01a-c83a-4f79-8e0f-4c6b325b5b23` returned `{"removed":true}`, the script monitor was absent from `gajaeway monitors list`, and the state file was removed. The merge/close final line and the removal after it stay script-tested only; no owned pull request was closed live.

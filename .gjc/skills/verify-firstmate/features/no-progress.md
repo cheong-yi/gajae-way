@@ -45,3 +45,7 @@ Steps:
 ## Observed in the full sweep 2026-12-16
 
 - Run `nop-20261216T222656Z`, session `100edc3d-44da-4132-8654-a97d062bae7e`, started with `--no-prewalk` and `prewalk:false`. The session JSONL held one hidden `prewalk-notice` at index 25 at 22:27:14.271Z with `no_progress read repeated 8 times`. The gateway log recorded `work_no_progress opRef=gw-work-nop-20261216t222656z-01ma0fembcgq21117zygpjvrc7 session=100edc3d-44da-4132-8654-a97d062bae7e source=lane_policy` at 22:27:14.296Z. The job ended `attempt_ended` at 22:27:14.385Z with one attempt and no successor.
+
+## Observed in the full sweep 2026-12-17
+
+- Run `nop-20261217T043433Z`, session `015bc6f2-b033-4bb4-89a9-eb63a62439f2`, started with `--no-prewalk` and `prewalk:false` on a README.md repository. The session JSONL recorded eight `read` calls for `README.md` at indexes 9 through 23, then one hidden `prewalk-notice` at index 25 at 04:34:52.632Z with `no_progress read repeated 8 times`. The gateway log recorded `work_no_progress opRef=gw-work-nop-20261217t043433z-01ma14fr04rsra17cen2y15scv session=015bc6f2-b033-4bb4-89a9-eb63a62439f2 source=lane_policy` at 04:34:52.657Z. The lane job record held `terminal {kind: local, reasonCode: no_progress}` at 04:34:52.656Z and ended `attempt_ended` at 04:34:52.741Z with one attempt and no successor. No gateway session close was logged and `work status` kept answering after the stop.

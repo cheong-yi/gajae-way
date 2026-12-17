@@ -40,3 +40,8 @@ Preconditions:
 
 - Run `pp-20261216T214440Z`: the gateway log recorded `firstmate_pane_open_sent name=pp-20261216T214440Z` at 21:45:08.087Z, before the lane attempt started at 21:45:21.820Z. The assignment thread `1582876145102360737` got the first mate's reply at 21:45:18.573Z saying the pane was open and no lane existed yet.
 - The pane thread `1582876257916559492` made two tool calls: `gajaeway work start pp-20261216T214440Z --cwd ...` at 21:45:16.977Z, then a read-only `gajaeway work inspect ...` at 21:45:49.113Z. It made no edit. The lane session `8a08d9a4-a27d-42fa-9cc2-63f428b9a76f` ended `attempt_ended` at 21:45:45.030Z. `pane-order-check.sh` exited 0 in run `det-20261216T230940Z`.
+
+## Observed in the full sweep 2026-12-17
+
+- Run `pp-20261217T043944Z`: the gateway logged `firstmate_pane_open_sent name=pp-20261217T043944Z` at 04:40:06.680Z, before `work_parent_resolved verb=start name=pp-20261217T043944Z` at 04:40:17.440Z and the lane attempt start at 04:40:22.100Z. The pane session `d9dc94c9-cd4e-4d5a-b404-082785ec5463` made two tool calls: `gajaeway work start pp-20261217T043944Z --cwd ...` at 04:40:15.952Z, then a read-only `gajaeway work inspect ... --task ... --op ...; git log --oneline` at 04:40:49.757Z. It made no edit. The worktree top commit remained `b899197 Add NOTES.md with pane-parent marker`, and the lane session `3ff3d7d4-9205-4a21-a209-e4d125d4d6ee` ended `attempt_ended` at 04:40:45.944Z.
+- `pane-order-check.sh` exited 0 in `det-20261217T042504Z`; the pane claim, replay, and close-dead-session paths stayed unit-tested only.
