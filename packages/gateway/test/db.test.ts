@@ -215,7 +215,6 @@ test("adds quarantine diagnostics to existing memory intents", async () => {
 		const legacy = new Database(path);
 		legacy.exec(
 			"DROP TABLE firstmate_release_receipts; DROP TABLE firstmate_release_intents; DROP TABLE firstmate_approvals; DROP TABLE firstmate_attempts; DROP TABLE firstmate_abandonments; DROP TABLE firstmate_assignments; DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; ALTER TABLE memory_intents DROP COLUMN quarantine_reason; ALTER TABLE memory_intents DROP COLUMN attempts; ALTER TABLE deliveries DROP COLUMN last_error; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 23",
-
 		);
 		legacy.close();
 
@@ -293,7 +292,6 @@ test("adds last_error to existing deliveries without touching their state (#171)
 		const legacy = new Database(path);
 		legacy.exec(
 			"DROP TABLE firstmate_release_receipts; DROP TABLE firstmate_release_intents; DROP TABLE firstmate_approvals; DROP TABLE firstmate_attempts; DROP TABLE firstmate_abandonments; DROP TABLE firstmate_assignments; ALTER TABLE deliveries DROP COLUMN last_error; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 26",
-
 		);
 		legacy.close();
 
@@ -346,9 +344,9 @@ test("schema 51 fences native continuous checkpoint state and preserves open eve
 		expect(database.schemaVersion).toBeGreaterThan(50);
 		database.close();
 		const baseView = new Database(path);
-		expect(
-			baseView.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
-		).toEqual({ version: LATEST_SCHEMA_VERSION });
+		expect(baseView.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
+			version: LATEST_SCHEMA_VERSION,
+		});
 		// A schema-50 database carrying native checkpoint state still upgrades in place with its open event intact.
 		baseView.exec("DELETE FROM schema_migrations WHERE version > 50 AND version < 1000");
 		baseView.close();

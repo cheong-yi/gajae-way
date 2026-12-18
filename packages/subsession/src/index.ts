@@ -26,8 +26,8 @@ export {
 export {
 	type AwaitingChecks,
 	type AwaitingChecksInput,
-	abortJob,
 	abandonCompletionResteer,
+	abortJob,
 	acknowledgeHold,
 	appendAttempt,
 	applyReconciliation,
@@ -54,9 +54,9 @@ export {
 	type ReconciliationClass,
 	type RepositoryFacts,
 	recordChecksRetry,
+	recordCompletionResteer,
 	reopenCompletedJob,
 	retireHeldJob,
-	recordCompletionResteer,
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "./job";

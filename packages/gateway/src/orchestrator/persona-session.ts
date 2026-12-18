@@ -1,11 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import {
-	type GatewayHoldReport,
-	type PromptImage,
-	SILENCE_TOKENS,
-	WORK_REFUSAL_CODES,
-} from "@gajae-gateway/protocol";
+import { type GatewayHoldReport, type PromptImage, SILENCE_TOKENS, WORK_REFUSAL_CODES } from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,

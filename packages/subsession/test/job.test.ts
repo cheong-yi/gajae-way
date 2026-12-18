@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-	abortJob,
 	abandonCompletionResteer,
+	abortJob,
 	appendAttempt,
 	applyReconciliation,
 	classifyWorkEvidence,
@@ -19,8 +19,8 @@ import {
 	projectAttemptOutcome,
 	type RepositoryFacts,
 	recordChecksRetry,
-	reopenCompletedJob,
 	recordCompletionResteer,
+	reopenCompletedJob,
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "../src/job";

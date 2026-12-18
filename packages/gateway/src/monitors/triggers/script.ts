@@ -44,8 +44,7 @@ export async function startScript(
 				const limit = 64 * 1024;
 				const complete = !expired && code === 0 && output.length <= limit;
 				// A quiet, successful run submits nothing; incomplete runs still report so failures surface.
-				if (!stopped && (!complete || output.trim().length > 0))
-					fire(output.slice(0, limit), complete);
+				if (!stopped && (!complete || output.trim().length > 0)) fire(output.slice(0, limit), complete);
 			} finally {
 				clearTimeout(timer);
 			}

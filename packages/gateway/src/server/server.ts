@@ -111,6 +111,7 @@ import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
+import { commandCompletionCheck } from "../orchestrator/completion-check";
 import {
 	lanePaneRecorded,
 	markPaneClosed,
@@ -122,7 +123,6 @@ import {
 	readLanePane,
 	saveChildPane,
 } from "../orchestrator/firstmate-pane";
-import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { runGit } from "../orchestrator/git-command";
 import { LaneGovernor, laneJobIdentity } from "../orchestrator/lane-governor";
