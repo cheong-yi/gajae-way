@@ -3497,7 +3497,6 @@ export class WorkLaneManager {
 			binding: Awaited<ReturnType<SessionPort["bind"]>>;
 			runtime: WorkAttemptRuntime;
 			notice: { readonly text: string; readonly hash: string } | undefined;
-			sendText: string;
 		};
 		// The exact binding this call's fresh correction bind left: first the empty binding it binds
 		// into, then whatever bind recorded there. A bind-wait retry continues only from it, and a
@@ -3657,12 +3656,9 @@ export class WorkLaneManager {
 							sessionId: binding.sessionId,
 							startedAt: runtime.startedAt,
 						});
-						// Read the operator directives before the attempt is recorded: a failing read is a
-						// proven pre-send failure, never a send whose delivery is uncertain.
-						const sendText = this.#withDirectives(input.text, runtime);
 						// Reserve mapped ownership before releasing shared admission; transport follows commit.
 						this.#prepareAttempt(runtime, record, context.firstmate);
-						return { binding, runtime, notice, sendText };
+						return { binding, runtime, notice };
 					}),
 				{ ...WORK_BIND_BROKER_WAIT, ...this.#options.brokerWait },
 			).catch((error: unknown) => {
@@ -3693,7 +3689,7 @@ export class WorkLaneManager {
 			throw error;
 		}
 		this.#live();
-		const { binding, runtime, notice, sendText } = prepared;
+		const { binding, runtime, notice } = prepared;
 		const opRef = runtime.opRef;
 
 		if (context.runCall?.active && !this.#detachedOwners.has(context.runCall.owner)) {
@@ -3725,7 +3721,7 @@ export class WorkLaneManager {
 		}
 		return this.#sendPrepared(
 			observer,
-			sendText,
+			input.text,
 			notice?.text,
 			binding.startupModelApplied === true ? undefined : input.model,
 			prompt,
@@ -4330,11 +4326,6 @@ export class WorkLaneManager {
 			}
 		}
 		return directives.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-	}
-	#withDirectives(text: string, runtime: WorkAttemptRuntime): string {
-		const scope = laneDirectiveScope(runtime);
-		const active = this.#directives().filter((directive) => directiveApplies(directive, scope));
-		return active.length === 0 ? text : `${directiveText(active, "standing")}\n\n${text}`;
 	}
 	#activeDirectives(runtime: WorkAttemptRuntime): WorkDirective[] {
 		const scope = laneDirectiveScope(runtime);
