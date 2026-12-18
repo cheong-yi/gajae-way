@@ -33,6 +33,7 @@ import {
 	TranscriptIncompleteError,
 } from "@gajae-gateway/subsession";
 import { DEFAULT_SESSIONS_BUSY_STALL_MS, type GjcModelSelection, type GjcServiceTier } from "../config";
+import { installLaneGuard } from "../guard/gh-guard";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
 	BROKER_PROMPT_BUSY_REFUSAL,
@@ -43,7 +44,7 @@ import {
 	type OwnedBrokerBinding,
 } from "../store/groups/bindings";
 import type { WriteTx } from "../store/tx";
-import { GjcCliUnavailableError, GjcCommandQueueTimeoutError, isBrokerUnavailable } from "./broker";
+import { GjcCliUnavailableError, GjcCommandQueueTimeoutError, isBrokerUnavailable, isCliQueueTimeout } from "./broker";
 import {
 	type FailedTransportCause,
 	type FailedTurnEvidence,
@@ -71,6 +72,16 @@ const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhi
 
 type RequestObservation = <T>(work: () => Promise<T>, mode?: "dispatch") => Promise<T>;
 const observeWithoutDeadline: RequestObservation = (work) => work();
+
+class PromptSubmissionDeadlineExpiredError extends GjcCliError {
+	constructor() {
+		super("gjc sdk turn.prompt submission deadline expired", 0, "", {
+			code: "submission_deadline_expired",
+			refused: true,
+		});
+		this.name = "PromptSubmissionDeadlineExpiredError";
+	}
+}
 
 /** `anthropic/claude-opus-5-5:xhigh` → model id + thinking level; a string without a known level suffix is returned whole. */
 export function splitThinkingSuffix(selection: string): { readonly model: string; readonly thinking?: string } {
@@ -146,6 +157,8 @@ export function isSilentReply(text: string): boolean {
 export interface SessionPort {
 	/** Positive local non-admission evidence, not native execution-end proof. */
 	promptRefusal?(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined;
+	/** Only the owning journal can prove that dispatch never started. */
+	promptIntentAbsent?(input: { sessionId: string; repo: string; opRef: string }): boolean;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
 	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
@@ -354,6 +367,8 @@ export interface SessionSendInput {
 	readonly codingRegister?: boolean;
 	/** How long a `busy` refusal is retried before it surfaces as a failure. */
 	readonly busyWaitMs?: number;
+	/** Absolute deadline (epoch ms) after which no prompt may be accepted, including after busy re-arms. */
+	readonly sendDeadlineAtMs?: number;
 	/**
 	 * How long a `busy` host may show no progress (activity stamp and transcript
 	 * unchanged) before the wait gives up with `SessionBusyStalledError` (#687).
@@ -617,6 +632,8 @@ export class SessionBusyStalledError extends Error {
 }
 
 export interface BrokerSessionPortOptions {
+	/** Required for work hosts; other origins do not install lane tools. */
+	readonly gatewayHome?: string;
 	readonly database: Store;
 	readonly cli: CliRunner;
 	readonly tailRunner: TailRunner;
@@ -731,6 +748,7 @@ type SignaledHost = {
  * transport: it neither discovers an endpoint nor opens an authenticated socket.
  */
 export class BrokerSessionPort implements SessionPort {
+	readonly #gatewayHome?: string;
 	readonly #database: Store;
 	readonly #cli: CliRunner;
 	readonly #tailRunner: TailRunner;
@@ -743,6 +761,7 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #onBindingPersisted?: (tx: WriteTx, binding: OwnedBrokerBinding) => void;
 
 	constructor(options: BrokerSessionPortOptions) {
+		this.#gatewayHome = options.gatewayHome;
 		this.#database = options.database;
 		this.#authority = { ...options.authority };
 		this.#database.bindings.assertAuthority(this.#authority);
@@ -813,6 +832,14 @@ export class BrokerSessionPort implements SessionPort {
 		return pending;
 	}
 
+	// GJC applies these fields to the hosted process, not the shared SDK client or relay.
+	#launchEnvironment(originKey: string) {
+		const prefix = "work/task/";
+		if (!originKey.startsWith(prefix)) return undefined;
+		if (!this.#gatewayHome) throw new Error("work session requires gateway home for lane tools");
+		return installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
+	}
+
 	async #bind(input: SessionBindInput): Promise<SessionBinding> {
 		this.#database.bindings.assertAuthority(this.#authority);
 		if (!Number.isSafeInteger(input.epoch) || input.epoch < 0)
@@ -835,7 +862,12 @@ export class BrokerSessionPort implements SessionPort {
 				if (typeof createdRepo !== "string")
 					throw new Error("pending session.create intent does not contain a valid workspace");
 				this.#assertOwned({ sessionId: existing.sessionId, repo: createdRepo });
-				const request = sessionCreateInput(input.repo, input.model, createRequestEnv(pendingCreate.requestJson));
+				const request = sessionCreateInput(
+					input.repo,
+					input.model,
+					this.#launchEnvironment(input.originKey),
+					createRequestEnv(pendingCreate.requestJson),
+				);
 				if (pendingCreate.requestJson !== request) {
 					assertControlAllowed("session.close", { operatorApproval: true });
 					try {
@@ -902,10 +934,10 @@ export class BrokerSessionPort implements SessionPort {
 								epoch: input.epoch,
 							});
 						} catch (error) {
-							// A broker that went away mid-resume says nothing about the
-							// session: the caller waits for it rather than replacing a
-							// resumable session with a cold one.
-							if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
+							// Neither local queue saturation nor broker unavailability
+							// proves the saved session needs a cold replacement.
+							if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+								throw error;
 							// Saved authority cannot be resumed: replace it below.
 							console.error(
 								`session_resume_failed origin=${input.originKey} epoch=${input.epoch} session=${existing.sessionId} path=bind detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
@@ -918,8 +950,9 @@ export class BrokerSessionPort implements SessionPort {
 				// An unavailable broker cannot vouch for the persisted session; reusing
 				// it would only move the failure to the first send, where it is no
 				// longer retryable. Surface it so the caller can wait for readiness.
-				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
-				// Any other inspect failure (unparsable output, timeout) keeps the binding.
+				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+					throw error;
+				// Any other inspect failure (unparsable output, process timeout) keeps the binding.
 				indexed = true;
 			}
 			if (indexed) {
@@ -953,6 +986,7 @@ export class BrokerSessionPort implements SessionPort {
 		let requestJson = sessionCreateInput(
 			input.repo,
 			input.model,
+			this.#launchEnvironment(input.originKey),
 			journaled ? createRequestEnv(journaled.requestJson) : laneEnv(input.prewalk),
 		);
 		let intent = this.#beginOperation(
@@ -997,7 +1031,12 @@ export class BrokerSessionPort implements SessionPort {
 			}
 			// The replacement is a new session, so it takes the live flag rather than
 			// the retired create's env.
-			requestJson = sessionCreateInput(input.repo, input.model, laneEnv(input.prewalk));
+			requestJson = sessionCreateInput(
+				input.repo,
+				input.model,
+				this.#launchEnvironment(input.originKey),
+				laneEnv(input.prewalk),
+			);
 			intent = this.#beginOperation("session.create", createScope(input), `gw-bind-${randomUUID()}`, () => requestJson);
 			if (intent.requestJson !== requestJson) {
 				throw new Error(
@@ -1228,7 +1267,8 @@ export class BrokerSessionPort implements SessionPort {
 				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
-				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
+				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+					throw error;
 				const code = sdkErrorCode(error);
 				if (!isSessionGoneCode(code)) return;
 				lastCode = code;
@@ -1643,8 +1683,8 @@ export class BrokerSessionPort implements SessionPort {
 							sessionId: input.sessionId,
 							sessionPath,
 							cwd: input.repo,
+							...launchEnvironment(this.#launchEnvironment(input.originKey), laneEnv(input.prewalk)),
 							readinessTimeoutMs: SESSION_CREATE_READINESS_MS,
-							...(laneEnv(input.prewalk) ? { env: laneEnv(input.prewalk) } : {}),
 						}),
 					]),
 					"session.resume",
@@ -1654,15 +1694,32 @@ export class BrokerSessionPort implements SessionPort {
 				// A refused request never restored anything. Every other failure -
 				// including the CLI's `operation_failed` (outcome unknown), which is
 				// also how it reports a broker invalid_input - is settled by inspect.
-				if (sdkErrorCode(error) === "invalid_input" || sdkErrorCode(error) === "idempotency_conflict")
-					throw sanitizeSdkFailure(error);
+				// An idempotency conflict is different: an earlier request under this
+				// key (for example a base-version resume without lane env) may have
+				// completed and made the session live. Let the post-request liveness
+				// read reconcile that host before the caller considers replacement.
+				if (sdkErrorCode(error) === "invalid_input") throw sanitizeSdkFailure(error);
 				failure = error;
 			}
 			const resumed = await this.#readLiveness(input);
 			if (!resumable(resumed) || resumed.live !== true) {
+				if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict") {
+					// The conflicting request did not run; a prior request under this key
+					// may still have left a host behind. Until liveness proves the session
+					// dead (or gone), replacing it could orphan that host.
+					if (resumed.live !== false && !resumed.disowned && resumed.deleted !== true)
+						throw new GjcCliUnavailableError(`session.resume conflict for ${input.sessionId} has unresolved liveness`);
+					console.info(
+						`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=${resumed.live}`,
+					);
+				}
 				if (failure !== undefined) throw sanitizeSdkFailure(failure);
 				throw new Error(`session.resume did not restore live authority for ${input.sessionId}`);
 			}
+			if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict")
+				console.info(
+					`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=true`,
+				);
 		}
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
@@ -1674,6 +1731,8 @@ export class BrokerSessionPort implements SessionPort {
 		this.#assertOwned(input);
 		assertValidOpRef(input.opRef);
 		if (input.text.trim().length === 0) throw new OpRefError("prompt text must not be empty");
+		if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
+			throw new PromptSubmissionDeadlineExpiredError();
 		const text = renderPrompt(input.systemPreamble, input.text);
 		// `turn.prompt` is not idempotent at the broker (a reused clientRef is
 		// refused), so the gateway journals it: intent before the relay call,
@@ -1764,26 +1823,41 @@ export class BrokerSessionPort implements SessionPort {
 		const stallMs = input.busyStallMs ?? DEFAULT_SESSIONS_BUSY_STALL_MS;
 		// A configured stall bound is always reachable: the busy wait outlasts it
 		// by one sample, so a wedged host is replaced rather than requeued forever.
-		const deadline =
+		const configuredDeadline =
 			this.#now() +
 			Math.max(
 				input.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS,
 				input.busyStallMs === undefined ? 0 : input.busyStallMs + BUSY_PROGRESS_SAMPLE_MS,
 			);
+		const deadline =
+			input.sendDeadlineAtMs === undefined ? configuredDeadline : Math.min(configuredDeadline, input.sendDeadlineAtMs);
 		let waited = false;
 		let submission = intent;
+		let lastBusyError: unknown;
 		// Progress evidence while the host refuses with `busy` (#687): a host that
 		// claims to be busy but never moves its activity stamp or transcript is
 		// wedged, and waiting it out would block the origin until the deadline.
 		let progress: string | undefined;
 		let progressAt = this.#now();
 		let nextSampleAt = 0;
+		const deadlineExpired = () => input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs;
+		const throwDeadlineExpired = (retryingBusy: boolean): never => {
+			// A premature expiry must never look like a possibly accepted prompt:
+			// a fresh intent is dropped, while a busy-retry keeps its authenticated
+			// refusal even after the journal was re-armed for the next write.
+			if (retryingBusy) this.#completeOperation(submission, BROKER_PROMPT_BUSY_REFUSAL);
+			else this.#releaseOperation(intent);
+			if (lastBusyError !== undefined) throw lastBusyError;
+			throw new PromptSubmissionDeadlineExpiredError();
+		};
 		for (;;) {
 			const retryingBusy = isBrokerPromptBusyRefusal(submission);
+			if (deadlineExpired()) throwDeadlineExpired(retryingBusy);
 			if (retryingBusy) {
 				// Never rearm a refusal after expiry. Once armed, the journal
 				// requires a write attempt even if the observation budget runs out.
 				await observe(() => Promise.resolve());
+				if (deadlineExpired()) throwDeadlineExpired(true);
 				submission = this.#database.transaction((tx) =>
 					this.#database.bindings.rearmBrokerPromptOperation(tx, this.#authority, submission),
 				);
@@ -1796,29 +1870,36 @@ export class BrokerSessionPort implements SessionPort {
 				this.#releaseOperation(intent);
 				throw error;
 			}
+			if (deadlineExpired()) throwDeadlineExpired(retryingBusy);
 			let response: RelayResponse;
 			try {
-				response = await observe(
-					() =>
-						relay.control(
-							"turn.prompt",
-							{
-								text,
-								clientRef: input.opRef,
-								...(input.images?.length ? { images: input.images } : {}),
+				response = await observe(async () => {
+					// Relay bound_ready waits can span the submission deadline; recheck
+					// after readiness and again at the write fence.
+					await relay.ready;
+					if (deadlineExpired()) throw new PromptSubmissionDeadlineExpiredError();
+					return await relay.control(
+						"turn.prompt",
+						{
+							text,
+							clientRef: input.opRef,
+							...(input.images?.length ? { images: input.images } : {}),
+						},
+						{
+							beforeWrite: () => {
+								if (deadlineExpired()) throw new PromptSubmissionDeadlineExpiredError();
+								input.beforeWrite?.();
 							},
-							{
-								beforeWrite: input.beforeWrite,
-								onPayloadTooLarge: input.onPayloadTooLarge,
-								...(input.systemPreambleWithoutRebuild !== undefined
-									? { promptTextWithoutRebuild: renderPrompt(input.systemPreambleWithoutRebuild, input.text) }
-									: {}),
-								onRebuildOmitted: input.onRebuildOmitted,
-							},
-						),
-					"dispatch",
-				);
+							onPayloadTooLarge: input.onPayloadTooLarge,
+							...(input.systemPreambleWithoutRebuild !== undefined
+								? { promptTextWithoutRebuild: renderPrompt(input.systemPreambleWithoutRebuild, input.text) }
+								: {}),
+							onRebuildOmitted: input.onRebuildOmitted,
+						},
+					);
+				}, "dispatch");
 			} catch (error) {
+				if (error instanceof PromptSubmissionDeadlineExpiredError) throwDeadlineExpired(retryingBusy);
 				// The retry never reached the host (relay gone before the frame was
 				// written, e.g. the host exited while we waited): the authenticated
 				// busy refusal still stands, so the op stays provably unadmitted (#689).
@@ -1860,6 +1941,7 @@ export class BrokerSessionPort implements SessionPort {
 			}
 			// Preserve the authenticated non-acceptance before deliberately waiting.
 			// A crash here must not look like a possibly accepted submission.
+			lastBusyError = error;
 			this.#completeOperation(submission, BROKER_PROMPT_BUSY_REFUSAL);
 			const sampledAt = this.#now();
 			if (sampledAt >= nextSampleAt) {
@@ -1911,6 +1993,17 @@ export class BrokerSessionPort implements SessionPort {
 		} catch (error) {
 			return unavailable("transcript", String(error));
 		}
+	}
+	promptIntentAbsent(input: { sessionId: string; repo: string; opRef: string }): boolean {
+		this.#assertOwned(input);
+		this.#database.bindings.assertAuthority(this.#authority);
+		return (
+			this.#database.bindings.brokerOperation(
+				this.#authority,
+				"turn.prompt",
+				JSON.stringify([input.sessionId, input.opRef]),
+			) === undefined
+		);
 	}
 	promptRefusal(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined {
 		this.#assertOwned(input);
@@ -3254,6 +3347,9 @@ function sanitizeSdkFailure(error: unknown): Error {
 			stableErrorCode(error.code) ?? "sdk_error",
 			sanitizedDetails(error.details),
 		);
+	// Preserve GjcCommandQueueTimeoutError through sanitization so it can be
+	// properly classified as session_bind_failed during bind/configure phases (#748).
+	if (error instanceof GjcCommandQueueTimeoutError) return error;
 	if (error instanceof GjcCliError) {
 		const code = sdkErrorCode(error) ?? "sdk_error";
 		return new GjcCliError(
@@ -3401,19 +3497,30 @@ function laneEnv(prewalk: boolean | undefined): Record<string, string> | undefin
 	return { GAJAEWAY_LANE_POLICY: "1", ...(prewalk ? { GAJAEWAY_LANE_SWITCH: "1" } : {}) };
 }
 
+/** Merges the lane guard's PATH/config env with the fork's lane policy env. */
+function launchEnvironment(
+	launch: ReturnType<typeof installLaneGuard> | undefined,
+	lane: Record<string, string> | undefined,
+): { env?: Record<string, string>; unsetEnv?: string[] } | undefined {
+	const env = { ...(launch?.env ?? {}), ...(lane ?? {}) };
+	if (!launch && Object.keys(env).length === 0) return undefined;
+	return { ...launch, ...(Object.keys(env).length > 0 ? { env } : {}) };
+}
+
 function sessionCreateInput(
 	repo: string,
 	model: GjcModelSelection | undefined,
-	env: Record<string, string> | undefined,
+	launch: ReturnType<typeof installLaneGuard> | undefined,
+	lane: Record<string, string> | undefined,
 ): string {
 	return JSON.stringify({
 		cwd: repo,
+		...launchEnvironment(launch, lane),
 		// A fresh session host boots the full agent (~10s measured on the persona
 		// host); the runtime's 10s default readiness cutoff turns a slow-but-healthy
 		// cold start into spawn_failed. Use the maximum budget: create is idempotent
 		// under its key either way.
 		readinessTimeoutMs: SESSION_CREATE_READINESS_MS,
-		...(env ? { env } : {}),
 		// session.create takes a bare model id; a `:level` suffix is applied with
 		// thinking.set once the host is up (see bind()).
 		...(typeof model === "string"

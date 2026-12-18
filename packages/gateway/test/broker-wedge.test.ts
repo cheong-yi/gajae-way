@@ -524,6 +524,7 @@ test("a poisoned create rotation inside bind names the correction's pending sess
 		throw new Error(`unexpected command: ${args.join(" ")}`);
 	};
 	const port = new BrokerSessionPort({
+		gatewayHome: home,
 		database,
 		authority,
 		cli: run,

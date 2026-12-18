@@ -32,7 +32,9 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 
 		const legacy = new Database(path);
 		try {
-			legacy.exec("DELETE FROM schema_migrations WHERE version > 45");
+			legacy.exec(
+				"ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version > 45;",
+			);
 			legacy.query("INSERT INTO meta (key, value) VALUES (?, ?)").run("monitor_continuous_coverage:existing", "true");
 		} finally {
 			legacy.close();
@@ -79,6 +81,77 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 	}
 });
 
+test("schema 54 fences operator_cancelled receipts across upgrades, sweep, and adapter replay", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-cancel-schema-"));
+	const path = join(directory, "gateway.db");
+	const originKey = "discord:dm:owner";
+	const messageId = "cancelled-before-upgrade";
+	try {
+		const fresh = await Store.open(path);
+		try {
+			expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			fresh.transaction((tx) =>
+				fresh.inbox.enqueue(tx, {
+					messageId,
+					originKey,
+					originRefJson: '{"platform":"discord","kind":"dm","conversationId":"owner"}',
+					body: "old pending request",
+					receivedAt: "2000-01-01T00:00:00.000Z",
+				}),
+			);
+			fresh.transaction((tx) => fresh.inbox.cancelPending(tx, "restart-52", [messageId]));
+		} finally {
+			fresh.close();
+		}
+
+		// A schema-51 database (from the base feature line) re-applies the marker.
+		const legacy = new Database(path);
+		try {
+			legacy.exec("DELETE FROM schema_migrations WHERE version > 51 AND version < 1000");
+			expect(
+				legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+			).toEqual({ version: 51 });
+		} finally {
+			legacy.close();
+		}
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			// The older received_at would let a base sweeper purge the row; the
+			// cancellation receipt retains it and adapter replay cannot recreate context.
+			upgraded.sweep();
+			expect(upgraded.inbox.messageExists(messageId)).toBe(true);
+			upgraded.transaction((tx) =>
+				upgraded.inbox.contextRecord(tx, {
+					messageId,
+					originKey,
+					body: "old pending request",
+					receivedAt: "2000-01-01T00:00:00.000Z",
+				}),
+			);
+			expect(upgraded.inbox.recentContext(originKey, 10, "1999-01-01T00:00:00.000Z")).toEqual([]);
+		} finally {
+			upgraded.close();
+		}
+
+		const persisted = new Database(path, { readonly: true });
+		try {
+			// Old binaries read this same maximum before allowing any migrations or work.
+			expect(
+				persisted.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+			).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
+			expect(LATEST_SCHEMA_VERSION).toBeGreaterThan(51);
+		} finally {
+			persisted.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 /** Remove broker-authority and v22-v24 schema objects before replaying historical DDL; missing objects are fixture errors. */
 function dropBrokerAuthoritySchema(database: Database): void {
 	dropFirstmateApprovalSchema(database);
@@ -100,6 +173,39 @@ function dropBrokerAuthoritySchema(database: Database): void {
 	])
 		database.exec(`DROP TABLE ${table}`);
 }
+
+test("migration 50 creates origin-scoped aliases on v49 and preserves them on replay", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-alias-migration-"));
+	const path = join(directory, "gateway.db");
+	try {
+		(await Store.open(path)).close();
+		const legacy = new Database(path);
+		legacy.exec("DROP TABLE message_id_aliases; DELETE FROM schema_migrations WHERE version >= 50 AND version < 1000");
+		legacy.close();
+		const upgraded = await Store.open(path);
+		try {
+			upgraded.transaction((tx) => {
+				upgraded.inbox.recordMessageIdAlias(tx, "123", "post/a", "channel/a");
+				upgraded.inbox.recordMessageIdAlias(tx, "123", "post/b", "channel/b");
+			});
+		} finally {
+			upgraded.close();
+		}
+		const partial = new Database(path);
+		partial.exec("DELETE FROM schema_migrations WHERE version >= 50 AND version < 1000");
+		partial.close();
+		const reopened = await Store.open(path);
+		try {
+			expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(reopened.inbox.lookupMessageIdAlias("123", "channel/a")).toBe("post/a");
+			expect(reopened.inbox.lookupMessageIdAlias("123", "channel/b")).toBe("post/b");
+		} finally {
+			reopened.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
 
 test("migrates a migration-001 database to the latest schema", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-drill-"));
@@ -660,7 +766,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 test("FirstMate is one fork migration at schema 1001 after upstream's steps", async () => {
 	const source = await Bun.file(new URL("../src/store/migrations.ts", import.meta.url)).text();
 	const forkSource = await Bun.file(new URL("../src/store/fork-migrations.ts", import.meta.url)).text();
-	expect(LATEST_SCHEMA_VERSION).toBe(48);
+	expect(LATEST_SCHEMA_VERSION).toBe(54);
 	expect(FORK_LATEST_SCHEMA_VERSION).toBe(1005);
 	expect(source).not.toContain("firstmate_");
 	for (const table of [
@@ -1044,7 +1150,7 @@ function schemaMigrationSnapshot(path: string): { version: number; applied_at: s
 	}
 }
 
-test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and runs upstream 47/48", async () => {
+test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and runs upstream 47-54", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-legacy-relabel-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1073,7 +1179,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 			.all();
 		const upstreamRows = after
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version BETWEEN 47 AND 51 ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version BETWEEN 47 AND 54 ORDER BY version",
 			)
 			.all()
 			.map((row) => row.version);
@@ -1103,7 +1209,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 				version: 1001 + index,
 				applied_at: timestamps.get(47 + index)!,
 			});
-		expect(upstreamRows).toEqual([47, 48]);
+		expect(upstreamRows).toEqual([47, 48, 49, 50, 51, 52, 53, 54]);
 		expect(duplicates?.count).toBe(0);
 		for (const table of ["monitor_delivered_facts", "monitor_fact_reservations", "monitor_delivery_facts"])
 			expect(tables.has(table)).toBe(true);
@@ -1124,7 +1230,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 	}
 });
 
-test("a fresh database records upstream 1-48, base 1000 and fork 1001-1005 exactly once", async () => {
+test("a fresh database records upstream 1-54, base 1000 and fork 1001-1005 exactly once", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-fresh-fork-range-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1134,7 +1240,7 @@ test("a fresh database records upstream 1-48, base 1000 and fork 1001-1005 exact
 		fresh.close();
 		const rows = schemaMigrationSnapshot(path);
 		expect(rows.map((row) => row.version)).toEqual([
-			...Array.from({ length: 48 }, (_, index) => index + 1),
+			...Array.from({ length: 54 }, (_, index) => index + 1),
 			1000,
 			1001,
 			1002,
@@ -1378,6 +1484,170 @@ test("a recognized legacy 51 backup stays restorable without mutating the backup
 		expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		expect(migrated.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
 		migrated.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+test("a publication-only schema-47 database upgrades through the merged change-only schema", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v47-collision-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec(
+				"DROP TABLE monitor_delivery_facts; DROP TABLE monitor_fact_reservations; DROP TABLE monitor_delivered_facts; ALTER TABLE monitors DROP COLUMN change_only_policy; ALTER TABLE authored_outputs DROP COLUMN fact_key; ALTER TABLE authored_outputs DROP COLUMN revision; DELETE FROM schema_migrations WHERE version > 47 AND version < 1000;",
+			);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			for (const column of ["publication_json", "change_only_policy"]) {
+				expect(after.query("SELECT 1 FROM pragma_table_info('monitors') WHERE name = ?").get(column)).toBeTruthy();
+			}
+			expect(
+				after
+					.query(
+						"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('monitor_delivered_facts', 'monitor_delivery_facts', 'monitor_fact_reservations') ORDER BY name",
+					)
+					.all(),
+			).toEqual([
+				{ name: "monitor_delivered_facts" },
+				{ name: "monitor_delivery_facts" },
+				{ name: "monitor_fact_reservations" },
+			]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an old-body schema-48 with fork 1005 and data upgrades to 54/1005 with the fresh schema shape and preserves rows", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-schema48-to-54-"));
+	const freshPath = join(directory, "fresh.db");
+	const oldPath = join(directory, "old.db");
+	const schemaShape = (path: string) => {
+		const raw = new Database(path, { readonly: true });
+		try {
+			const objects = raw
+				.query<{ type: string; name: string; tbl_name: string; sql: string | null }, []>(
+					"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND tbl_name <> 'schema_migrations' ORDER BY type, name, tbl_name",
+				)
+				.all();
+			const tables = raw
+				.query<{ name: string }, []>(
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations' ORDER BY name",
+				)
+				.all()
+				.map((row) => row.name);
+			const columns = Object.fromEntries(
+				tables.map((table) => [
+					table,
+					raw
+						.query<{ name: string; type: string; notnull: number; dflt_value: string | null; pk: number }, []>(
+							`PRAGMA table_info(${table})`,
+						)
+						.all(),
+				]),
+			);
+			const indexes = Object.fromEntries(
+				tables.map((table) => [
+					table,
+					raw
+						.query<{ name: string; unique: number; origin: string; partial: number }, []>(
+							`PRAGMA index_list(${table})`,
+						)
+						.all()
+						.sort((left, right) => left.name.localeCompare(right.name)),
+				]),
+			);
+			return { objects, columns, indexes };
+		} finally {
+			raw.close();
+		}
+	};
+	try {
+		const fresh = await Store.open(freshPath);
+		fresh.close();
+		const old = await Store.open(oldPath);
+		old.close();
+		const raw = new Database(oldPath);
+		const oldTimes = new Map([
+			[47, "2026-11-01T00:00:00.000Z"],
+			[48, "2026-11-02T00:00:00.000Z"],
+			[1000, "2026-11-03T00:00:00.000Z"],
+			[1001, "2026-11-04T00:00:00.000Z"],
+			[1002, "2026-11-05T00:00:00.000Z"],
+			[1003, "2026-11-06T00:00:00.000Z"],
+			[1004, "2026-11-07T00:00:00.000Z"],
+			[1005, "2026-11-08T00:00:00.000Z"],
+		]);
+		raw.exec(`
+			DELETE FROM schema_migrations WHERE version BETWEEN 49 AND 999;
+			ALTER TABLE monitors DROP COLUMN publication_json;
+			DROP TABLE message_id_aliases;
+			DROP TABLE work_queue;
+			DROP TABLE work_queue_limit;
+			INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, channel_target_json, enabled, created_at)
+				VALUES ('m-upgrade', 'kept monitor', '{}', '[]', '{}', NULL, 1, '2026-01-01T00:00:00.000Z');
+			INSERT INTO monitor_events (event_id, monitor_id, event_type, payload_json, fired_at, stage, batch_id, updated_at)
+				VALUES ('e-upgrade', 'm-upgrade', 'poll', '{}', '2026-01-02T00:00:00.000Z', 'admitted', NULL, '2026-01-02T00:00:00.000Z');
+		`);
+		for (const [version, time] of oldTimes)
+			raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = ?").run(time, version);
+		const beforeUpgrade = raw
+			.query<{ version: number; applied_at: string }, []>(
+				"SELECT version, applied_at FROM schema_migrations ORDER BY version",
+			)
+			.all();
+		expect(raw.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
+			version: 48,
+		});
+		expect(raw.query("SELECT COUNT(*) AS count FROM sqlite_master WHERE name IN ('work_queue','work_queue_limit','message_id_aliases')").get()).toEqual({
+			count: 0,
+		});
+		raw.close();
+
+		const upgraded = await Store.open(oldPath);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(upgraded.forkSchemaVersion).toBe(FORK_LATEST_SCHEMA_VERSION);
+		upgraded.close();
+
+		const after = new Database(oldPath, { readonly: true });
+		const migratedRows = after
+			.query<{ version: number; applied_at: string }, []>(
+				"SELECT version, applied_at FROM schema_migrations ORDER BY version",
+			)
+			.all();
+		const preserved = new Map(migratedRows.map((row) => [row.version, row.applied_at]));
+		for (const [version, time] of oldTimes) expect(preserved.get(version)).toBe(time);
+		expect(migratedRows.filter((row) => row.version >= 49 && row.version <= 54).map((row) => row.version)).toEqual([
+			49, 50, 51, 52, 53, 54,
+		]);
+		expect(after.query("SELECT name FROM monitors WHERE monitor_id = 'm-upgrade'").get()).toEqual({
+			name: "kept monitor",
+		});
+		expect(after.query("SELECT event_id FROM monitor_events WHERE event_id = 'e-upgrade'").get()).toEqual({
+			event_id: "e-upgrade",
+		});
+		after.close();
+
+		expect(schemaShape(oldPath)).toEqual(schemaShape(freshPath));
+		expect(beforeUpgrade.filter((row) => row.version >= 49 && row.version <= 54)).toEqual([]);
+
+		const shapeAfterFirst = schemaShape(oldPath);
+		const rowsAfterFirst = schemaMigrationSnapshot(oldPath);
+		const second = await Store.open(oldPath);
+		second.close();
+		expect(schemaShape(oldPath)).toEqual(shapeAfterFirst);
+		expect(schemaMigrationSnapshot(oldPath)).toEqual(rowsAfterFirst);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

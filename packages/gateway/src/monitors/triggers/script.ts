@@ -6,7 +6,7 @@ export async function startScript(
 	command: readonly string[],
 	intervalMs: number,
 	scriptRoot: string,
-	fire: (output: string) => void,
+	fire: (output: string, complete: boolean) => void,
 	overlap: "skip" | "queue" = "skip",
 ): Promise<() => void> {
 	if (!command.length) throw new Error("script command is required");
@@ -19,6 +19,7 @@ export async function startScript(
 	const verdict = guard.checkCommand(cmd);
 	if ("refused" in verdict) throw new Error(verdict.reason);
 	let running = false;
+	let stopped = false;
 	let queued = false;
 	const run = async () => {
 		if (running) {
@@ -33,13 +34,24 @@ export async function startScript(
 				stderr: "ignore",
 				env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
 			});
-			const timer = setTimeout(() => child.kill(), 30_000);
-			const output = (await new Response(child.stdout).text()).slice(0, 64 * 1024);
-			clearTimeout(timer);
-			if (output.trim()) fire(output);
+			let expired = false;
+			const timer = setTimeout(() => {
+				expired = true;
+				child.kill();
+			}, 30_000);
+			try {
+				const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+				const limit = 64 * 1024;
+				const complete = !expired && code === 0 && output.length <= limit;
+				// A quiet, successful run submits nothing; incomplete runs still report so failures surface.
+				if (!stopped && (!complete || output.trim().length > 0))
+					fire(output.slice(0, limit), complete);
+			} finally {
+				clearTimeout(timer);
+			}
 		} finally {
 			running = false;
-			if (queued) {
+			if (queued && !stopped) {
 				queued = false;
 				void run();
 			}
@@ -47,5 +59,8 @@ export async function startScript(
 	};
 	void run();
 	const timer = setInterval(() => void run(), intervalMs);
-	return () => clearInterval(timer);
+	return () => {
+		stopped = true;
+		clearInterval(timer);
+	};
 }

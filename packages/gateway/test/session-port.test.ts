@@ -4,7 +4,7 @@ import { appendFile, chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CliRunner, GjcCliError } from "@gajae-gateway/subsession";
-import { GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
+import { GjcCommandQueueTimeoutError, isBrokerUnavailable, isCliQueueTimeout } from "../src/orchestrator/broker";
 import { isDefinitiveSteerRejection } from "../src/orchestrator/persona-session";
 import {
 	BrokerSessionPort,
@@ -295,6 +295,7 @@ async function brokerPortFixture(cli: CliRunner, instanceId = "session-port-rebi
 	const authority = initializeTestBrokerAuthority(database, agentDir);
 	const repo = join(home, "workspace");
 	const port = new BrokerSessionPort({
+		gatewayHome: home,
 		authority,
 		database,
 		cli,
@@ -641,6 +642,74 @@ test("session.create diagnostics are sanitized before failures reach callers", a
 	expect((failure as GjcCliError).details).toMatchObject({ code: "invalid_params" });
 });
 
+test("a local CLI queue timeout keeps its type through the session port sanitizer (#748)", async () => {
+	const run: CliRunner = async (args) => {
+		if (!args.includes("session.create")) throw new Error(`unexpected command ${args.join(" ")}`);
+		throw new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create");
+	};
+	const { port, repo } = await brokerPortFixture(run);
+	const failure = await port
+		.bind({ originKey: "discord/dm/queue-timeout-bind", epoch: 0, repo })
+		.catch((error: unknown) => error);
+
+	expect(failure).toBeInstanceOf(GjcCommandQueueTimeoutError);
+	expect((failure as GjcCommandQueueTimeoutError).timeoutMs).toBe(30000);
+});
+
+for (const persisted of [false, true]) {
+	test.each([
+		"typed",
+		"sanitized",
+	])(`a ${persisted ? "persisted" : "fresh"} bind propagates a %s inspect CLI queue timeout (#749)`, async (kind) => {
+		const timeout = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.inspect", 30001);
+		let failInspect = !persisted;
+		let createCalls = 0;
+		let inspectCalls = 0;
+		const run: CliRunner = async (args) => {
+			if (args.includes("session.create")) {
+				createCalls++;
+				return createSuccess("queue-timeout-session");
+			}
+			if (args.includes("inspect")) {
+				inspectCalls++;
+				if (failInspect) throw kind === "typed" ? timeout : new Error(timeout.message);
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({ ok: true, result: { session: { sessionId: args.at(-1), live: true } } }),
+					stderr: "",
+				};
+			}
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		};
+		const { port, repo, database } = await brokerPortFixture(run);
+		const input = { originKey: "discord/dm/inspect-queue-timeout", epoch: 0, repo };
+		if (persisted) {
+			await port.bind(input);
+			failInspect = true;
+		}
+		const failure = await port.bind(input).catch((error: unknown) => error);
+		expect(isCliQueueTimeout(failure)).toBe(true);
+		expect(isBrokerUnavailable(failure)).toBe(false);
+		if (kind === "typed") {
+			expect(failure).toBe(timeout);
+			expect(failure).toMatchObject({
+				timeoutMs: 30000,
+				queueLength: 4,
+				poolOccupancy: 16,
+				poolSize: 16,
+				operation: "session.inspect",
+				queueWaitMs: 30001,
+			});
+		}
+		expect(createCalls).toBe(1);
+		expect(inspectCalls).toBe(persisted ? 2 : 1);
+		expect(database.bindings.getSessionRecord(input.originKey)).toMatchObject({
+			sessionId: "queue-timeout-session",
+			epoch: 0,
+		});
+	});
+}
+
 test("a binding recorded under a symlinked workspace stays owned when the runtime asks with the resolved path", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-symlink-repo-"));
 	database = await Store.open(join(home, "gateway.db"));
@@ -769,6 +838,7 @@ test("AC-K rendered SDK prompt is notice + blank line + task; broker SessionPort
 	});
 	const tailRunner = new TailRunner({ stream: relay.spawn, repo: join(home, "workspace"), stallTimeoutMs: 1_000 });
 	const port = new BrokerSessionPort({
+		gatewayHome: home,
 		authority,
 		database,
 		cli: run,
@@ -957,6 +1027,7 @@ test("only a lane bind asks for prewalk, as exactly one create env entry", async
 		};
 	};
 	const port = new BrokerSessionPort({
+		gatewayHome: home,
 		authority,
 		database,
 		cli: run,
@@ -974,7 +1045,8 @@ test("only a lane bind asks for prewalk, as exactly one create env entry", async
 		cwd: repo,
 		env: { GAJAEWAY_LANE_POLICY: "1", GAJAEWAY_LANE_SWITCH: "1" },
 	});
-	expect(createInput(0).env).toEqual({ GAJAEWAY_LANE_POLICY: "1", GAJAEWAY_LANE_SWITCH: "1" });
+	expect(createInput(0).env).toMatchObject({ GAJAEWAY_LANE_POLICY: "1", GAJAEWAY_LANE_SWITCH: "1" });
+	expect(createInput(0).env).toHaveProperty("PATH");
 	expect(createInput(1)).not.toHaveProperty("env");
 });
 
@@ -1001,6 +1073,7 @@ test("a journaled create replays its own env instead of the current prewalk flag
 		throw new Error(`unexpected command ${args.join(" ")}`);
 	};
 	const capturePort = new BrokerSessionPort({
+		gatewayHome: home,
 		authority,
 		database: store,
 		cli: capture,
@@ -1015,7 +1088,8 @@ test("a journaled create replays its own env instead of the current prewalk flag
 		env: { GAJAEWAY_LANE_POLICY: "1", GAJAEWAY_LANE_SWITCH: "1" },
 	});
 	// A lane with prewalk off still loads the policy, without the plan switch.
-	expect(JSON.parse(plainRequest).env).toEqual({ GAJAEWAY_LANE_POLICY: "1" });
+	expect(JSON.parse(plainRequest).env).toMatchObject({ GAJAEWAY_LANE_POLICY: "1" });
+	expect(JSON.parse(plainRequest).env).not.toHaveProperty("GAJAEWAY_LANE_SWITCH");
 
 	const calls: string[][] = [];
 	const run: CliRunner = async (args) => {
@@ -1027,6 +1101,7 @@ test("a journaled create replays its own env instead of the current prewalk flag
 		throw new Error(`unexpected command ${args.join(" ")}`);
 	};
 	const port = new BrokerSessionPort({
+		gatewayHome: home,
 		authority,
 		database: store,
 		cli: run,
@@ -1278,6 +1353,7 @@ test("structured nonzero session failures survive normalization at the global li
 
 /** A closed saved session under a broker port whose fake CLI answers resume with `onResume`. */
 async function resumeHarness(options: {
+	originKey?: string;
 	onResume: (args: string[]) => { exitCode: number; stdout: string };
 	transcript?: boolean;
 }) {
@@ -1319,15 +1395,17 @@ async function resumeHarness(options: {
 		throw new Error(`unexpected command ${args.join(" ")}`);
 	};
 	const port = new BrokerSessionPort({
+		gatewayHome: home,
 		authority,
 		database: db,
 		cli: run,
 		tailRunner: new TailRunner({ stream: noRelay, repo }),
 	});
+	const originKey = options.originKey ?? "discord/channel/c";
 	await createOwnedSessionFixture(db, authority, {
 		sessionId: "saved-1",
 		repo,
-		originKey: "discord/channel/c",
+		originKey,
 		epoch: 3,
 	});
 	return {
@@ -1336,10 +1414,48 @@ async function resumeHarness(options: {
 		state,
 		repo,
 		transcript,
-		target: { sessionId: "saved-1", repo, originKey: "discord/channel/c", epoch: 3 },
+		target: { sessionId: "saved-1", repo, originKey, epoch: 3 },
 		resumeCalls: () => calls.filter((args) => args.includes("session.resume")),
 	};
 }
+
+function assertLaneLaunch(args: string[]) {
+	const input = JSON.parse(args[args.indexOf("--json-input") + 1]!);
+	expect(input.unsetEnv).toEqual(expect.arrayContaining(["GH_TOKEN", "GITHUB_TOKEN"]));
+	expect(input.env.GH_CONFIG_DIR.startsWith(join(home, "lane-gh") + "/")).toBe(true);
+	const result = Bun.spawnSync(["/bin/sh", "-c", "gh pr merge --help"], { env: input.env });
+	expect(result.exitCode).not.toBe(0);
+	expect(result.stderr.toString()).toMatch(/merge/i);
+}
+
+test("work and persona launches on the same SDK port use distinct host environments", async () => {
+	const calls: string[][] = [];
+	const { port, repo } = await brokerPortFixture(async (args) => {
+		calls.push([...args]);
+		return createFailure("invalid_input", "fixture");
+	});
+	for (const originKey of ["work/task/example", "discord/channel/c"]) {
+		await expect(port.bind({ originKey, epoch: 0, repo })).rejects.toThrow();
+	}
+	const creates = calls.filter((args) => args.includes("session.create"));
+	expect(creates).toHaveLength(2);
+	assertLaneLaunch(creates[0]!);
+	const persona = JSON.parse(creates[1]![creates[1]!.indexOf("--json-input") + 1]!);
+	expect(persona.env).toBeUndefined();
+	expect(persona.unsetEnv).toBeUndefined();
+});
+
+test("resuming a saved work host reapplies its lane environment", async () => {
+	const h = await resumeHarness({
+		originKey: "work/task/example",
+		onResume: () => {
+			h.state.live = true;
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }) };
+		},
+	});
+	await h.port.resume(h.target);
+	assertLaneLaunch(h.resumeCalls()[0]!);
+});
 
 const OUTCOME_UNKNOWN = {
 	exitCode: 1,
@@ -1350,6 +1466,19 @@ const OUTCOME_UNKNOWN = {
 		error: { code: "operation_failed", message: "The operation failed. Its outcome could not be established." },
 	}),
 };
+
+test("bind surfaces a local resume queue timeout without replacing the saved session", async () => {
+	const timeout = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.resume", 35000);
+	const h = await resumeHarness({
+		onResume: () => {
+			throw timeout;
+		},
+	});
+	await expect(h.port.bind(h.target)).rejects.toThrow(timeout.message);
+	expect(h.resumeCalls()).toHaveLength(1);
+	expect(h.calls.some((args) => args.includes("session.create"))).toBe(false);
+	expect(database?.bindings.getSessionRecord(h.target.originKey)).toMatchObject({ sessionId: "saved-1", epoch: 3 });
+});
 
 test("가8: resume is the global lifecycle op with the saved transcript, the binding's workspace and a per-host idempotency key", async () => {
 	const h = await resumeHarness({
@@ -1399,6 +1528,62 @@ test("가8: a broker invalid_input refusal fails resume (caller rebinds) without
 	});
 	await expect(h.port.resume(h.target)).rejects.toThrow("invalid_input");
 	expect(h.calls.filter((args) => args.includes("inspect"))).toHaveLength(1);
+});
+
+test("가8: an idempotency conflict reconciles a host completed by a base-version pending resume", async () => {
+	const conflict = {
+		exitCode: 1,
+		stdout: JSON.stringify({
+			ok: false,
+			error: { code: "idempotency_conflict", message: "idempotency key was used with a different request" },
+		}),
+	};
+	const h = await resumeHarness({
+		originKey: "work/task/resume-conflict",
+		onResume: () => {
+			h.state.live = true;
+			return conflict;
+		},
+	});
+	await expect(h.port.resume(h.target)).resolves.toEqual(h.target);
+	expect(h.resumeCalls()).toHaveLength(1);
+	expect(h.calls.filter((args) => args.includes("inspect"))).toHaveLength(2);
+});
+
+test("가8: bind adopts a live host after a resume idempotency conflict without rotating or replacing it", async () => {
+	const h = await resumeHarness({
+		originKey: "work/task/resume-conflict-bind",
+		onResume: () => {
+			h.state.live = true;
+			return {
+				exitCode: 1,
+				stdout: JSON.stringify({
+					ok: false,
+					error: { code: "idempotency_conflict", message: "idempotency key was used with a different request" },
+				}),
+			};
+		},
+	});
+	await expect(h.port.bind(h.target)).resolves.toEqual(h.target);
+	expect(h.calls.some((args) => args.includes("session.create"))).toBe(false);
+	expect(database!.bindings.getSessionRecord("work/task/resume-conflict-bind")).toMatchObject({
+		sessionId: "saved-1",
+		epoch: 3,
+	});
+});
+
+test("가8: an idempotency conflict whose prior resume left the session dead still fails resume after liveness reconciliation", async () => {
+	const h = await resumeHarness({
+		onResume: () => ({
+			exitCode: 1,
+			stdout: JSON.stringify({
+				ok: false,
+				error: { code: "idempotency_conflict", message: "idempotency key was used with a different request" },
+			}),
+		}),
+	});
+	await expect(h.port.resume(h.target)).rejects.toThrow("idempotency_conflict");
+	expect(h.calls.filter((args) => args.includes("inspect"))).toHaveLength(2);
 });
 
 test("가8: an outcome-unknown resume is settled by inspect - still closed fails, live counts as resumed", async () => {
@@ -2474,6 +2659,269 @@ test("send surfaces `busy` once the bounded wait is exhausted, never having sent
 	).rejects.toThrow(/busy/);
 	// Attempts at 0s, 2s, 4s, 6s; the 6s refusal lands past the 5s deadline and surfaces.
 	expect(sends).toBe(4);
+});
+
+test("send enforces an absolute deadline across busy re-arms and never writes after expiry", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "busy-absolute-deadline",
+		epoch: 0,
+	});
+	let clock = 0;
+	let sends = 0;
+	const relay = scriptedRelay(() => {
+		sends++;
+		if (sends <= 3) return { ok: false, error: { code: "busy", message: "busy" } };
+		return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+	});
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo }),
+		now: () => clock,
+		sleep: async (ms) => {
+			clock += ms;
+		},
+	});
+	await expect(
+		port.send({
+			sessionId: "sdk-1",
+			repo,
+			text: "hi",
+			opRef: "gw-p-busy-deadline",
+			busyWaitMs: 600_000,
+			sendDeadlineAtMs: 5_000,
+		}),
+	).rejects.toThrow(/busy|deadline/);
+	// The fourth write would occur at 6s, after the absolute 5s deadline.
+	expect(sends).toBe(3);
+});
+
+test("send rejects before any prompt write when the absolute deadline already elapsed", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "busy-expired-deadline",
+		epoch: 0,
+	});
+	let sends = 0;
+	const relay = scriptedRelay(() => {
+		sends++;
+		return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+	});
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo }),
+		now: () => 5_000,
+	});
+	await expect(
+		port.send({ sessionId: "sdk-1", repo, text: "hi", opRef: "gw-p-busy-expired", sendDeadlineAtMs: 5_000 }),
+	).rejects.toThrow(/deadline/);
+	expect(sends).toBe(0);
+});
+
+test("send rechecks the submission deadline after relay readiness and leaves a fresh operation absent", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "ready-expired-deadline",
+		epoch: 0,
+	});
+	const clock = { now: 0 };
+	let resolveReady!: () => void;
+	const ready = new Promise<void>((resolve) => {
+		resolveReady = resolve;
+	});
+	let controls = 0;
+	let beforeWrite = 0;
+	const relay = {
+		sessionId: "sdk-1",
+		brokerGeneration: 0,
+		connectionEpoch: 1,
+		ready,
+		async control() {
+			controls++;
+			return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+		},
+	} as unknown as TailHandle;
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => clock.now,
+	});
+	const pending = port
+		.send({
+			sessionId: "sdk-1",
+			repo,
+			text: "hi",
+			opRef: "gw-p-ready-expired",
+			relay,
+			sendDeadlineAtMs: 5_000,
+			beforeWrite: () => {
+				beforeWrite++;
+			},
+		})
+		.catch((error: unknown) => error);
+	await Bun.sleep(0);
+	clock.now = 5_000;
+	resolveReady();
+	const error = await pending;
+	expect(error).toMatchObject({ message: expect.stringMatching(/deadline/) });
+	expect(controls).toBe(0);
+	expect(beforeWrite).toBe(0);
+	expect(
+		database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify(["sdk-1", "gw-p-ready-expired"])),
+	).toBeUndefined();
+});
+
+test("send rechecks the submission deadline at the prompt-write fence without marking a send attempt", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "write-fence-deadline",
+		epoch: 0,
+	});
+	const clock = { now: 0 };
+	let writes = 0;
+	let beforeWrite = 0;
+	const relay = {
+		sessionId: "sdk-1",
+		brokerGeneration: 0,
+		connectionEpoch: 1,
+		ready: Promise.resolve(),
+		async control(_operation: string, _input: Record<string, unknown>, options?: { beforeWrite?: () => void }) {
+			clock.now = 5_000;
+			options?.beforeWrite?.();
+			writes++;
+			return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+		},
+	} as unknown as TailHandle;
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => clock.now,
+	});
+	const error = await port
+		.send({
+			sessionId: "sdk-1",
+			repo,
+			text: "hi",
+			opRef: "gw-p-write-expired",
+			relay,
+			sendDeadlineAtMs: 5_000,
+			beforeWrite: () => {
+				beforeWrite++;
+			},
+		})
+		.catch((caught: unknown) => caught);
+	expect(error).toMatchObject({ message: expect.stringMatching(/deadline/) });
+	expect(writes).toBe(0);
+	expect(beforeWrite).toBe(0);
+	expect(
+		database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify(["sdk-1", "gw-p-write-expired"])),
+	).toBeUndefined();
+});
+
+test("send restores the authenticated busy refusal when a re-armed retry expires at the write fence", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "busy-fence-deadline",
+		epoch: 0,
+	});
+	const clock = { now: 0 };
+	let writes = 0;
+	let beforeWrite = 0;
+	let controls = 0;
+	const relay = {
+		sessionId: "sdk-1",
+		brokerGeneration: 0,
+		connectionEpoch: 1,
+		ready: Promise.resolve(),
+		async control(_operation: string, _input: Record<string, unknown>, options?: { beforeWrite?: () => void }) {
+			controls++;
+			if (controls === 1) {
+				options?.beforeWrite?.();
+				writes++;
+				return { ok: false, error: { code: "busy", message: "busy" } };
+			}
+			clock.now = 5_000;
+			options?.beforeWrite?.();
+			writes++;
+			return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+		},
+	} as unknown as TailHandle;
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => clock.now,
+		sleep: async (ms) => {
+			clock.now += ms;
+		},
+	});
+	const error = await port
+		.send({
+			sessionId: "sdk-1",
+			repo,
+			text: "hi",
+			opRef: "gw-p-busy-fence-expired",
+			relay,
+			sendDeadlineAtMs: 5_000,
+			beforeWrite: () => {
+				beforeWrite++;
+			},
+		})
+		.catch((caught: unknown) => caught);
+	expect(error).toMatchObject({ message: expect.stringMatching(/busy/) });
+	expect(writes).toBe(1);
+	expect(beforeWrite).toBe(1);
+	expect(port.promptRefusal({ sessionId: "sdk-1", repo, opRef: "gw-p-busy-fence-expired" })).toBe("busy");
+	const intent = database.bindings.brokerOperation(
+		authority,
+		"turn.prompt",
+		JSON.stringify(["sdk-1", "gw-p-busy-fence-expired"]),
+	);
+	expect(intent?.state).toBe("complete");
 });
 
 async function busyHostFixture(originKey: string) {

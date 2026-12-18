@@ -95,6 +95,7 @@ export async function runCutover(input: {
 							openWork.work.laneJobs.length +
 							openWork.work.attempts.length +
 							openWork.work.laneReports.length +
+							openWork.work.queued.length +
 							openWork.work.invalid.length,
 						openMonitors: openWork.monitors.length,
 					};

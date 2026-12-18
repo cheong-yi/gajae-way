@@ -164,7 +164,6 @@ test("a corrupt record is exported as invalid before settlement refuses it", asy
 test("administrative cutover refuses a non-latest schema without migrating it", async () => {
 	const f = await fixture();
 	const raw = new Database(f.layout.db);
-	// Drop children before attribution; SQLite also removes each table's immutable triggers.
 	raw.exec(`
 		DROP TABLE firstmate_release_receipts;
 		DROP TABLE firstmate_release_intents;
@@ -172,15 +171,17 @@ test("administrative cutover refuses a non-latest schema without migrating it", 
 		DROP TABLE firstmate_attempts;
 		DROP TABLE firstmate_abandonments;
 		DROP TABLE firstmate_assignments;
-		DELETE FROM schema_migrations WHERE version = ${LATEST_SCHEMA_VERSION};
+		ALTER TABLE monitors DROP COLUMN publication_json;
+		DELETE FROM schema_migrations WHERE version > 43;
 	`);
+
 	raw.close();
 	const before = await readSnapshot(f.layout.db);
 	expect(await runCutover({ config: f.config, agentDir: f.targetAgent })).toBe(1);
 	expect(await readSnapshot(f.layout.db)).toEqual(before);
 	const readonly = await Store.openReadonly(f.layout.db);
 	try {
-		expect(readonly.schemaVersion).toBe(LATEST_SCHEMA_VERSION - 1);
+		expect(readonly.schemaVersion).toBe(43);
 	} finally {
 		readonly.close();
 	}

@@ -187,6 +187,7 @@ export class LaneGovernor {
 	readonly #retireProofTimeoutMs: number;
 	#recoveryGate?: () => Promise<void>;
 	#heldLaneReporter?: HeldLaneReporter;
+	#capacityReleased?: () => void;
 	#forceRetireSettlement?: ForceRetireSettlement;
 	#stopped = false;
 	readonly #mutations = new Set<Promise<unknown>>();
@@ -205,6 +206,11 @@ export class LaneGovernor {
 			DEFAULT_RETIRE_PROOF_TIMEOUT_MS,
 			"retireProofTimeoutMs",
 		);
+	}
+
+	/** Installed by the sole attempt owner; recovery registration precedes retirement. */
+	setCapacityReleased(notify: () => void): void {
+		this.#capacityReleased = notify;
 	}
 
 	/** Installed by the sole attempt owner; recovery registration precedes retirement. */
@@ -501,6 +507,7 @@ export class LaneGovernor {
 				this.#database.bindings.rotateEpoch(tx, sessionKey);
 			});
 			dispatch?.();
+			this.#capacityReleased?.();
 			this.#log(`lane_retired name=${name} session=${lane.sessionId} reason=${reason} closed=${closed}`, "info");
 			return {
 				retired: true,
@@ -806,6 +813,7 @@ export class LaneGovernor {
 				this.#database.bindings.rotateEpoch(tx, sessionKey);
 			});
 			dispatch?.();
+			this.#capacityReleased?.();
 			const logReason = canRetireAsAbandonment ? "operator_abandoned" : "operator_force";
 			this.#log(
 				`lane_retired name=${name} session=${lane.sessionId} reason=${logReason} closed=${closed}${parkedJob ? ` job=aborted cause=${heldReason}` : ""}`,

@@ -83,7 +83,7 @@ case $1 in
     ;;
   status)
     [ -n "\${FAKE_STICKY:-}" ] && touch "$FAKE_STICKY" 2>/dev/null
-    printf '{"readiness":{"ready":${ready}},"schemaVersion":48,"forkSchemaVersion":1005,"clients":[]}\\n'
+    printf '{"readiness":{"ready":${ready}},"schemaVersion":54,"forkSchemaVersion":1005,"clients":[]}\\n'
     ;;
   *) exit 1 ;;
 esac

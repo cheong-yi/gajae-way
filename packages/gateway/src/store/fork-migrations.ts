@@ -76,11 +76,7 @@ export function classifySchemaHistory(input: {
 		return { ...common, kind: "legacy", legacyEffectiveUpstreamVersion };
 	}
 	const pureUpstreamShape =
-		input.hasMonitorDeliveredFacts &&
-		input.firstMateTableCount === 0 &&
-		legacyRows.includes(47) &&
-		legacyRows.every((version) => version === 47 || version === 48) &&
-		upstreamVersion <= 48;
+		input.hasMonitorDeliveredFacts && input.firstMateTableCount === 0 && legacyRows.includes(47);
 	if (pureUpstreamShape) return { ...common, kind: "upstream", legacyEffectiveUpstreamVersion: upstreamVersion };
 	return { ...common, kind: "ambiguous", legacyEffectiveUpstreamVersion: upstreamVersion };
 }

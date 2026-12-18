@@ -136,6 +136,8 @@ DROP TABLE firstmate_release_intents;
 DROP TABLE firstmate_approvals;
 DROP TABLE firstmate_attempts;
 DROP TABLE firstmate_abandonments; DROP TABLE firstmate_assignments;
+ALTER TABLE monitors DROP COLUMN publication_json;
+
 DELETE FROM schema_migrations WHERE version >= 36;
 `);
 		database.close();
