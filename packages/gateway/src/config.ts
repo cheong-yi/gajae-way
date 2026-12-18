@@ -63,7 +63,14 @@ export interface WorkLaneConfig {
 	 * binds.
 	 */
 	readonly prewalk?: boolean;
+	readonly commons?: WorkCommonsConfig;
 	readonly completionCheck?: WorkCompletionCheckConfig;
+}
+
+export interface WorkCommonsConfig {
+	/** Absolute path to a gajae-commons checkout containing `bin/commons`. */
+	readonly dir: string;
+	readonly enabled?: boolean;
 }
 
 /**
@@ -745,12 +752,13 @@ function parseWork(value: unknown): WorkLaneConfig {
 				key !== "idleRetireMs" &&
 				key !== "allowNested" &&
 				key !== "prewalk" &&
+				key !== "commons" &&
 				key !== "completionCheck",
 		)
 	)
 		throw new ConfigError(
 			"config_invalid",
-			"work may only contain maxLanes, idleRetireMs, allowNested, prewalk, and completionCheck",
+			"work may only contain maxLanes, idleRetireMs, allowNested, prewalk, commons, and completionCheck",
 		);
 	if (
 		input.maxLanes !== undefined &&
@@ -771,13 +779,32 @@ function parseWork(value: unknown): WorkLaneConfig {
 		throw new ConfigError("config_invalid", "work.allowNested must be a boolean");
 	if (input.prewalk !== undefined && typeof input.prewalk !== "boolean")
 		throw new ConfigError("config_invalid", "work.prewalk must be a boolean");
+	const commons = parseWorkCommons(input.commons);
 	return {
 		...(input.maxLanes === undefined ? {} : { maxLanes: input.maxLanes as number }),
 		...(input.idleRetireMs === undefined ? {} : { idleRetireMs: input.idleRetireMs as number }),
 		...(input.allowNested === undefined ? {} : { allowNested: input.allowNested as boolean }),
 		...(input.prewalk === undefined ? {} : { prewalk: input.prewalk as boolean }),
+		...(commons === undefined ? {} : { commons }),
 		...(input.completionCheck === undefined ? {} : { completionCheck: parseCompletionCheck(input.completionCheck) }),
 	};
+}
+
+function parseWorkCommons(value: unknown): WorkCommonsConfig | undefined {
+	if (value === undefined) return undefined;
+	// Field labels stay inside full sentences: a bare dotted `work.*` literal reads as a protocol verb
+	// to the conformance inventory (packages/conformance/test/sdk-coverage-inventory.test.ts).
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		throw new ConfigError("config_invalid", "work.commons must be an object");
+	const input = value as Record<string, unknown>;
+	if (Object.keys(input).some((key) => key !== "dir" && key !== "enabled"))
+		throw new ConfigError("config_invalid", "work.commons may only contain dir and enabled");
+	const dir = input.dir;
+	if (typeof dir !== "string" || !isAbsolute(dir))
+		throw new ConfigError("config_invalid", "work.commons.dir must be an absolute path");
+	if (input.enabled !== undefined && typeof input.enabled !== "boolean")
+		throw new ConfigError("config_invalid", "work.commons.enabled must be a boolean");
+	return { dir, ...(input.enabled === undefined ? {} : { enabled: input.enabled }) };
 }
 
 function parseSessions(value: unknown): SessionHostConfig {

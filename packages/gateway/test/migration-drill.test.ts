@@ -766,7 +766,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 test("FirstMate is one fork migration at schema 1001 after upstream's steps", async () => {
 	const source = await Bun.file(new URL("../src/store/migrations.ts", import.meta.url)).text();
 	const forkSource = await Bun.file(new URL("../src/store/fork-migrations.ts", import.meta.url)).text();
-	expect(LATEST_SCHEMA_VERSION).toBe(54);
+	expect(LATEST_SCHEMA_VERSION).toBe(56);
 	expect(FORK_LATEST_SCHEMA_VERSION).toBe(1006);
 	expect(source).not.toContain("firstmate_");
 	for (const table of [
@@ -1313,7 +1313,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 	}
 });
 
-test("a fresh database records upstream 1-54, base 1000 and fork 1001-1006 exactly once", async () => {
+test("a fresh database records upstream 1-56, base 1000 and fork 1001-1006 exactly once", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-fresh-fork-range-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1323,7 +1323,7 @@ test("a fresh database records upstream 1-54, base 1000 and fork 1001-1006 exact
 		fresh.close();
 		const rows = schemaMigrationSnapshot(path);
 		expect(rows.map((row) => row.version)).toEqual([
-			...Array.from({ length: 54 }, (_, index) => index + 1),
+			...Array.from({ length: 56 }, (_, index) => index + 1),
 			1000,
 			1001,
 			1002,
@@ -1394,6 +1394,77 @@ test("a crash after the legacy relabel and before upstream 47 resumes without re
 		);
 		expect(forkRows[5]?.version).toBe(1006);
 		expect(monitor).toEqual({ name: "monitor_delivered_facts" });
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("migrations 46, 47, and 56 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		// Start below the monitor migrations without the monitor additions.
+		const torn = new Database(path);
+		torn.exec(
+			"DROP INDEX broker_operations_pending_session_create_scope; DROP INDEX monitor_events_origin_epoch_recent; ALTER TABLE monitor_events DROP COLUMN escalation_epoch; ALTER TABLE monitor_events DROP COLUMN session_origin_key; DELETE FROM schema_migrations WHERE version >= 46;",
+		);
+		torn.exec(`
+			INSERT INTO monitor_events(event_id,monitor_id,event_type,payload_json,fired_at,stage,updated_at) VALUES
+				('open','m','tick','{}','1','failed','1'),
+				('unknown','m','tick','{}','2','contract_unmet','2'),
+				('known','m','tick','{}','3','failed_no_retry','3'),
+				('rolled','m','tick','{}','4','failed_no_retry','4');
+			INSERT INTO broker_owned_bindings(authority_key,session_id,origin_key,epoch,repo,created_at) VALUES
+				('a','first','monitor/eventtype/tick/parent=m',0,'repo','1'),
+				('a','later','monitor/eventtype/tick/parent=m',1,'repo','4');
+			INSERT INTO monitor_failures(event_id,code,detail,failed_at,session_id) VALUES
+				('known','failure','','3','first'), ('rolled','failure','','4','later');
+		`);
+		torn.close();
+
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(upgraded.monitors.eventGet("open")?.escalation_epoch).toBeNull();
+		expect(upgraded.monitors.eventGet("unknown")?.escalation_epoch).toBeNull();
+		expect(upgraded.monitors.eventGet("rolled")?.escalation_epoch).toBeNull();
+		expect(upgraded.monitors.eventGet("known")).toMatchObject({
+			session_origin_key: "monitor/eventtype/tick/parent=m",
+			escalation_epoch: 0,
+		});
+		expect(upgraded.monitors.pendingExpiredEscalations()).toEqual(["known"]);
+		upgraded.monitors.clearExpiredEscalation("known");
+		upgraded.close();
+		const raw = new Database(path);
+		const monitorEventColumns = raw
+			.query<{ name: string }, []>("PRAGMA table_info(monitor_events)")
+			.all()
+			.map((column) => column.name);
+		const index = raw
+			.query<{ name: string }, []>(
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('monitor_events_origin_epoch_recent', 'broker_operations_pending_session_create_scope')",
+			)
+			.all();
+		// Force a replay with both columns and indexes already present.
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 46");
+		raw.close();
+		expect(monitorEventColumns).toContain("session_origin_key");
+		expect(monitorEventColumns).toContain("escalation_epoch");
+		expect(index).toHaveLength(2);
+
+		const reopened = await Store.open(path);
+		expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(reopened.monitors.pendingExpiredEscalations()).toEqual([]);
+		reopened.close();
+		const versions = new Database(path, { readonly: true });
+		const recorded = versions
+			.query<{ version: number }, []>(
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56) ORDER BY version",
+			)
+			.all();
+		versions.close();
+		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -1614,7 +1685,7 @@ test("a publication-only schema-47 database upgrades through the merged change-o
 	}
 });
 
-test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 54/1006 with the fresh schema shape and preserves rows", async () => {
+test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006 with the fresh schema shape and preserves rows", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-schema48-to-54-"));
 	const freshPath = join(directory, "fresh.db");
 	const oldPath = join(directory, "old.db");
@@ -1710,7 +1781,7 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 54/1006
 		const preserved = new Map(migratedRows.map((row) => [row.version, row.applied_at]));
 		for (const [version, time] of oldTimes) expect(preserved.get(version)).toBe(time);
 		expect(migratedRows.filter((row) => !oldTimes.has(row.version)).map((row) => row.version)).toEqual([
-			49, 50, 51, 52, 53, 54, 1006,
+			49, 50, 51, 52, 53, 54, 55, 56, 1006,
 		]);
 		expect(after.query("SELECT name FROM monitors WHERE monitor_id = 'm-upgrade'").get()).toEqual({
 			name: "kept monitor",
@@ -1728,6 +1799,39 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 54/1006
 		second.close();
 		expect(schemaShape(oldPath)).toEqual(shapeAfterFirst);
 		expect(schemaMigrationSnapshot(oldPath)).toEqual(rowsAfterFirst);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema 56", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v55-collision-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec(
+				"DROP INDEX recall_snippets_dedupe_key; ALTER TABLE recall_snippets DROP COLUMN dedupe_key; DELETE FROM schema_migrations WHERE version >= 56 AND version < 1000;",
+			);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(
+				after.query("SELECT 1 FROM pragma_table_info('recall_snippets') WHERE name = 'dedupe_key'").get(),
+			).toBeTruthy();
+			expect(
+				after.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'recall_snippets_dedupe_key'").get(),
+			).toBeTruthy();
+		} finally {
+			after.close();
+		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
