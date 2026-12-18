@@ -30,12 +30,12 @@ import {
 import type { GatewayConfig } from "../src/config";
 import { DeliveryService } from "../src/delivery/delivery";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
-import { paneDeliveryGuard, readLanePane, saveChildPane } from "../src/orchestrator/firstmate-pane";
 import type {
 	CompletionCheckClient,
 	CompletionCheckInput,
 	CompletionCheckOutcome,
 } from "../src/orchestrator/completion-check";
+import { paneDeliveryGuard, readLanePane, saveChildPane } from "../src/orchestrator/firstmate-pane";
 import {
 	classifyCheckRollup,
 	failedCheckLogTargets,
@@ -1161,6 +1161,10 @@ async function firstmateFixture(options: Partial<WorkLaneManagerOptions> = {}) {
 	};
 	return {
 		...f,
+		// The spread copies the getter's value; keep live access so a restart replaces the manager here too.
+		get manager() {
+			return f.manager;
+		},
 		currentManager: () => f.manager,
 		assignment,
 		git,
@@ -15906,6 +15910,93 @@ test("#803 child report wake waits for recovery to report a failed completion re
 	await f.manager.recover();
 	expect(f.notices).toHaveLength(1);
 	expect(f.port.sends).toHaveLength(3);
+});
+
+test("completion check: an abandoned re-steer under a FirstMate lane names the attempt and the parent can be released", async () => {
+	const check = scriptedCompletionCheck([unmet("C2 unmet"), { kind: "passed" }]);
+	const f = await firstmateFixture({ allowNested: () => true });
+	await f.restart({
+		completionCheck: {
+			...check.options.completionCheck,
+			trustedWorktrees: [f.directory, f.assignment.worktree.path],
+		},
+	});
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(f.assignment.thread), crypto.randomUUID()));
+	const start = await startWorker(f);
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: start.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const bind = f.port.bind.bind(f.port);
+	f.port.bind = async () => {
+		throw new Error("session host refused");
+	};
+	f.port.complete(child.opRef, "claimed done");
+	await until(() => Boolean(f.job("child").completionCheck?.pendingResteer));
+	f.port.bind = bind;
+	await f.restart();
+	await until(() => f.db.work.laneReportsByParent("a").length === 1);
+	const [report] = f.db.work.laneReportsByParent("a");
+	expect(report?.child_op_ref).not.toBe(child.opRef);
+	expect(report?.source_op_ref).toBe(child.opRef);
+	expect(f.db.work.workAttemptGet(report!.source_op_ref!)).toBeDefined();
+	await until(() => f.db.work.laneReportsByParent("a")[0]?.state === "consumed");
+	expect(await releaseApprovedParent(f, start)).toMatchObject({ retired: true });
+});
+
+test("completion check: a FirstMate-assigned lane reports a failed check to its owner instead of re-steering", async () => {
+	const check = scriptedCompletionCheck([unmet("C2 unmet: tests not run"), { kind: "passed" }], 2);
+	const f = await firstmateFixture();
+	await f.restart({
+		completionCheck: {
+			...check.options.completionCheck,
+			trustedWorktrees: [f.assignment.worktree.path],
+		},
+	});
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(f.assignment.thread), crypto.randomUUID()));
+	const original = await startWorker(f);
+	const sends = f.port.sends.length;
+	f.port.complete(original.opRef, "claimed done");
+	const runtime = await settled(f, original.opRef);
+	expect(runtime.decision).toBe("reported");
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.job().attempts).toHaveLength(1);
+	expect(f.job().state).toBe("attempt_ended");
+	expect(f.job().completionCheck).toBeUndefined();
+	const pane = f.db.inbox.messageDisposition(workerParentKey(f.assignment), runtime.reportId)!.message;
+	expect(pane.body).toContain("completion=completion_check_failed");
+	expect(pane.body).toContain("C2 unmet: tests not run");
+	expect(pane.body).not.toContain("completion_check_waiting");
+	expect(firstmateCopies(f)[0]?.body).toBe(pane.body);
+	// The generic steer still does not correct a mapped task; only the owner's correction does.
+	await expect(f.manager.start({ name: "a", text: "fix it", cwd: f.assignment.worktree.path })).rejects.toMatchObject({
+		detail: { reason: "mapped_lane_requires_owner_admission" },
+	});
+	const correction = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+	expect(correction).toMatchObject({ started: true });
+	expect(f.job().attempts).toHaveLength(2);
+});
+
+test("completion check: a passing check on a FirstMate-assigned lane reports the pointer unchanged", async () => {
+	const check = scriptedCompletionCheck([{ kind: "passed" }]);
+	const f = await firstmateFixture();
+	await f.restart({
+		completionCheck: {
+			...check.options.completionCheck,
+			trustedWorktrees: [f.assignment.worktree.path],
+		},
+	});
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(f.assignment.thread), crypto.randomUUID()));
+	const original = await startWorker(f);
+	f.port.complete(original.opRef, "done");
+	const runtime = await settled(f, original.opRef);
+	expect(runtime.decision).toBe("reported");
+	const pane = f.db.inbox.messageDisposition(workerParentKey(f.assignment), runtime.reportId)!.message;
+	expect(pane.body).toStartWith(`[FirstMate ${f.assignment.name}] task=${f.assignment.taskId} op=${original.opRef}`);
+	expect(pane.body).not.toContain("completion=");
 });
 
 test("completion check: a gateway stop aborts the running check and the next process checks again", async () => {
