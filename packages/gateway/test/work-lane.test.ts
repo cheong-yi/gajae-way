@@ -2326,8 +2326,7 @@ test("the mapped deadline abandons a settled lane and holds a dirty checkout", a
 		retired: false,
 		reason: "firstmate_scoped_release_required",
 	});
-	await clean.manager.sweepFirstmate();
-	expect(clean.owner.abandoned("a")).toBe(false);
+	await quietFirstmateSweep(clean);
 	age(clean);
 	await clean.manager.sweepFirstmate();
 	expect(clean.owner.abandoned("a")).toBe(true);
@@ -2362,8 +2361,7 @@ test("the mapped deadline abandons a settled lane and holds a dirty checkout", a
 test("an unsettled assignment is not abandoned by the mapped deadline", async () => {
 	const reserved = await firstmateFixture();
 	reserved.db.transaction((tx) => reserved.owner.recordAssignment(tx, reserved.assignment));
-	await reserved.manager.sweepFirstmate(Date.now() + 24 * 60 * 60_000);
-	expect(reserved.owner.abandoned("a")).toBe(false);
+	await quietFirstmateSweep(reserved, "a", Date.now() + 24 * 60 * 60_000);
 	expect(reserved.owner.assignment("a")).toEqual(reserved.assignment);
 });
 
@@ -2399,6 +2397,29 @@ function scriptedPane() {
 			return !pane.busy;
 		},
 	};
+}
+
+/** Runs a sweep that must neither abandon nor hold the named reservation. */
+async function quietFirstmateSweep(
+	f: {
+		manager: { sweepFirstmate(now?: number): Promise<void> };
+		owner: { abandoned(name: string): boolean; reservingNames(): string[] };
+	},
+	name = "a",
+	now?: number,
+): Promise<void> {
+	const heldLogs: string[] = [];
+	const log = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+		heldLogs.push(args.map(String).join(" "));
+	});
+	try {
+		await f.manager.sweepFirstmate(now);
+	} finally {
+		log.mockRestore();
+	}
+	expect(heldLogs.filter((line) => line.startsWith("firstmate_sweep_held "))).toEqual([]);
+	expect(f.owner.abandoned(name)).toBe(false);
+	expect(f.owner.reservingNames()).toContain(name);
 }
 
 function ageWorker(f: Awaited<ReturnType<typeof releaseFixture>>): void {
@@ -2554,7 +2575,7 @@ test("a done FirstMate lane stays bound through sweeps until FirstMate decides, 
 	expect(f.lanes.boundSweepReason(f.assignment.name)).toBe("job_done");
 	for (let sweep = 0; sweep < 2; sweep++) {
 		expect(await f.lanes.sweep()).toBe(0);
-		await f.manager.sweepFirstmate();
+		await quietFirstmateSweep(f);
 	}
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)).toEqual(bound);
 	expect(f.port.closes).toHaveLength(0);
@@ -2577,12 +2598,12 @@ test("a done FirstMate lane stays bound through sweeps until FirstMate decides, 
 
 test("approval and the preserving release close a held done FirstMate lane", async () => {
 	const f = await heldDoneFixture();
-	await f.manager.sweepFirstmate();
+	await quietFirstmateSweep(f);
 	const input = await approvalInput(f, f.start.opRef);
 	const approved = await f.manager.approveFirstmate(input);
 	if (!approved.recorded) throw new Error(approved.reason);
 	// Approval alone decides nothing about the session; the lane is still held for the release.
-	await f.manager.sweepFirstmate();
+	await quietFirstmateSweep(f);
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe(f.start.sessionId);
 	settleReportDelivery(f, f.start.opRef);
 	// The green checks outcome is its own owed report; the owner's persona consumed it.
@@ -2619,7 +2640,7 @@ test("the idle limit abandons a held done FirstMate lane and keeps the job done"
 	if (!stamp) throw new Error("a settled lane has no activity stamp");
 	const activity = Date.parse(stamp);
 	const early = activity + f.lanes.idleRetireMs - 1;
-	await f.manager.sweepFirstmate(early);
+	await quietFirstmateSweep(f, "a", early);
 	expect(f.port.closes).toHaveLength(0);
 	const due = activity + f.lanes.idleRetireMs;
 	const retire = spyOn(f.lanes, "retire");
@@ -2644,7 +2665,7 @@ test("the production sweep order keeps a held done lane with a stopped host boun
 	f.port.setSessionState(f.start.sessionId, { live: false, deleted: false, repo: f.assignment.worktree.path });
 	for (let tick = 0; tick < 2; tick++) {
 		expect(await f.lanes.sweep()).toBe(0);
-		await f.manager.sweepFirstmate();
+		await quietFirstmateSweep(f);
 		expect((await f.lanes.retireAllDead()).names).toEqual([]);
 	}
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)).toEqual(bound);
@@ -2703,8 +2724,7 @@ test("an unbound done reservation waits for its session clock before abandonment
 	f.port.liveness = async () => ({ live: undefined, disowned: true });
 	expect((await f.lanes.retireAllDead()).names).toEqual([f.assignment.name]);
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe("");
-	await f.manager.sweepFirstmate();
-	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
+	await quietFirstmateSweep(f);
 	const later = Date.now() + f.lanes.idleRetireMs + 60_000;
 	await f.manager.sweepFirstmate(later);
 	expect(f.owner.abandoned(f.assignment.name)).toBe(true);
