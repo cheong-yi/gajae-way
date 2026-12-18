@@ -15989,6 +15989,34 @@ test("completion check: a FirstMate-assigned lane reports a failed check to its 
 	expect(f.job().attempts).toHaveLength(2);
 });
 
+test("completion check: a silent FirstMate failure carries the findings in the owner status text", async () => {
+	const check = scriptedCompletionCheck([unmet("C2 unmet: silent tests not run")], 2);
+	const f = await firstmateFixture();
+	await f.restart({
+		completionCheck: {
+			...check.options.completionCheck,
+			trustedWorktrees: [f.assignment.worktree.path],
+		},
+	});
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(f.assignment.thread), crypto.randomUUID()));
+	const original = await startWorker(f);
+	const sends = f.port.sends.length;
+	f.port.complete(original.opRef, "[SILENT]");
+	const runtime = await settled(f, original.opRef);
+	expect(runtime.decision).toBe("suppressed");
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.job().attempts).toHaveLength(1);
+	expect(f.job().completionCheck).toBeUndefined();
+	const statusBody = f.db.inbox.pendingOldest(workerParentKey(f.assignment))?.body ?? "";
+	expect(statusBody).toContain("completion_check_failed");
+	expect(statusBody).toContain("C2 unmet: silent tests not run");
+	expect(statusBody).toContain("--- completion check output");
+	expect(Buffer.byteLength(statusBody, "utf8")).toBeLessThanOrEqual(2048);
+	const copy = firstmateCopies(f)[0];
+	expect(copy?.body).toContain("completion=completion_check_failed");
+	expect(copy?.body).toContain("C2 unmet: silent tests not run");
+});
+
 test("completion check: a passing check on a FirstMate-assigned lane reports the pointer unchanged", async () => {
 	const check = scriptedCompletionCheck([{ kind: "passed" }]);
 	const f = await firstmateFixture();

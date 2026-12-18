@@ -5154,9 +5154,8 @@ export class WorkLaneManager {
 		const resteer = check?.kind === "resteer" ? check : undefined;
 		// A status the check produced must reach the parent even when the worker stayed silent.
 		const status = check?.kind === "settle" ? check.token : undefined;
-		const completion = status
-			? { token: status, findings: check?.kind === "settle" ? check.findings : undefined }
-			: undefined;
+		const findings = check?.kind === "settle" ? check.findings : undefined;
+		const completion = status ? { token: status, findings } : undefined;
 		let statusEffects: ParentReportEffects | undefined;
 		// A re-steered attempt reports nothing, and the next attempt is about to move HEAD.
 		const facts = resteer
@@ -5302,6 +5301,7 @@ export class WorkLaneManager {
 							runtime.terminal?.refusalCode,
 							runtime.laneSwitchSkip,
 							status,
+							findings,
 						)
 					: `[lane ${name}] lane ended with no text`
 				: reportText(
@@ -7139,6 +7139,8 @@ export function reportText(
 	switchSkip?: LaneSwitchSkipRecord,
 	/** Fixed token for a completion check that did not simply pass; never the check's own output. */
 	completion?: string,
+	/** Bounded findings block a silent FirstMate owner reads with the completion status. */
+	completionFindings?: string,
 ): string {
 	const checks = facts?.checkStatus;
 	const checksVerified =
@@ -7223,9 +7225,16 @@ export function reportText(
 	if (completion) factsLines.push(completion);
 	const factsText = factsLines.join(" ");
 	const factsSuffix = factsText ? ` ${factsText}` : "";
-	const bodyBudget = Math.max(0, 2048 - Buffer.byteLength(head, "utf8") - Buffer.byteLength(factsSuffix, "utf8"));
+	const findingsText = completionFindings ? `\n${completionFindings}` : "";
+	const bodyBudget = Math.max(
+		0,
+		2048 -
+			Buffer.byteLength(head, "utf8") -
+			Buffer.byteLength(factsSuffix, "utf8") -
+			Buffer.byteLength(findingsText, "utf8"),
+	);
 	const content = utf8Prefix(body, bodyBudget);
-	const text = head + content + factsSuffix;
+	const text = head + content + factsSuffix + findingsText;
 	if (Buffer.byteLength(text, "utf8") > 2048) throw new Error("lane report exceeded its UTF-8 byte budget");
 	return text;
 }
