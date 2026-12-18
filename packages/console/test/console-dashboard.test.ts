@@ -16,7 +16,7 @@ function responses(): Record<string, unknown> {
 			pid: 4242,
 			startedAt: timestamp,
 			schemaVersion: 7,
-			forkSchemaVersion: 1005,
+			forkSchemaVersion: 1006,
 			sessions: { active: 1 },
 		},
 		"session.list": {
@@ -192,7 +192,7 @@ describe("console dashboard", () => {
 		await f.run();
 		expect(f.renderer.output).toContain("4242");
 		expect(f.renderer.output.toLowerCase()).toContain("schema");
-		expect(f.renderer.output).toContain("fork 1005");
+		expect(f.renderer.output).toContain("fork 1006");
 	});
 
 	test("initial socket failure rejects safely and restores terminal", async () => {

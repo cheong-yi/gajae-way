@@ -2,7 +2,7 @@ import { DatabaseStartupError } from "./errors";
 import { LATEST_SCHEMA_VERSION, type MigrationHost } from "./migrations";
 
 export const FORK_SCHEMA_BASE_VERSION = 1000;
-export const FORK_LATEST_SCHEMA_VERSION = 1005;
+export const FORK_LATEST_SCHEMA_VERSION = 1006;
 export const LEGACY_FORK_VERSION_OFFSET = 954;
 export const LEGACY_FORK_VERSIONS = [47, 48, 49, 50, 51] as const;
 export const FIRST_MATE_TABLES = [
@@ -413,4 +413,65 @@ export function runForkMigrations(host: ForkMigrationHost): void {
 					.run(1005, new Date().toISOString());
 		});
 	}
+	/* Upstream moved the change-only monitor schema into a shared idempotent body that 47 and
+	 * 48 both call. A database that recorded either number under the older body may lack those
+	 * objects, so one fork step checks them by name and creates only what is missing. */
+	const monitorSchemaMissing =
+		!host.database
+			.statement<{ name: string }>("PRAGMA table_info(monitors)")
+			.all()
+			.some((row) => row.name === "change_only_policy") ||
+		!forkObjectExists(host, "table", "monitor_delivered_facts") ||
+		!forkObjectExists(host, "index", "monitor_fact_history") ||
+		!forkObjectExists(host, "table", "monitor_fact_reservations") ||
+		!forkObjectExists(host, "index", "monitor_fact_delivery");
+	if (!hasReceipt(host, 1006) || monitorSchemaMissing) {
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitors)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("change_only_policy"))
+				host.database.execute("ALTER TABLE monitors ADD COLUMN change_only_policy INTEGER NOT NULL DEFAULT 0");
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS monitor_delivered_facts (
+					monitor_id TEXT NOT NULL,
+					origin_key TEXT NOT NULL,
+					fact_key TEXT NOT NULL,
+					revision TEXT NOT NULL,
+					admission INTEGER NOT NULL,
+					PRIMARY KEY(monitor_id, origin_key, fact_key),
+					FOREIGN KEY(monitor_id) REFERENCES monitors(monitor_id)
+				);
+				CREATE INDEX IF NOT EXISTS monitor_fact_history ON monitor_delivered_facts(monitor_id, admission);
+				CREATE TABLE IF NOT EXISTS monitor_fact_reservations (
+					admission INTEGER PRIMARY KEY AUTOINCREMENT,
+					monitor_id TEXT NOT NULL REFERENCES monitors(monitor_id),
+					origin_key TEXT NOT NULL,
+					fact_key TEXT NOT NULL,
+					revision TEXT NOT NULL,
+					delivery_id TEXT NOT NULL REFERENCES deliveries(delivery_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+					UNIQUE(monitor_id, origin_key, fact_key, revision)
+				);
+				CREATE INDEX IF NOT EXISTS monitor_fact_delivery ON monitor_fact_reservations(delivery_id);
+			`);
+			const recorded = host.database
+				.statement<{ version: number }>("SELECT version FROM schema_migrations WHERE version = ?")
+				.get(1006);
+			if (recorded === null)
+				host.database
+					.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+					.run(1006, new Date().toISOString());
+		});
+	}
+}
+
+function forkObjectExists(host: ForkMigrationHost, type: "table" | "index", name: string): boolean {
+	return (
+		host.database
+			.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = ? AND name = ?")
+			.get(type, name) !== null
+	);
 }

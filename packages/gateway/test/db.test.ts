@@ -388,7 +388,7 @@ test("refuses a database from a newer fork schema", async () => {
 	try {
 		const raw = new Database(path);
 		raw.exec(
-			"CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (1006, 'now')",
+			"CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (1007, 'now')",
 		);
 		raw.close();
 		await expect(Store.open(path)).rejects.toMatchObject({

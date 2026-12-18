@@ -15,7 +15,7 @@ export const STATUS: GatewayStatusResult = {
 	pid: 4242,
 	startedAt: new Date(FIXED_NOW.getTime() - 4 * 86_400_000 - 6 * 3_600_000).toISOString(),
 	schemaVersion: 8,
-	forkSchemaVersion: 1005,
+	forkSchemaVersion: 1006,
 	readiness: {
 		ready: true,
 		state: "ready",
