@@ -197,7 +197,7 @@ test("restore refuses a held lease, corrupt/newer backups, sidecar sources and n
 	const newerFork = join(f.root, "newer-fork.db");
 	const newerForkDb = new Database(newerFork);
 	newerForkDb.exec(
-		"CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (1006, 'now')",
+		"CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (1007, 'now')",
 	);
 	newerForkDb.close();
 	expect(await quietly(() => runRestore(newerFork, { home: f.home }))).toBe(1);
@@ -218,7 +218,7 @@ test("restore replaces corrupt and newer live databases without opening them fir
 			const newerPath = join(f.root, `${kind}-live.db`);
 			const newerDb = new Database(newerPath);
 			newerDb.exec(
-				`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (${kind === "newer" ? 99 : 1006}, 'now')`,
+				`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (${kind === "newer" ? 99 : 1007}, 'now')`,
 			);
 			newerDb.close();
 			await copyFile(newerPath, f.livePath);
