@@ -31,16 +31,6 @@ Preconditions:
 - A refused idle-fenced close of a dead pane releases the pane without a forced close, and the next sweep's retry clears the release or abandonment hold. It does not by itself retire the lane: the worker session close and an open checks cycle can still hold it. The gateway's recorded pending `session.close_if_idle` intent is not released early; it becomes eligible for the pending-intent prune after 24 hours.
 - Observed while `smoke-live-20261111T085741Z` was `in_flight`. Pane session `17637edb-5373-4dda-a269-5f509f0a888e`, thread `1569999950589206611`, cwd the test workspace. Tools were `read` and `gajaeway work status` only. The worktree commit was still `098839f`. Snapshot: `/home/cheongnet/gajaeway/verify-scratch/live-20261111T085741Z/pane-while-running.json`. Operator-bot stand-in.
 
-## Observed in the full sweep 2026-12-15
-
-- The `pp2-20261215T133701Z` run recorded `firstmate_pane_open_sent name=pp2` at 13:37:43.848Z, before the lane start at 13:37:56.710Z. The pane session (thread `1582391210868478034`, session `99800bc3-bd42-450b-a2eb-7364e65f665f`) made two tool calls: `gajaeway work start pp2-...` at 13:37:52.323Z and a read-only inspect plus git log at 13:38:25.192Z. It made no edit; the worktree commit `c580914` stayed as committed by the lane.
-- `pane-order-check.sh` exited 0.
-
-## Observed in the full sweep 2026-12-16
-
-- Run `pp-20261216T214440Z`: the gateway log recorded `firstmate_pane_open_sent name=pp-20261216T214440Z` at 21:45:08.087Z, before the lane attempt started at 21:45:21.820Z. The assignment thread `1582876145102360737` got the first mate's reply at 21:45:18.573Z saying the pane was open and no lane existed yet.
-- The pane thread `1582876257916559492` made two tool calls: `gajaeway work start pp-20261216T214440Z --cwd ...` at 21:45:16.977Z, then a read-only `gajaeway work inspect ...` at 21:45:49.113Z. It made no edit. The lane session `8a08d9a4-a27d-42fa-9cc2-63f428b9a76f` ended `attempt_ended` at 21:45:45.030Z. `pane-order-check.sh` exited 0 in run `det-20261216T230940Z`.
-
 ## Observed in the full sweep 2026-12-17
 
 - Run `pp-20261217T043944Z`: the gateway logged `firstmate_pane_open_sent name=pp-20261217T043944Z` at 04:40:06.680Z, before `work_parent_resolved verb=start name=pp-20261217T043944Z` at 04:40:17.440Z and the lane attempt start at 04:40:22.100Z. The pane session `d9dc94c9-cd4e-4d5a-b404-082785ec5463` made two tool calls: `gajaeway work start pp-20261217T043944Z --cwd ...` at 04:40:15.952Z, then a read-only `gajaeway work inspect ... --task ... --op ...; git log --oneline` at 04:40:49.757Z. It made no edit. The worktree top commit remained `b899197 Add NOTES.md with pane-parent marker`, and the lane session `3ff3d7d4-9205-4a21-a209-e4d125d4d6ee` ended `attempt_ended` at 04:40:45.944Z.

@@ -1697,24 +1697,14 @@ export class WorkLaneManager {
 	 * The record is an abandonment, not a preserving release. An open attempt stays.
 	 * A dirty checkout is held. The assignment row and the worktree stay.
 	 */
-	async sweepFirstmate(now = this.#now()): Promise<{
-		abandoned: string[];
-		held: { name: string; reason: string }[];
-	}> {
-		if (this.#stopped) return { abandoned: [], held: [] };
-		const abandoned: string[] = [];
-		const held: { name: string; reason: string }[] = [];
+	async sweepFirstmate(now = this.#now()): Promise<void> {
+		if (this.#stopped) return;
 		for (const name of this.#db.work.firstmate.reservingNames()) {
 			const due = this.#firstmateSweepDue(name, now);
 			if (!due) continue;
 			const result = await this.abandonFirstmate(name, due);
-			if (result.abandoned) abandoned.push(name);
-			else {
-				held.push({ name, reason: result.reason });
-				console.error(`firstmate_sweep_held name=${name} reason=${result.reason}`);
-			}
+			if (!result.abandoned) console.error(`firstmate_sweep_held name=${name} reason=${result.reason}`);
 		}
-		return { abandoned, held };
 	}
 
 	/**
@@ -2437,19 +2427,8 @@ export class WorkLaneManager {
 			callerSessionId,
 			() => owner.correction(assignment.taskId, correctionCause, input.text) !== undefined,
 		);
-		const evidence: FirstmatePrepare = {
-			assignment,
-			cause: {
-				kind: "correction",
-				priorOpRef: input.priorOpRef,
-				ownerId: input.ownerId,
-				messageId: input.messageId,
-				mandateId: input.mandateId,
-			},
-			text: input.text,
-		};
-		const cause = evidence.cause;
-		firstmateAssert(cause.kind === "correction", "correction_cause_invalid");
+		const evidence: FirstmatePrepare = { assignment, cause: correctionCause, text: input.text };
+		const cause = correctionCause;
 		this.#assertFollowUpOpen(assignment.name);
 		const sessionKey = workSessionKey(assignment.name);
 		const held = new Set(this.#heldSessionKeys.getStore());
@@ -3055,11 +3034,6 @@ export class WorkLaneManager {
 					input.base === undefined &&
 					!input.resume,
 				"mapped_input_mismatch",
-			);
-			// A mapped start is the assignment or a secondmate correction; it is never a checks re-steer.
-			firstmateAssert(
-				context.firstmate.cause.kind !== "checks" && context.checksRetry !== true,
-				"mapped_retry_context_mismatch",
 			);
 		} else {
 			this.#db.work.firstmate.assertUnmapped(input.name, input.cwd);
@@ -3858,7 +3832,7 @@ export class WorkLaneManager {
 		const binding = this.#db.bindings.getSessionRecord(key);
 		const attempt = job.attempts.at(-1);
 		const runtime = attempt && this.#db.work.workAttemptGet(attempt.opRef);
-		const switchSkip = attempt ? this.#db.work.workAttemptGet(attempt.opRef)?.laneSwitchSkip : undefined;
+		const switchSkip = runtime?.laneSwitchSkip;
 		const provenance = this.#successorProvenance(name);
 		const successor = this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successor")?.successor;
 		let opUnavailable = false;
@@ -5183,7 +5157,7 @@ export class WorkLaneManager {
 		const completion = status
 			? { token: status, findings: check?.kind === "settle" ? check.findings : undefined }
 			: undefined;
-		let statusEffects: ChecksReportEffects | undefined;
+		let statusEffects: ParentReportEffects | undefined;
 		// A re-steered attempt reports nothing, and the next attempt is about to move HEAD.
 		const facts = resteer
 			? undefined
@@ -5474,7 +5448,7 @@ export class WorkLaneManager {
 			if (settled.parent?.kind === "lane") await drain(settled.parent.name);
 			await drain(settled.sessionKey.slice("work/task/".length));
 			if (result.requeuedParent) await drain(result.requeuedParent);
-			if (statusEffects) await this.#dispatchChecksEffects(statusEffects);
+			if (statusEffects) await this.#dispatchParentReport(statusEffects);
 		}
 		await this.#releaseSettledObserver(observer);
 	}
@@ -5752,7 +5726,7 @@ export class WorkLaneManager {
 		text: string,
 		at: string,
 		tx: WriteTx,
-	): ChecksReportEffects {
+	): ParentReportEffects {
 		const reportRef = newOpRef(`completion-status-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
 		return this.#admitJobReport(name, job, { parent, sourceOpRef }, text, reportRef, at, tx);
 	}
@@ -5760,7 +5734,7 @@ export class WorkLaneManager {
 	 * Reports a completion re-steer that never opened an attempt, so the lane is
 	 * not left silent. Nothing is retried: the job stays continuable for an operator.
 	 */
-	#abandonCompletionResteer(name: string, job: LaneJobRecord): ChecksReportEffects {
+	#abandonCompletionResteer(name: string, job: LaneJobRecord): ParentReportEffects {
 		const at = this.#at();
 		const last = job.attempts.at(-1);
 		// The parent comes from the settled attempt's durable runtime row; a missing row
@@ -5788,10 +5762,10 @@ export class WorkLaneManager {
 		reportRef: string,
 		at: string,
 		tx?: WriteTx,
-	): ChecksReportEffects {
+	): ParentReportEffects {
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
-		const admit = (inner: WriteTx): ChecksReportEffects => {
+		const admit = (inner: WriteTx): ParentReportEffects => {
 			this.#putJob(name, job, inner);
 			if (!route) return {};
 			return this.#admitParentReport(
@@ -5944,23 +5918,6 @@ export class WorkLaneManager {
 			this.#db.work.putLaneJob(inner, { ...job, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(job) });
 		if (tx) write(tx);
 		else this.#db.transaction(write);
-	}
-	async #dispatchChecksEffects(effects: ChecksReportEffects): Promise<void> {
-		if (effects.fallback) {
-			try {
-				this.#options.deliverFallback?.(effects.fallback);
-			} catch {
-				console.error(`work_fallback_delivery_failed deliveryId=${effects.fallback.deliveryId}`);
-			}
-		}
-		if (effects.persona) {
-			try {
-				this.#options.notifyPersona?.(effects.persona);
-			} catch {
-				console.error(`work_persona_nudge_failed origin=${effects.persona}`);
-			}
-		}
-		if (effects.laneParent) await this.#drainLaneReports(effects.laneParent);
 	}
 	/** A persisted job with no attempt must not stay falsely `running` after a failed bind. */
 	#holdFailedBind(name: string, cause: string): void {
@@ -6410,7 +6367,7 @@ export class WorkLaneManager {
 				);
 				return undefined;
 			});
-			if (effects) await this.#dispatchChecksEffects(effects);
+			if (effects) await this.#dispatchParentReport(effects);
 		}
 		const reportedInvalidAttempts = new Set<string>();
 		let after = "";
@@ -7369,12 +7326,6 @@ function checksHeadNotCurrent(
 }
 
 /** Where one lane-level report went. `undeliverable` names a parent that could not take it and had no root behind it. */
-interface ChecksReportEffects {
-	readonly fallback?: ChatMessagePayload;
-	readonly persona?: string;
-	readonly laneParent?: string;
-}
-
 interface ParentReportEffects {
 	readonly fallback?: ChatMessagePayload;
 	readonly persona?: string;

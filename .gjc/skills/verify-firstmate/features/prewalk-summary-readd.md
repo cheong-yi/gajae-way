@@ -44,17 +44,6 @@ Steps:
 - Attempts: threshold `12000` (lane `cp-20261215T1031Z`) and `15000` (lane `cp4-20261215T1045Z`) failed at submission with the gjc busy reason `Cannot submit queued input while a session state transition is in progress.`, which is also the wedge the patched gjc now names. Threshold `40000` (lane `cp3-20261215T1050Z`) switched and injected the checklist at session-log index 32, then stalled mid-turn with no compaction and ended. Threshold `35000` (lane `cp5-20261215T1048Z`) completed without a compaction event; the read tool's output does not push the context to the threshold.
 - The threshold was restored to its previous value and the test units restarted.
 
-## Observed in the full sweep 2026-12-15
-
-- Run `preauto-20261215T130201Z`, session `514d8d24-9c98-40d9-94d0-c6e2b9235a8f`, used the automatic compaction path with `compaction.thresholdTokens` set to `50000`. Three real compactions occurred and each was followed by exactly one `custom` `prewalk-checklist`: entries 48 to 49, 68 to 69, and 90 to 91. No duplicate appeared after any compaction.
-- The lane's last assistant stop was at 13:06:42.152Z, but the gateway kept the attempt `in_flight` until the test gateway was restarted at 13:15:52Z; the restart recorded `lane_retired ... reason=operator_force`, and the database later showed `work-preauto-20261215T130201Z` as `attempt_ended`. This settle behavior is recorded as an observation, not a pass of a separate feature.
-- `$TEST_HOME/broker/agent/config.yml` was restored byte-identical (sha256 `67698e017a6e16aab0c426013b13459005584a62fdf973ebd90fa8a73c536307`); no compaction lines remain; the test units were restarted; doctor returned `doctor: ok`.
-
-## Observed in the full sweep 2026-12-16
-
-- Run `psr-20261216T225213Z`, session `2d97f0b5-6263-4b84-a602-9ae7e7479c88`, used the automatic compaction path with `compaction.thresholdTokens: 50000` appended to `$TEST_HOME/broker/agent/config.yml`. The session log held the initial `prewalk-plan` at index 13 at 22:52:47.564Z and initial `prewalk-checklist` at index 20 at 22:52:55.574Z with 24,283 bytes. Three compactions occurred at index 42 at 22:53:27.586Z, index 66 at 22:53:48.283Z, and index 81 at 22:54:14.317Z. Each was followed at the next index by one `custom` `prewalk-checklist` of 24,283 bytes, at indexes 43, 67, and 82, with no duplicate after any compaction. The attempt ended at 22:54:34.717Z with 3 compactions and 4 checklist messages total.
-- The gateway log did not expose `lane_model_switch re-added the checklist after compaction` for this run; the session JSONL entries above are the proof. `$TEST_HOME/broker/agent/config.yml` was restored byte-identical (before and after sha256 `67698e017a6e16aab0c426013b13459005584a62fdf973ebd90fa8a73c536307`, `match=yes`), the test units were restarted, and the doctor returned `doctor: ok`. The lane was retired and its repository destroyed.
-
 ## Observed in the full sweep 2026-12-17
 
 - The first attempt `psr-20261217T052752Z` did not compact because the PAD files were one long line and the `read` tool truncated each line to 768 chars, leaving about 32,680 chars total from 40 files; it was retired without a pass.

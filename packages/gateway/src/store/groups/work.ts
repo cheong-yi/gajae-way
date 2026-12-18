@@ -71,27 +71,12 @@ export interface FirstmateApprovalHold {
 	readonly messageId?: string;
 }
 
-/** A finish hold names the one outcome approval an owner's closeout message may release. */
-export interface FirstmateFinishHold {
-	readonly kind: "finish";
-	readonly key: string;
-	readonly taskId: string;
-	readonly approvalId: string;
-	readonly opRef: string;
-	readonly approvalMessageId: string;
-	readonly state: "open" | "resolved" | "superseded";
-	readonly releaseId?: string;
-	readonly messageId?: string;
-}
-
-type FirstmateHoldRecord = FirstmateApprovalHold | FirstmateFinishHold;
-
 /** Lanes with a confirmed preserving release: the one definition every released-lane read uses. */
 const RELEASED_LANES =
 	"SELECT a.lane_name FROM firstmate_release_receipts r JOIN firstmate_release_intents i ON i.release_id = r.release_id JOIN firstmate_attempts a ON a.op_ref = i.op_ref";
 
 const HOLD_PREFIX = "firstmate-hold/";
-const holdPrefix = (kind: FirstmateHoldRecord["kind"], name: string) => `${HOLD_PREFIX}${kind}/${name}/`;
+const holdPrefix = (name: string) => `${HOLD_PREFIX}approval/${name}/`;
 
 /** Why the task's checks cycle ended red, for the correction that answers it. */
 export interface FirstmateChecksRed {
@@ -143,33 +128,29 @@ export class FirstmateStore {
 		this.#bindings = new BindingsGroup(core);
 	}
 
-	#holds<T extends FirstmateHoldRecord>(kind: T["kind"], name: string): T[] {
-		const prefix = holdPrefix(kind, name);
+	#holds(name: string): FirstmateApprovalHold[] {
+		const prefix = holdPrefix(name);
 		return this.#core.metaKeysInRange(prefix, `${prefix}\uffff`).map((key) => {
-			const hold = JSON.parse(this.#core.metaGet(key)!) as T;
-			firstmateAssert(hold.kind === kind && hold.key === key, "hold_corrupt");
+			const hold = JSON.parse(this.#core.metaGet(key)!) as FirstmateApprovalHold;
+			firstmateAssert(hold.kind === "approval" && hold.key === key, "hold_corrupt");
 			return hold;
 		});
 	}
 
-	#putHold(tx: WriteTx, hold: FirstmateHoldRecord): void {
+	#putHold(tx: WriteTx, hold: FirstmateApprovalHold): void {
 		this.#core.assertActive(tx);
 		this.#core.metaSet(hold.key, receiptJson(hold));
 	}
 
 	approvalHolds(name: string): FirstmateApprovalHold[] {
-		return this.#holds<FirstmateApprovalHold>("approval", name);
-	}
-
-	finishHolds(name: string): FirstmateFinishHold[] {
-		return this.#holds<FirstmateFinishHold>("finish", name);
+		return this.#holds(name);
 	}
 
 	/** Records the settled attempt as the lane's one open approval hold; earlier open holds are superseded. */
 	openApprovalHold(tx: WriteTx, name: string, attempt: FirstmateAttempt): void {
-		const key = `${holdPrefix("approval", name)}${String(attempt.ordinal).padStart(10, "0")}`;
+		const key = `${holdPrefix(name)}${String(attempt.ordinal).padStart(10, "0")}`;
 		if (this.#core.metaGet(key) !== undefined) return;
-		for (const hold of [...this.approvalHolds(name), ...this.finishHolds(name)])
+		for (const hold of this.approvalHolds(name))
 			if (hold.state === "open") this.#putHold(tx, { ...hold, state: "superseded" });
 		this.#putHold(tx, {
 			kind: "approval",
@@ -414,19 +395,6 @@ export class FirstmateStore {
 					approvalId: approval.approvalId,
 					messageId: approval.messageId,
 				});
-		if (approval.decision === "accept_outcome") {
-			for (const hold of this.finishHolds(approval.name))
-				if (hold.state === "open") this.#putHold(tx, { ...hold, state: "superseded" });
-			this.#putHold(tx, {
-				kind: "finish",
-				key: `${holdPrefix("finish", approval.name)}${approval.approvalId}`,
-				taskId: approval.identity.taskId,
-				approvalId: approval.approvalId,
-				opRef: approval.identity.opRef,
-				approvalMessageId: approval.messageId,
-				state: "open",
-			});
-		}
 	}
 
 	releaseIntent(releaseId: string): FirstmateReleaseIntent | undefined {
@@ -551,14 +519,6 @@ export class FirstmateStore {
 		this.#db
 			.prepare("INSERT INTO firstmate_release_receipts (release_id, record_json) VALUES (?, ?)")
 			.run(tx, receipt.releaseId, receiptJson(receipt));
-		for (const hold of this.finishHolds(intent.request.name))
-			if (hold.state === "open" && hold.approvalId === intent.request.approvalId)
-				this.#putHold(tx, {
-					...hold,
-					state: "resolved",
-					releaseId: receipt.releaseId,
-					messageId: intent.request.messageId,
-				});
 	}
 
 	/** The persona in this thread submitted a FirstMate assignment: it is that task's FirstMate. */

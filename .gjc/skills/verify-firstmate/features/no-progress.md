@@ -24,27 +24,10 @@ Steps:
 - Read the worker session JSONL: exactly one hidden `prewalk-notice` whose text starts `no_progress `, then the run's aborted end. The host must still answer a status read after the stop, because the gateway did not close it.
 - A lane that stops for another reason, or that never repeats, is not a pass. Record the run id, the session id, the repeat count and the end.
 
-## Observed on the lane-policy build (2026-12-14)
-
-- Lane `r2-20261214T074814Z`, started `--no-prewalk` on a disposable repository (run `r2-20261214T074814Z`, session `d6e9aca7-ca28-4463-8fe6-51083426693a`). Its JSONL holds one `prewalk-notice` `no_progress read repeated 8 times` at index 25 and no plan nudge. The runtime recorded `terminal {kind: local, reasonCode: no_progress}` at 07:52:40.431Z and settled at 07:52:40.510Z. `work status` reported `prewalk: false` and the ended attempt; the gateway log printed `work_no_progress ... source=lane_policy`, and it closed nothing: no `session.close` line for that session. The pane's report repeated the `no_progress` reason.
-- The extension's abort, not a gateway close, ended the run: `work status` kept answering for the session afterwards.
-
 ## Known limits
 
 - The notice reaches the gateway through the turn's frame stream. A tail attached after the stop cannot replay it; the run's aborted end then settles the attempt without `no_progress`.
 - The streak is eight. A lane that repeats seven times and then does other work is not stopped.
-
-## Observed on the build installed at 2026-12-15T11:05Z
-
-- Lane `nop2-20261215T1107Z`, session `e832315e-5464-497a-bfe1-0fbc32294b0c`, `--no-prewalk`, on a repository with `README.md`: one hidden `prewalk-notice` `no_progress read repeated 8 times` at session-log index 25, gateway log `work_no_progress ... source=lane_policy` at 11:06:43Z, attempt ended `attempt_ended`, no successor. An earlier run of the same shape on the 10:03Z build (`nop-20261215T1016Z`, session `5f022089-7700-4bf2-8989-e98e785e95bb`) gave the same notice at index 25 and `work_no_progress` at 10:06:03Z.
-
-## Observed in the full sweep 2026-12-15
-
-- The run on this installed build is recorded above: `nop2-20261215T1107Z`, session `e832315e-5464-497a-bfe1-0fbc32294b0c`, with `no_progress read repeated 8 times` at index 25, `work_no_progress` at 11:06:43Z, and no successor. The full sweep reused that evidence without a new run.
-
-## Observed in the full sweep 2026-12-16
-
-- Run `nop-20261216T222656Z`, session `100edc3d-44da-4132-8654-a97d062bae7e`, started with `--no-prewalk` and `prewalk:false`. The session JSONL held one hidden `prewalk-notice` at index 25 at 22:27:14.271Z with `no_progress read repeated 8 times`. The gateway log recorded `work_no_progress opRef=gw-work-nop-20261216t222656z-01ma0fembcgq21117zygpjvrc7 session=100edc3d-44da-4132-8654-a97d062bae7e source=lane_policy` at 22:27:14.296Z. The job ended `attempt_ended` at 22:27:14.385Z with one attempt and no successor.
 
 ## Observed in the full sweep 2026-12-17
 

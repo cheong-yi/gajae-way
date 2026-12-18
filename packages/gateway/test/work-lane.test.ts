@@ -662,6 +662,10 @@ test("a lane skip notice is recorded and surfaces in work.status", async () => {
 	expect(await f.manager.status({ name: "a" })).toMatchObject({
 		modelSwitchSkip: { reason: "same_model_and_level", detail: "opencode-go/x:high" },
 	});
+	// A lane that never skipped surfaces nothing.
+	const other = await f.manager.start({ name: "b", text: "work", cwd: f.directory });
+	if (!other.started) throw new Error("unexpected hold");
+	expect((await f.manager.status({ name: "b" })).modelSwitchSkip).toBeUndefined();
 	expect(f.port.closes).toEqual([]);
 });
 
@@ -2322,9 +2326,10 @@ test("the mapped deadline abandons a settled lane and holds a dirty checkout", a
 		retired: false,
 		reason: "firstmate_scoped_release_required",
 	});
-	expect(await clean.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+	await clean.manager.sweepFirstmate();
+	expect(clean.owner.abandoned("a")).toBe(false);
 	age(clean);
-	expect(await clean.manager.sweepFirstmate()).toEqual({ abandoned: ["a"], held: [] });
+	await clean.manager.sweepFirstmate();
 	expect(clean.owner.abandoned("a")).toBe(true);
 	expect(clean.owner.released("a")).toBe(false);
 	expect(clean.owner.assignment("a")).toEqual(clean.assignment);
@@ -2334,10 +2339,22 @@ test("the mapped deadline abandons a settled lane and holds a dirty checkout", a
 	const dirty = await releaseFixture();
 	await Bun.write(join(dirty.assignment.worktree.path, "unique-untracked"), "keep\n");
 	age(dirty);
-	const held = await dirty.manager.sweepFirstmate();
-	expect(held.abandoned).toEqual([]);
-	expect(held.held[0]?.name).toBe("a");
-	expect(held.held[0]?.reason).toContain(`dirty checkout at ${dirty.assignment.worktree.path}`);
+	const heldLogs: string[] = [];
+	const log = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+		heldLogs.push(args.map(String).join(" "));
+	});
+	try {
+		await dirty.manager.sweepFirstmate();
+	} finally {
+		log.mockRestore();
+	}
+	expect(
+		heldLogs.some(
+			(line) =>
+				line.includes("firstmate_sweep_held name=a reason=") &&
+				line.includes(`dirty checkout at ${dirty.assignment.worktree.path}`),
+		),
+	).toBe(true);
 	expect(dirty.owner.abandoned("a")).toBe(false);
 	expect(dirty.owner.assignment("a")).toEqual(dirty.assignment);
 });
@@ -2345,7 +2362,7 @@ test("the mapped deadline abandons a settled lane and holds a dirty checkout", a
 test("an unsettled assignment is not abandoned by the mapped deadline", async () => {
 	const reserved = await firstmateFixture();
 	reserved.db.transaction((tx) => reserved.owner.recordAssignment(tx, reserved.assignment));
-	expect(await reserved.manager.sweepFirstmate(Date.now() + 24 * 60 * 60_000)).toEqual({ abandoned: [], held: [] });
+	await reserved.manager.sweepFirstmate(Date.now() + 24 * 60 * 60_000);
 	expect(reserved.owner.abandoned("a")).toBe(false);
 	expect(reserved.owner.assignment("a")).toEqual(reserved.assignment);
 });
@@ -2436,10 +2453,16 @@ test("a recorded release intent whose worker close was refused is never overtake
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe(f.start.sessionId);
 	ageWorker(f);
 	// The worker is idle now, but the sweep refuses to abandon a task with a pending release.
-	expect(await f.manager.sweepFirstmate()).toEqual({
-		abandoned: [],
-		held: [{ name: f.assignment.name, reason: "release_pending" }],
+	const heldLogs: string[] = [];
+	const log = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+		heldLogs.push(args.map(String).join(" "));
 	});
+	try {
+		await f.manager.sweepFirstmate();
+	} finally {
+		log.mockRestore();
+	}
+	expect(heldLogs.some((line) => line.includes("firstmate_sweep_held name=a reason=release_pending"))).toBe(true);
 	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
 	expect(f.port.closes).toHaveLength(1);
 	expect(f.job().state).not.toBe("aborted");
@@ -2471,7 +2494,7 @@ test("native retire re-proves the abandonment nomination under the lock before t
 	// The sweep hands native retire exactly what it observed, and that abandons.
 	const retire = spyOn(f.lanes, "retire");
 	try {
-		expect(await f.manager.sweepFirstmate(now)).toEqual({ abandoned: [f.assignment.name], held: [] });
+		await f.manager.sweepFirstmate(now);
 		expect(retire).toHaveBeenCalledTimes(1);
 		expect(retire.mock.calls[0]![2]).toEqual({ sessionId: f.start.sessionId, reason: "idle", now });
 	} finally {
@@ -2502,7 +2525,7 @@ test("an unbound reservation is abandoned on its own nomination", async () => {
 	const later = Date.now() + 7 * 60 * 60_000;
 	const retire = spyOn(f.lanes, "retire");
 	try {
-		expect(await f.manager.sweepFirstmate(later)).toEqual({ abandoned: [f.assignment.name], held: [] });
+		await f.manager.sweepFirstmate(later);
 		expect(retire.mock.calls[0]![2]).toMatchObject({ sessionId: "", now: later });
 	} finally {
 		retire.mockRestore();
@@ -2531,7 +2554,7 @@ test("a done FirstMate lane stays bound through sweeps until FirstMate decides, 
 	expect(f.lanes.boundSweepReason(f.assignment.name)).toBe("job_done");
 	for (let sweep = 0; sweep < 2; sweep++) {
 		expect(await f.lanes.sweep()).toBe(0);
-		expect(await f.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+		await f.manager.sweepFirstmate();
 	}
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)).toEqual(bound);
 	expect(f.port.closes).toHaveLength(0);
@@ -2554,12 +2577,12 @@ test("a done FirstMate lane stays bound through sweeps until FirstMate decides, 
 
 test("approval and the preserving release close a held done FirstMate lane", async () => {
 	const f = await heldDoneFixture();
-	expect(await f.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+	await f.manager.sweepFirstmate();
 	const input = await approvalInput(f, f.start.opRef);
 	const approved = await f.manager.approveFirstmate(input);
 	if (!approved.recorded) throw new Error(approved.reason);
 	// Approval alone decides nothing about the session; the lane is still held for the release.
-	expect(await f.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+	await f.manager.sweepFirstmate();
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe(f.start.sessionId);
 	settleReportDelivery(f, f.start.opRef);
 	// The green checks outcome is its own owed report; the owner's persona consumed it.
@@ -2596,12 +2619,12 @@ test("the idle limit abandons a held done FirstMate lane and keeps the job done"
 	if (!stamp) throw new Error("a settled lane has no activity stamp");
 	const activity = Date.parse(stamp);
 	const early = activity + f.lanes.idleRetireMs - 1;
-	expect(await f.manager.sweepFirstmate(early)).toEqual({ abandoned: [], held: [] });
+	await f.manager.sweepFirstmate(early);
 	expect(f.port.closes).toHaveLength(0);
 	const due = activity + f.lanes.idleRetireMs;
 	const retire = spyOn(f.lanes, "retire");
 	try {
-		expect(await f.manager.sweepFirstmate(due)).toEqual({ abandoned: [f.assignment.name], held: [] });
+		await f.manager.sweepFirstmate(due);
 		expect(retire).toHaveBeenCalledTimes(1);
 		expect(retire.mock.calls[0]![2]).toEqual({ sessionId: f.start.sessionId, reason: "job_done", now: due });
 	} finally {
@@ -2621,7 +2644,7 @@ test("the production sweep order keeps a held done lane with a stopped host boun
 	f.port.setSessionState(f.start.sessionId, { live: false, deleted: false, repo: f.assignment.worktree.path });
 	for (let tick = 0; tick < 2; tick++) {
 		expect(await f.lanes.sweep()).toBe(0);
-		expect(await f.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+		await f.manager.sweepFirstmate();
 		expect((await f.lanes.retireAllDead()).names).toEqual([]);
 	}
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)).toEqual(bound);
@@ -2680,10 +2703,10 @@ test("an unbound done reservation waits for its session clock before abandonment
 	f.port.liveness = async () => ({ live: undefined, disowned: true });
 	expect((await f.lanes.retireAllDead()).names).toEqual([f.assignment.name]);
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe("");
-	expect(await f.manager.sweepFirstmate()).toEqual({ abandoned: [], held: [] });
+	await f.manager.sweepFirstmate();
 	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
 	const later = Date.now() + f.lanes.idleRetireMs + 60_000;
-	expect(await f.manager.sweepFirstmate(later)).toEqual({ abandoned: [f.assignment.name], held: [] });
+	await f.manager.sweepFirstmate(later);
 	expect(f.owner.abandoned(f.assignment.name)).toBe(true);
 	expect(f.job().state).toBe("done");
 });
@@ -15350,20 +15373,6 @@ for (const [label, source] of [
 		});
 	});
 
-test("work.status surfaces the lane policy's recorded switch skip", async () => {
-	const f = await fixture();
-	const started = await f.manager.start({ name: "a", text: "switch to a cheaper model", cwd: f.directory });
-	if (!started.started) throw new Error("unexpected hold");
-	f.port.emitLaneNotice(started.sessionId, "lane_model_switch skip same_model_and_level: opencode-go/x:high");
-	await until(() => f.db.work.workAttemptGet(started.opRef)?.laneSwitchSkip !== undefined);
-	expect(await f.manager.status({ name: "a" })).toMatchObject({
-		modelSwitchSkip: { reason: "same_model_and_level", detail: "opencode-go/x:high" },
-	});
-	// A lane that never skipped surfaces nothing.
-	const other = await f.manager.start({ name: "b", text: "work", cwd: f.directory });
-	if (!other.started) throw new Error("unexpected hold");
-	expect((await f.manager.status({ name: "b" })).modelSwitchSkip).toBeUndefined();
-});
 /** A completion check that answers from a script, repeating its last outcome. */
 function scriptedCompletionCheck(outcomes: readonly CompletionCheckOutcome[], maxResteers = 2) {
 	const calls: CompletionCheckInput[] = [];

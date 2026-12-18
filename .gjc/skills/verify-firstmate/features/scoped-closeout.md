@@ -35,15 +35,6 @@ Preconditions:
 - A release after a child report needs a FirstMate worker that starts a nested child. No recipe drives that. `operator-wait-retire` drives only the stored `source_op_ref` under a plain parent lane.
 - A plain retire of a FirstMate lane was not rerun live.
 
-## Observed in the full sweep 2026-12-15
-
-- On `slf2-20261215T133235Z` and `pp2-20261215T133701Z`, plain `work retire` exited 1 with `not retired: firstmate_scoped_release_required`. `release-lane.py` exited 0 for each lane: approval recorded, lane retired with `preserved=True`, slot freed, worktree kept, and the runtime-state dirty check passed.
-
-## Observed in the full sweep 2026-12-16
-
-- On `pp-20261216T214440Z`, plain `work retire` exited 1 with `not retired: firstmate_scoped_release_required`. `release-lane.py` exited 0 for `pp-20261216T214440Z` and `fmc-20261216T214636Z`: approval recorded with `accept_outcome`, lane retired with `preserved=True`, slot freed, worktree kept, and the runtime-state dirty check passed.
-- `release-held-by-abandonment` and `release-after-child-report` were not driven live; their unit tests are named in the feature file.
-
 ## Observed in the full sweep 2026-12-17
 
 - On `slf2-20261217T044612Z`, plain `work retire` exited 1 with `not retired: firstmate_scoped_release_required`. `release-lane.py` exited 0: approval recorded with `accept_outcome`, lane retired with `preserved=True`, slot freed, worktree kept.
