@@ -34,7 +34,15 @@ In the host tool shell, call the CLI only through `.gjc/skills/verify-firstmate/
 .gjc/skills/verify-firstmate/scripts/gw.sh work status NAME
 ```
 
-The host shell inherits `GAJAEWAY_HOME=/home/cheongnet/gajaeway/state`, so a bare `gajaeway` reaches the production gateway. `gw.sh` sources `test-home-guard.sh`, which accepts only Promy's test home, exports `GAJAEWAY_HOME` and `GAJAEWAY_SOCKET` for that home, and unsets `GJC_SESSION_ID`, then runs `$TEST_HOME/bin/gajaeway --socket $TEST_HOME/gateway.sock` with the given arguments. It refuses a `--socket` argument (exit 2). A first mate, secondmate pane or lane session already runs in the test home environment; its own `gajaeway` calls need no wrapper.
+The host shell inherits `GAJAEWAY_HOME=/home/cheongnet/gajaeway/state`, so a bare `gajaeway` reaches the production gateway. `gw.sh` sources `test-home-guard.sh`, which accepts only Promy's test home, exports `GAJAEWAY_HOME` and `GAJAEWAY_SOCKET` for that home, and unsets `GJC_SESSION_ID`, then runs the test home's `bin/gajaeway --socket <test home>/gateway.sock` with the given arguments. It refuses a `--socket` argument (exit 2) and any subcommand outside its allowlist (exit 2). A first mate, secondmate pane or lane session already runs in the test home environment; its own `gajaeway` calls need no wrapper. Bare `gajaeway` commands in feature steps that run inside the first mate, secondmate pane or lane session are pane commands, not host-shell commands. Run-record lines quote commands from test-home shells as history; they are not host-shell instructions.
+
+For a host-shell command that touches a file under the test home, take the path from the guard:
+
+```sh
+$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path RELATIVE_PATH)
+```
+
+The guard prints the path only when it accepts the test home and exits 2 otherwise; an unset or inherited `TEST_HOME` is never used.
 
 ## Doctor
 
@@ -70,7 +78,7 @@ The mention in that file can be posted by an operator bot into channel `15112084
 
 ### Full sweep on the installed build (2026-12-19 0e5260dfe)
 
-The installed build is the `dev` tree at `0e5260dfe`, as described under Installed build. The pre-install test database was schema 56, fork 1006 from a 2026-12-18T23:52Z trial install. A forced health-failure drill (`swaprb-20261219T035753Z`, backup `backups/swap-20261219T040035Z.db`) logged `rolling back reason=health-failed`, `RESULT ROLLED_BACK`, `restore_ok`, and `restore_post_check schema=56 fork=1006 history=current`, restoring byte-identical binaries and prefix; the rollback check printed `swap-rollback-check: ok`. `backup-restore-check.py` (`backup-restore-20261219T035752Z`) reported the backup self-contained with no nonempty `-wal`, integrity ok, max version 1006, `restore_ok`, `restore_post_check schema=56 fork=1006 history=current`, byte-identical restore, and `backup-restore-check: ok`. The doctor and deterministic checks passed in run `det-20261219T035741Z`: `doctor: ok`, disposable repo create and destroy exit 0, `pane-order-check.sh` exit 0 (77+1+3 pass), `uncertain-receipt-check.sh` exit 0 (3 pass), and `work-lane.test.ts` plus `work-lane-completion-check.e2e.test.ts -t completion` 35 pass, 0 fail. `gajaeway monitors` commands MUST be called with `--socket $TEST_HOME/gateway.sock`: the shell environment's `GAJAEWAY_HOME` points at the production state home. During this run one accidental disabled production monitor (`2ae5c302-ce64-4c00-8925-1d4359084317`, no events, no state file) was added that way and removed at once; the production DB then held 0 rows in `monitors`, `monitor_events`, `monitor_delivered_facts` and `monitor_fact_reservations` for it, and production units kept their 2026-12-18 08:06:47 UTC start timestamps. The full sweep used the worktree feature files, with operator-bot stand-ins for mentions and test-only `gh` stubs where the feature files ask for them:
+The installed build is the `dev` tree at `0e5260dfe`, as described under Installed build. The pre-install test database was schema 56, fork 1006 from a 2026-12-18T23:52Z trial install. A forced health-failure drill (`swaprb-20261219T035753Z`, backup `backups/swap-20261219T040035Z.db`) logged `rolling back reason=health-failed`, `RESULT ROLLED_BACK`, `restore_ok`, and `restore_post_check schema=56 fork=1006 history=current`, restoring byte-identical binaries and prefix; the rollback check printed `swap-rollback-check: ok`. `backup-restore-check.py` (`backup-restore-20261219T035752Z`) reported the backup self-contained with no nonempty `-wal`, integrity ok, max version 1006, `restore_ok`, `restore_post_check schema=56 fork=1006 history=current`, byte-identical restore, and `backup-restore-check: ok`. The doctor and deterministic checks passed in run `det-20261219T035741Z`: `doctor: ok`, disposable repo create and destroy exit 0, `pane-order-check.sh` exit 0 (77+1+3 pass), `uncertain-receipt-check.sh` exit 0 (3 pass), and `work-lane.test.ts` plus `work-lane-completion-check.e2e.test.ts -t completion` 35 pass, 0 fail. `gajaeway monitors` host-shell commands MUST go through `.gjc/skills/verify-firstmate/scripts/gw.sh`: the shell environment's `GAJAEWAY_HOME` points at the production state home. During this run one accidental disabled production monitor (`2ae5c302-ce64-4c00-8925-1d4359084317`, no events, no state file) was added that way and removed at once; the production DB then held 0 rows in `monitors`, `monitor_events`, `monitor_delivered_facts` and `monitor_fact_reservations` for it, and production units kept their 2026-12-18 08:06:47 UTC start timestamps. The full sweep used the worktree feature files, with operator-bot stand-ins for mentions and test-only `gh` stubs where the feature files ask for them:
 
 - `plan-and-switch`: `ps-20261219T040541Z` (session `f4c14d5b`) and `ps-20261219T040802Z-noplan` (session `a8c15e87`); both `live-evidence.sh` exit 0 before and after cleanup, one switch each to `opencode-go/deepseek-v4.1-flash:high` at 04:06:38.917Z and 04:09:06.540Z, public ends after the switches, and the text-only run printed `order=plan<continue<todo_write<switch`.
 - `new-session-starts-strong`: `ps-20261219T040802Z-noplan`, session `a8c15e87`; `anthropic/claude-opus-5-5` configured and applied at entries 5 through 7 before the first user message at entry 10.
@@ -105,7 +113,7 @@ Proof is the worker session JSONL and the public work status, not the Discord re
 
 Exit codes: `0` pass, `1` the attempt ended with a missing or extra switch line, `2` warn line, `3` no worker session, `4` the attempt ended and the public end is missing or before the switch, `5` the attempt is still open, `6` an edit-type result came from the wrong model or before a successful `todo_write`, `7` the switch's `model_change` has no `thinkingLevel` or one that differs from the level the switch applied, `8` with `--expect-continue` only, no continue nudge before the first successful `todo_write` or no switch after it, `64` usage. Every worker with one switch prints a `NUDGES` line with the session-log index and time of the plan nudge, the continue nudge, the first successful `todo_write` and the switch. Exit `5` is not a result. A maintain pass waits, and does not record it as a failure.
 
-Save the stdout at `$SCRATCH/evidence.txt`. The JSONL stays under `$TEST_HOME/broker/agent/sessions/` after cleanup.
+Save the stdout at `$SCRATCH/evidence.txt`. The JSONL stays under the test home's `broker/agent/sessions/` after cleanup.
 
 ## Cleanup
 
@@ -113,13 +121,13 @@ Save the stdout at `$SCRATCH/evidence.txt`. The JSONL stays under `$TEST_HOME/br
 .gjc/skills/verify-firstmate/scripts/disposable-repo.sh destroy "$SCRATCH/repo"
 ```
 
-Cleanup removes the disposable repository and the worktrees it registered. It does not delete session JSONL, `$SCRATCH/evidence.txt`, or `$TEST_HOME/lanes/`. After cleanup, rerun `live-evidence.sh --since "$SINCE"`. The same JSONL path must still print. A later status may drop `op`. The saved `evidence.txt` is the receipt proof. The rerun still passes when the attempt record ended after the switch.
+Cleanup removes the disposable repository and the worktrees it registered. It does not delete session JSONL, `$SCRATCH/evidence.txt`, or the test home's `lanes/`. After cleanup, rerun `live-evidence.sh --since "$SINCE"`. The same JSONL path must still print. A later status may drop `op`. The saved `evidence.txt` is the receipt proof. The rerun still passes when the attempt record ended after the switch.
 
 ## Helpers
 
 All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 
-- `gw.sh ARGS...` is the host-shell CLI entry point: it runs the test home's `bin/gajaeway --socket $TEST_HOME/gateway.sock ARGS...` after `test-home-guard.sh`. Use it for every host-shell CLI call in a drive. It refuses `--socket` (exit 2) because it owns the destination.
+- `gw.sh ARGS...` is the host-shell CLI entry point: it runs the test home's `bin/gajaeway --socket <test home>/gateway.sock ARGS...` after `test-home-guard.sh`. Use it for every host-shell CLI call in a drive. It refuses `--socket` (exit 2) because it owns the destination, and refuses any subcommand outside its allowlist (exit 2): `status`, `work start|status|jobs|inspect|directive|approve|retire|dispose`, `monitors add|inspect|list|remove`, and `--help` or `--version`.
 
 - `doctor-test-home.sh [test-home]` reads the deployment and writes nothing.
 - `disposable-repo.sh create [--local-origin] <absolute-path>` creates a repository with no remotes and one setup commit. `--local-origin` adds an empty bare `origin` at `<path>.origin/<basename>.git`, so the origin's repository name, and the pane's repo slug, is the path's basename. The correction drive and the pane-parent drive use it. `destroy` removes only a repository this helper created, and its local origin.
@@ -127,13 +135,13 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 - `live-evidence.sh --since <UTC ISO> [test-home]` reads session logs and work status.
 - `done-hold-watch.sh --lane NAME [--hold-seconds 150]` proves a FirstMate lane in `done` stays bound in one session past at least two sweeps. Exit codes are in the script header.
 - `release-lane.py --lane NAME --out DIR [test-home]` releases one settled FirstMate lane the owner's way: `work approve --firstmate` with `accept_outcome`, then `work retire --firstmate`. It writes the request files and `release-NAME.log` to `DIR`, reads `gateway.db` read-only, and checks that the lane's `work/task/NAME` session row is unbound afterwards. Run it before cleanup destroys the worktree. Exit codes are in the script header.
-- `fake-green-checks-gh.sh` is a test-only `gh` for the correction drive. Installed as `$TEST_HOME/bin/gh`, it answers check lookups green only in a repository marked `verify-gajaeway-fake-green-checks`, so a lane reaches `done`. Remove it after that drive.
-- `fake-red-checks-gh.sh` is a test-only `gh` for the red-report drive. Installed as `$TEST_HOME/bin/gh`, it answers the first head it sees red in a repository marked `verify-gajaeway-fake-red-checks`, with a log that names the marker's line, and every later head green, so the pane's correction can settle `done`. Remove it after that drive.
+- `fake-green-checks-gh.sh` is a test-only `gh` for the correction drive. Installed as the test home's `bin/gh` (path from `test-home-guard.sh --path bin/gh`), it answers check lookups green only in a repository marked `verify-gajaeway-fake-green-checks`, so a lane reaches `done`. Remove it after that drive.
+- `fake-red-checks-gh.sh` is a test-only `gh` for the red-report drive. Installed as the test home's `bin/gh` (path from `test-home-guard.sh --path bin/gh`), it answers the first head it sees red in a repository marked `verify-gajaeway-fake-red-checks`, with a log that names the marker's line, and every later head green, so the pane's correction can settle `done`. Remove it after that drive.
 - `operator-post.py thread <name> <file>|reply <thread-id> <file>|read <thread-id> [after-id]|channel <thread-id>` is the operator-bot stand-in for a human mention. It reads the text from a file, so the shell never expands the mandate, and it never prints the bot credential. Drive files hold the text without a mention: the script adds `<@TEST_BOT>` only when the text does not already start with it. `thread` handles the test gateway opening the mention's thread first. `channel` prints a thread's `parent_id`.
 - `pane-order-check.sh` runs the local pane-order, pane-claim and pane-parent unit tests. Exit 0 is those tests. It does not prove a live Discord `parent_id`.
 - `uncertain-receipt-check.sh` runs the local unit tests for a FirstMate attempt with an uncertain receipt: it stays open, is re-read slowly, is never resent, and opens no approval hold until a late receipt settles it. Exit 0 is those tests. It does not prove a live uncertain receipt.
 
-`VERIFY_GAJAEWAY_TEST_HOME` and `VERIFY_GAJAEWAY_GJC_LOG_DIR` override the test home and the log directory. The marker inside a created repository is `verify-gajaeway-disposable`, so destroy still recognizes repositories the older helper created.
+`VERIFY_GAJAEWAY_GJC_LOG_DIR` overrides the log directory. `VERIFY_GAJAEWAY_TEST_HOME` is accepted only when it resolves to the test home; any other home is refused (exit 2). The marker inside a created repository is `verify-gajaeway-disposable`, so destroy still recognizes repositories the older helper created.
 
 ## Upstream renewal
 

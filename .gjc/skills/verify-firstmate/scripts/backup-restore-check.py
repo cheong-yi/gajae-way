@@ -3,8 +3,10 @@
 
     backup-restore-check.py [--backup PATH] [--keep] [--out DIR]
 
-Defaults to the newest $TEST_HOME/backups/swap-*.db. Copies the backup to a
-'temporary directory under /tmp, checks it is self-contained (no nonempty -wal),
+Defaults to the newest $TEST_HOME/backups/swap-*.db. Takes a sqlite backup of
+the file into a temporary directory under /tmp (never a raw copy), refuses a
+--backup inside the production home and an --out outside verify-scratch, checks
+it is self-contained (no nonempty -wal),
 runs PRAGMA integrity_check and reads its schema version. Then seeds a scratch
 home with a different gateway.db, restores the backup into that scratch home
 with the installed test gateway (`gajaeway-gateway.new restore`), and asserts
@@ -31,6 +33,7 @@ TEST_HOME = "/home/cheongnet/gajaeway/test-state-firstmate-20261015"
 SOCKET = f"{TEST_HOME}/gateway.sock"
 GUARD = SCRIPT_DIR / "test-home-guard.sh"
 SCRATCH_ROOT = "/home/cheongnet/gajaeway/verify-scratch"
+PROD_HOME = "/home/cheongnet/gajaeway/state"
 
 failures = 0
 
@@ -88,6 +91,18 @@ def inspect_sqlite(path):
             db.close()
 
 
+def copy_sqlite(source_path, target_path):
+    source = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True, timeout=10)
+    try:
+        target = sqlite3.connect(target_path)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    finally:
+        source.close()
+
+
 def main(argv):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--backup")
@@ -106,10 +121,18 @@ def main(argv):
     out = Path(args.out) if args.out else Path(SCRATCH_ROOT) / (
         "backup-restore-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     )
-    out.mkdir(parents=True, exist_ok=True)
+    out = out.resolve()
+    scratch = Path(SCRATCH_ROOT).resolve()
+    if out == scratch or scratch not in out.parents:
+        print(f"backup-restore-check: refusing --out {args.out}; it must be under {SCRATCH_ROOT}", file=sys.stderr, flush=True)
+        return 2
 
     if args.backup:
         backup = Path(args.backup).resolve()
+        prod = Path(PROD_HOME).resolve()
+        if backup == prod or prod in backup.parents:
+            print(f"backup-restore-check: refusing --backup inside the production home: {backup}", file=sys.stderr, flush=True)
+            return 2
         if not backup.is_file():
             print(f"backup-restore-check: backup not found: {backup}", file=sys.stderr, flush=True)
             return 2
@@ -121,12 +144,17 @@ def main(argv):
             print(f"backup-restore-check: no swap backup under {TEST_HOME}/backups", file=sys.stderr, flush=True)
             return 2
         backup = Path(candidates[0]).resolve()
+    out.mkdir(parents=True, exist_ok=True)
     print(f"backup={backup}", flush=True)
 
     tmp = Path(tempfile.mkdtemp(prefix="vfm-backup-restore-", dir="/tmp"))
     try:
         copy = tmp / backup.name
-        shutil.copy2(backup, copy)
+        try:
+            copy_sqlite(backup, copy)
+        except sqlite3.Error as exc:
+            print(f"backup-restore-check: sqlite backup copy failed: {exc}", file=sys.stderr, flush=True)
+            return 2
         backup_sha = sha256(copy)
         print(f"copy={copy} sha256={backup_sha}", flush=True)
 

@@ -15,6 +15,7 @@ Read this index, then drive one feature file. A pass on one file does not cover 
 - Start each live run with a new disposable repository and a new `SINCE` timestamp.
 - Do not restart a service or delete gateway lane state from a recipe. The one exception is a recipe that changes a `work.*` setting: it restarts `gajaeway-test-broker` and `gajaeway-test-gateway` only, and restores `config.json` byte-identical.
 - Read `gateway.db` read-only. Never write it.
+- Host-shell CLI calls go through `.gjc/skills/verify-firstmate/scripts/gw.sh`, and a host-shell path under the test home comes from `.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path RELATIVE`. Bare `gajaeway` calls in a run record quote a test-home shell as history; they are not host-shell commands. A bare `gajaeway` step inside the first mate, secondmate pane or lane session is a pane command on the test home.
 - An operator-bot post is a stand-in for a human mention. Post it with `scripts/operator-post.py`. Say so in the evidence. Do not print the credential.
 - Release a FirstMate lane with `scripts/release-lane.py` before destroying its repository. Never destroy a repository while its lane runs.
 

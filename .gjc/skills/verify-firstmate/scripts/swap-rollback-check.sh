@@ -13,7 +13,8 @@
 # schemaVersion and integrity ok).
 #
 # Passes (exit 0) only when every check passes. Prints PASS/FAIL lines. Exit 2
-# is a setup or guard refusal. The swap itself stops and starts only
+# is a setup or guard refusal. --out must resolve under verify-scratch and --swap
+# must resolve to this checkout's scripts/swap.sh. The swap itself stops and starts only
 # gajaeway-test-broker and gajaeway-test-gateway and leaves its backup directory
 # under the test home.
 set -uo pipefail
@@ -35,8 +36,21 @@ done
 
 source "$script_dir/test-home-guard.sh" || exit 2
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+SCRATCH_ROOT=/home/cheongnet/gajaeway/verify-scratch
+SCRATCH_DIR=$(realpath -m -- "$SCRATCH_ROOT") || exit 2
+SWAP=$(realpath -m -- "$SWAP") || exit 2
+CHECKOUT_SWAP=$(realpath -m -- "$checkout/scripts/swap.sh") || exit 2
+if [[ $SWAP != "$CHECKOUT_SWAP" ]]; then
+	echo "swap-rollback-check: refusing --swap $SWAP; only $CHECKOUT_SWAP is allowed" >&2
+	exit 2
+fi
 RUN=${RUN:-swaprb-$(date -u +%Y%m%dT%H%M%SZ)}
-OUT=${OUT:-/home/cheongnet/gajaeway/verify-scratch/$RUN}
+OUT=${OUT:-$SCRATCH_ROOT/$RUN}
+OUT=$(realpath -m -- "$OUT") || exit 2
+if [[ $OUT != "$SCRATCH_DIR"/* ]]; then
+	echo "swap-rollback-check: refusing --out $OUT; it must be under $SCRATCH_ROOT" >&2
+	exit 2
+fi
 mkdir -p "$OUT" || exit 2
 REL=$OUT/release
 GJC_STAGE=$OUT/gjc-stage

@@ -3,6 +3,7 @@
 # first: it passes only for Promy's test home and its two test units.
 #
 #   test-home-guard.sh [test-home]
+#   test-home-guard.sh --path RELATIVE_PATH   # prints the test home path only if the guard passes
 #   source test-home-guard.sh [test-home]   # sets TEST_HOME, SOCK, CLI, UNITS and exports the test home and socket
 #
 # Refuses (exit 2) when the home is not exactly
@@ -18,6 +19,7 @@ VFM_PROD_HOME=/home/cheongnet/gajaeway/state
 
 vfm_guard() {
 	local home want unit env
+	local PATH=/usr/bin:/bin
 	home=$(realpath -m -- "${1:-${VERIFY_GAJAEWAY_TEST_HOME:-$VFM_TEST_HOME}}")
 	want=$(realpath -m -- "$VFM_TEST_HOME")
 	if [[ $home -ef $VFM_PROD_HOME || $home == "$(realpath -m -- "$VFM_PROD_HOME")" ]]; then
@@ -52,6 +54,21 @@ vfm_guard() {
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 	set -uo pipefail
+	if [[ ${1-} == --path ]]; then
+		PATH=/usr/bin:/bin vfm_guard "" >&2 || exit 2
+		rel=${2-}
+		if [[ -z $rel ]]; then
+			echo "usage: test-home-guard.sh --path RELATIVE_PATH" >&2
+			exit 64
+		fi
+		path=$(/usr/bin/realpath -m -- "$TEST_HOME/$rel")
+		if [[ $path != "$TEST_HOME" && $path != "$TEST_HOME"/* ]]; then
+			echo "guard: refusing a path outside the test home: $rel" >&2
+			exit 2
+		fi
+		printf '%s\n' "$path"
+		exit 0
+	fi
 	vfm_guard "$@"
 	exit $?
 fi

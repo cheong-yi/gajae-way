@@ -9,10 +9,10 @@
 #                                       name, and the pane's repo slug, is the path's basename
 #   disposable-repo.sh destroy <path>   remove its worktrees, the repo itself, and its local origin if any
 #
-# Both subcommands refuse a path inside this checkout, inside the shared source
-# checkout, inside the test home, or inside any git repository that has a remote
-# other than its own helper-made local origin. destroy also refuses a repository
-# that create did not make.
+# Both subcommands refuse a path outside /home/cheongnet/gajaeway/verify-scratch,
+# inside this checkout, inside the shared source checkout, inside the test home,
+# or inside any git repository that has a remote other than its own helper-made
+# local origin. destroy also refuses a repository that create did not make.
 #
 # The local origin exists for the correction drive. With no origin at all the
 # gateway starts an awaiting_checks wait (pushed unknown), and a correction is
@@ -21,6 +21,7 @@
 set -euo pipefail
 
 SOURCE_ROOT=/home/cheongnet/gajaeway/state/workspace/source
+SCRATCH_ROOT=/home/cheongnet/gajaeway/verify-scratch
 # test-home-guard.sh refuses any home but the test home (exit 2) and sets TEST_HOME, SOCK and CLI.
 # shellcheck source=test-home-guard.sh
 source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "" >&2 || exit 2
@@ -73,7 +74,9 @@ helper_origin() {
 }
 
 refuse_protected() {
-	local path=$1
+	local path=$1 scratch
+	scratch=$(realpath -m -- "$SCRATCH_ROOT")
+	[[ $path == "$scratch"/* ]] || die "refusing a path outside the scratch root $scratch: $path"
 	inside "$path" "$checkout" && die "refusing a path inside this checkout ($checkout): $path"
 	inside "$path" "$(realpath -m -- "$SOURCE_ROOT")" && die "refusing a path inside $SOURCE_ROOT: $path"
 	inside "$path" "$(realpath -m -- "$TEST_HOME")" && die "refusing a path inside the test home $TEST_HOME: $path"

@@ -10,9 +10,11 @@ A retire held only on an unconsumed lane report is retried for up to 3 minutes. 
 and release-NAME.log to DIR. Reads gateway.db read-only. Prints PASS/FAIL lines.
 Exit 0: approval recorded `accept_outcome`, retire returned `retired: true`, and the
 lane's `work/task/NAME` session row is unbound. Exit 1: any of those failed. Exit 2: the
-test-home guard refused. Exit 64: usage.
+test-home guard refused or --out is not under verify-scratch. Exit 64: usage.
 """
 import argparse, json, os, sqlite3, subprocess, sys, time
+
+SCRATCH_ROOT = "/home/cheongnet/gajaeway/verify-scratch"
 
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument("--lane", required=True)
@@ -32,7 +34,11 @@ guard = subprocess.run(
 )
 if guard.returncode != 0:
     sys.exit(2)
-name, out = args.lane, os.path.abspath(args.out)
+name, out = args.lane, os.path.realpath(args.out)
+scratch = os.path.realpath(SCRATCH_ROOT)
+if out == scratch or not out.startswith(scratch + os.sep):
+    print(f"release-lane: refusing --out {args.out}; it must be under {SCRATCH_ROOT}", file=sys.stderr)
+    sys.exit(2)
 os.makedirs(out, exist_ok=True)
 cli = [f"{home}/bin/gajaeway", "--socket", f"{home}/gateway.sock"]
 env = {**os.environ, "GAJAEWAY_HOME": home, "GAJAEWAY_SOCKET": f"{home}/gateway.sock"}
