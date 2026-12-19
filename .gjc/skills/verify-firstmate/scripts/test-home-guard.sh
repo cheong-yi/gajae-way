@@ -61,6 +61,10 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 			echo "usage: test-home-guard.sh --path RELATIVE_PATH" >&2
 			exit 64
 		fi
+		if [[ $rel == /* || /$rel/ == */../* ]]; then
+			echo "guard: refusing an absolute or .. path: $rel" >&2
+			exit 2
+		fi
 		path=$(/usr/bin/realpath -m -- "$TEST_HOME/$rel")
 		if [[ $path != "$TEST_HOME" && $path != "$TEST_HOME"/* ]]; then
 			echo "guard: refusing a path outside the test home: $rel" >&2

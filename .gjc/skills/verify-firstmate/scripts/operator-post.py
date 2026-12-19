@@ -14,8 +14,12 @@ and hands it to curl on stdin. Prints ids and message text only.
   operator-post.py channel <thread-id>
       Print the thread's parent_id, the live check for pane-parent-channel.
 
+reply, read and channel refuse with exit 2 unless the thread's parent_id is
+the test channel 1511208447939706972, checked through the API first. thread
+posts only in that channel.
+
 The text is read from a file so the shell never expands it. Exit 0 on success,
-2 on an HTTP error, 64 on usage.
+2 on an HTTP error or a thread outside the test channel, 64 on usage.
 """
 import json
 import subprocess
@@ -50,6 +54,17 @@ def mention(path: str) -> str:
     return text if text.startswith(f"<@{TEST_BOT}>") else f"<@{TEST_BOT}> {text}"
 
 
+def require_test_thread(thread_id: str) -> dict:
+    thread = api("GET", f"/channels/{thread_id}")
+    if thread.get("parent_id") != CHANNEL:
+        print(
+            f"operator-post: refusing thread {thread_id}: parent_id={thread.get('parent_id')!r}; only {CHANNEL} is allowed",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return thread
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[0] == "thread":
         msg = api("POST", f"/channels/{CHANNEL}/messages", {"content": mention(argv[2])})
@@ -64,17 +79,19 @@ def main(argv: list[str]) -> int:
         print("stand_in=operator-bot")
         return 0
     if len(argv) == 3 and argv[0] == "reply":
+        require_test_thread(argv[1])
         msg = api("POST", f"/channels/{argv[1]}/messages", {"content": mention(argv[2])})
         print(f"message_id={msg['id']}")
         print("stand_in=operator-bot")
         return 0
     if len(argv) in (2, 3) and argv[0] == "read":
+        require_test_thread(argv[1])
         query = "?limit=100" + (f"&after={argv[2]}" if len(argv) == 3 else "&after=0")
         for message in sorted(api("GET", f"/channels/{argv[1]}/messages{query}"), key=lambda m: int(m["id"])):
             print(json.dumps({"id": message["id"], "at": message["timestamp"], "author": message["author"]["id"], "content": message["content"]}))
         return 0
     if len(argv) == 2 and argv[0] == "channel":
-        thread = api("GET", f"/channels/{argv[1]}")
+        thread = require_test_thread(argv[1])
         print(f"thread_id={thread['id']}")
         print(f"parent_id={thread.get('parent_id')}")
         return 0

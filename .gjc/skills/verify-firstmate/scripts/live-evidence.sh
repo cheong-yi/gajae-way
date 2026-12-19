@@ -43,7 +43,7 @@ fi
 [[ $# -le 1 && ${1:-} != -* ]] || usage
 # test-home-guard.sh refuses any home but the test home (exit 2) and sets TEST_HOME, SOCK and CLI.
 # shellcheck source=test-home-guard.sh
-source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "${1:-}" >&2 || exit 2
+source "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "${1:-}" >&2 || exit 2
 SESSIONS=$TEST_HOME/broker/agent/sessions
 LANES=$TEST_HOME/lanes
 SCRATCH_ROOT=/home/cheongnet/gajaeway/verify-scratch

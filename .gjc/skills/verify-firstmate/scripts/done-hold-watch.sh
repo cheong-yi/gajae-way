@@ -26,7 +26,7 @@ done
 [[ -n $lane ]] || { echo "usage: --lane is required" >&2; exit 64; }
 # test-home-guard.sh refuses any home but the test home (exit 2) and sets TEST_HOME, SOCK and CLI.
 # shellcheck source=test-home-guard.sh
-source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "${1:-}" >&2 || exit 2
+source "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "${1:-}" >&2 || exit 2
 
 poll() {
 	local status

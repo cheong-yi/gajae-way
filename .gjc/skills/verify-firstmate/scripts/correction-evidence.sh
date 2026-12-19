@@ -41,7 +41,7 @@ since=$(date -u -d "$8" +%s 2>/dev/null) || usage
 [[ $# -le 9 ]] || usage
 # test-home-guard.sh refuses any home but the test home (exit 2) and sets TEST_HOME, SOCK and CLI.
 # shellcheck source=test-home-guard.sh
-source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "${9:-}" >&2 || exit 2
+source "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "${9:-}" >&2 || exit 2
 SESSIONS=$TEST_HOME/broker/agent/sessions
 since_iso=$(date -u -d "@$since" +%FT%TZ)
 

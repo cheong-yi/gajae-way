@@ -35,5 +35,5 @@ case "${1-} ${2-}" in
 esac
 # The explicit "" keeps this script's arguments from reaching the guard as a home.
 # shellcheck source=test-home-guard.sh
-source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "" >&2 || exit 2
+source "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "" >&2 || exit 2
 exec "$CLI" --socket "$SOCK" "$@"
