@@ -61,7 +61,7 @@ monitors)
 	esac
 
 is_repo_url() {
-	[[ $1 == *://* || $1 =~ ^[^/@[:space:]]+@[^:/[:space:]]+: ]]
+	[[ $1 =~ ^(https|ssh)://[^/[:space:]]+/ || $1 =~ ^[^/@[:space:]]+@[^:/[:space:]]+: ]]
 }
 
 check_path() {
