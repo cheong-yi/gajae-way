@@ -1460,11 +1460,11 @@ test("migrations 46, 47, and 56 are idempotent when a partially upgraded databas
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }]);
+		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }, { version: 57 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -1829,6 +1829,38 @@ test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema
 			expect(
 				after.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'recall_snippets_dedupe_key'").get(),
 			).toBeTruthy();
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a dev-56 database upgrades to schema 60 with lane report owner_json and no synthetic 58 row", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-owner-json-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec("ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56;");
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(LATEST_SCHEMA_VERSION).toBe(60);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(
+				after.query("SELECT 1 FROM pragma_table_info('lane_reports') WHERE name = 'owner_json'").get(),
+			).toBeTruthy();
+			expect(
+				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
+			).toEqual([[56], [57], [59], [60]]);
 		} finally {
 			after.close();
 		}
