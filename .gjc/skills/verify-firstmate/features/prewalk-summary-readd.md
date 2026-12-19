@@ -25,7 +25,7 @@ Preconditions:
 
 Steps:
 
-- `gajaeway work start NAME --cwd REPO "<a task with several edit and test steps>"`, prewalk on.
+- `scripts/gw.sh work start NAME --cwd REPO "<a task with several edit and test steps>"`, prewalk on.
 - Wait for the plan nudge, the `todo_write`, and the switch to the executor model. That is the first injection.
 - Keep the lane working until the session log records a compaction. Then read the worker session JSONL: a `custom` message with `customType` `prewalk-checklist` appears after the compaction, and the gateway log has `lane_model_switch re-added the checklist after compaction` once for it.
 - Let one more compaction, if any, pass: the message must not appear twice.

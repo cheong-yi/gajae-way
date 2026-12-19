@@ -40,7 +40,7 @@ Steps:
 - **Repository.** Run `.gjc/skills/verify-firstmate/scripts/disposable-repo.sh create --local-origin $SCRATCH/repo`. An empty local origin is enough for the stub's pull request lookup.
 - **Window.** Run `SINCE=$(date -u +%FT%TZ)`. Keep it.
 - **Mention.** Post the text below in a new thread of channel `1511208447939706972`, mentioning test bot `1557246454714736723`. An operator-bot post is a stand-in, not a human mention.
-- **Red settlement.** Wait until `work status <lane>` shows `attempt_ended` with `checks=red`. That is this path's end state, not a failure of the drive. Save the status as `$SCRATCH/status-red.json`, and the session id as `SESSION`.
+- **Red settlement.** Wait until `scripts/gw.sh work status <lane>` shows `attempt_ended` with `checks=red`. That is this path's end state, not a failure of the drive. Save the status as `$SCRATCH/status-red.json`, and the session id as `SESSION`.
 - **Report.** The report is the pane's inbox row, not a chat message: `operator-post.py read <pane-thread-id>` showed no `checks=red` line on 2026-12-10. Read it with a read-only query and save it as `$SCRATCH/report.txt`:
 
 ```sh
@@ -49,8 +49,8 @@ sqlite3 -readonly "$TEST_HOME/gateway.db" \
 ```
 
   The body has `state=attempt_ended checks=failed`, `pr=<n>`, the head sha, `verify-notes-check`, the log line with the marker's text, and, in the pane's copy, `messageId=<id> priorOpRef=<op>`. Record `$SINCE2` as that row's `received_at`: the pane can correct within seconds, and `correction-evidence.sh` needs a window that starts before the correction attempt.
-- **Correction.** The pane decides and runs `gajaeway work start --firstmate-correction` with that `messageId`. Wait until `work status <lane>` shows `completed` with `state=done`, or a refusal. Confirm the attempt's cause: `firstmate_attempts.record_json` has `"kind":"correction"` with `messageId` and `priorOpRef` equal to the report's.
-- **Evidence.** Run `set -o pipefail; .gjc/skills/verify-firstmate/scripts/correction-evidence.sh --lane <lane> --session "$SESSION" --prior <PRIOR> --since "$SINCE2" | tee $SCRATCH/correction-evidence.txt`, with `SESSION` and `PRIOR` from the *red* attempt (`work status` right after the red settlement, before the correction starts). Exit code `0`. The correction resumed the same session in place and appended one attempt.
+- **Correction.** The pane decides and runs `gajaeway work start --firstmate-correction` with that `messageId`. Wait until `scripts/gw.sh work status <lane>` shows `completed` with `state=done`, or a refusal. Confirm the attempt's cause: `firstmate_attempts.record_json` has `"kind":"correction"` with `messageId` and `priorOpRef` equal to the report's.
+- **Evidence.** Run `set -o pipefail; .gjc/skills/verify-firstmate/scripts/correction-evidence.sh --lane <lane> --session "$SESSION" --prior <PRIOR> --since "$SINCE2" | tee $SCRATCH/correction-evidence.txt`, with `SESSION` and `PRIOR` from the *red* attempt (`scripts/gw.sh work status` right after the red settlement, before the correction starts). Exit code `0`. The correction resumed the same session in place and appended one attempt.
 - **Bound.** The task's checks correction count is `meta['firstmate-checks-corrections/<task>']` in `gateway.db`. Two corrections are the cap. A third is refused with `checks_correction_bound`.
 - **Release, then clean up.** Run `scripts/release-lane.py --lane <lane> --out $SCRATCH`, and only after it exits `0` destroy the repository. Remove `$TEST_HOME/bin/gh`.
 

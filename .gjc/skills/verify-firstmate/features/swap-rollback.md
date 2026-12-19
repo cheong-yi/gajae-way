@@ -18,7 +18,7 @@
 
 Preconditions:
 
-- `doctor-test-home.sh` exits 0 before the run, and `gajaeway status` reports `readiness.ready: true`.
+- `doctor-test-home.sh` exits 0 before the run, and `scripts/gw.sh status` reports `readiness.ready: true`.
 - No lane is running. `swap.sh` refuses `lanes-running` and the check exits 2 as a setup refusal.
 - The test home has `bin/gajaeway`, `bin/gajaeway-gateway.new`, `bin/gajaeway-discord`, `bin/gajaeway-admin`, `bin/package.json`, and a `gjc/<pin>` directory with the matching lane-switch receipt.
 - Run from a checkout whose `scripts/swap.sh` is the swap under test. The check does not build or install anything by hand; `scripts/swap.sh` is the only installer.

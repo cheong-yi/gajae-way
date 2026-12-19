@@ -27,11 +27,11 @@ Preconditions:
 
 Steps:
 
-- Add the monitor with `gajaeway monitors add --json '<MonitorSpec>'`: trigger `{"kind":"script","command":[...pr-watch.py ...]}` `channelTarget.mentionUserIds` set to `["1557246454714736723"]` only, and `"reportTo": null`. Set the `instruction` to post the line and to remove the monitor after the final line, or when the owner gives up or someone takes over.
-- The first tick prints the first note. Read the Discord message: one mention, the review bot's id, and no other mention. `gajaeway monitors inspect <id>` shows the event authored once.
+- Add the monitor with `scripts/gw.sh monitors add --json '<MonitorSpec>'`: trigger `{"kind":"script","command":[...pr-watch.py ...]}` `channelTarget.mentionUserIds` set to `["1557246454714736723"]` only, and `"reportTo": null`. Set the `instruction` to post the line and to remove the monitor after the final line, or when the owner gives up or someone takes over.
+- The first tick prints the first note. Read the Discord message: one mention, the review bot's id, and no other mention. `scripts/gw.sh monitors inspect <id>` shows the event authored once.
 - Wait one more interval with no change. The state file's mtime may move, but no event is admitted and no new message appears.
 - Close or merge the pull request (a throwaway pull request is fine). One final line arrives and the next tick makes no GitHub call.
-- Remove the monitor with `gajaeway monitors remove <id>`.
+- Remove the monitor with `scripts/gw.sh monitors remove <id>`.
 - A note with an owner mention, a second final line, or an event on a quiet tick is not a pass. Record the monitor id, the pull request, the event count and the final line.
 
 ## Gotchas

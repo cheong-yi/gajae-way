@@ -27,7 +27,7 @@ Preconditions:
 Steps:
 
 - Start one lane on that repository with a mandate that edits, commits and pushes. It reaches public `awaiting_checks` with a PR number from the stub.
-- `checks-green`: the stub answers green; poll `gajaeway work status NAME` until the job is `done`. The log has `awaiting_checks_settled ... outcome=passed`.
+- `checks-green`: the stub answers green; poll `scripts/gw.sh work status NAME` until the job is `done`. The log has `awaiting_checks_settled ... outcome=passed`.
 - `checks-red-firstmate`: with the red marker, the report to the pane carries `pr=1`, the full head sha, the failing check name and the sanitized log tail; the attempt settles `attempt_ended` and no successor attempt is started.
 - `checks-red` ordinary lane: without a FirstMate pane, red re-steers the same lane once and then stops at the bound.
 - `checks-correction-bound`: spend the two corrections a task allows from the red report's `messageId`, then the next one is refused with `checks_correction_bound`.
