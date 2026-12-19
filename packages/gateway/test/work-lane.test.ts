@@ -17024,6 +17024,11 @@ test("a lane parked on a continuation still reports its retirement to the parent
 	expect(f.db.work.workAttemptGet(f.parkedOpRef)?.parent).toBeNull();
 	expect(f.db.work.workAttemptGet(f.result.opRef)?.parent).toMatchObject({ kind: "persona", originKey: key });
 	consumeReport(f, f.db.work.workAttemptGet(f.result.opRef)!.reportId);
+	// The parked continuation's state edge admits its own private hold report to the owner.
+	expect(f.db.inbox.pendingCount(key)).toBe(1);
+	const hold = f.db.inbox.pendingOldest(key)!;
+	expect(hold.body).toContain("[lane a] awaiting_operator: Automatic continuation stopped.");
+	consumeReport(f, hold.message_id);
 	expect(f.db.inbox.pendingCount(key)).toBe(0);
 	expect(await f.lanes.sweep(pastIdleLimit(f))).toBe(1);
 	expect(f.job().state).toBe("aborted");

@@ -89,7 +89,7 @@ Queue entries become `started` only with persisted send-acceptance evidence. An 
 
 Continuous monitor coverage uses one explicit half-open UTC interval contract, `payload.coverage: {from, to}`, for webhook and native admissions. For `continuousCoverage: true`, native cron/script/watcher triggers require a trusted local operator's persisted `trigger.coverageCheckpoints` array (1–256 `{source, from, to}` string-valued entries). Runtime lookup uses the exact canonical UTC cron slot ISO string, the entire trimmed stdout token of an exit-0 script, or the watcher's emitted absolute path resolved from its real root (a direct child of that root; nested checkpoint paths are rejected because watching is non-recursive). Only matching notifications are admitted, with the configured bounds copied into the payload; sources are deduplicated per monitor. Source identities and their intervals are immutable: never reuse a source for new work. Time passing, a successful poll, or a file change does not prove coverage. Manual admission still requires explicit `payload.coverage`, rather than checkpoint lookup. Accounting resolves gaps only with successful bounded evidence or evidence-backed operator claims, never by replaying external effects. See the [shared contract and read-only script example](monitors.md#continuous-coverage-accounting).
 
-The fork schema is 1006, recorded at 1001 through 1006 in `store/fork-migrations.ts`. Upstream owns schema 1 through 56; fork steps add the FirstMate tables and any fork heals.
+The fork schema is 1006, recorded at 1001 through 1006 in `store/fork-migrations.ts`. Upstream owns schema 1 through 60; fork steps add the FirstMate tables and any fork heals.
 
 ### Transaction boundary
 

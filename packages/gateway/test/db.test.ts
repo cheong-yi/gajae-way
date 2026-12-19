@@ -375,7 +375,7 @@ test("schema 57 is a marker-only fence for operator-retry provenance", async () 
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({ present: 1 });
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 57").get()).toEqual({ present: 1 });
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 56").get()).toEqual({ present: 1 });
-		raw.exec("DELETE FROM schema_migrations WHERE version >= 57");
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 57 AND version < 1000");
 		raw.close();
 		const upgraded = await Store.open(path);
 		try {
@@ -422,7 +422,7 @@ test("schema 57 backfill preserves pointerless operator-retry provenance", async
 		// saved-turn pointer and without the new retry-provenance marker.
 		const legacy = new Database(path);
 		legacy.exec(`
-			DELETE FROM schema_migrations WHERE version > 55;
+			DELETE FROM schema_migrations WHERE version > 55 AND version < 1000;
 			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
 			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
 		`);
@@ -483,7 +483,7 @@ test("schema 57 backfill preserves interrupted pointerless retry after attempt i
 		// incremented, and neither retry-provenance marker persisted.
 		const legacy = new Database(path);
 		legacy.exec(`
-			DELETE FROM schema_migrations WHERE version > 55;
+			DELETE FROM schema_migrations WHERE version > 55 AND version < 1000;
 			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
 			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
 		`);
@@ -545,7 +545,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 		// would have run but before the rollback fence commits.
 		const interrupting = new Database(path);
 		interrupting.exec(`
-			DELETE FROM schema_migrations WHERE version >= 56;
+			DELETE FROM schema_migrations WHERE version >= 56 AND version < 1000;
 			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
 			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
 			CREATE TRIGGER interrupt_schema_57 BEFORE INSERT ON schema_migrations
@@ -555,7 +555,9 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 		interrupting.close();
 		const atDev55 = new Database(path, { readonly: true });
 		try {
-			expect(atDev55.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 55 });
+			expect(atDev55.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual(
+				{ version: 55 },
+			);
 			expect(atDev55.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({
 				present: 1,
 			});
@@ -567,7 +569,9 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 
 		const interrupted = new Database(path, { readonly: true });
 		try {
-			expect(interrupted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 56 });
+			expect(
+				interrupted.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+			).toEqual({ version: 56 });
 			expect(
 				interrupted.query("SELECT value FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get(),
 			).toBeNull();
@@ -605,7 +609,9 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 		const migrated = new Database(path, { readonly: true });
 		try {
 			expect(
-				migrated.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
+				migrated
+					.query("SELECT version FROM schema_migrations WHERE version >= 55 AND version < 1000 ORDER BY version")
+					.values(),
 			).toEqual([[55], [56], [57], [59], [60]]);
 		} finally {
 			migrated.close();

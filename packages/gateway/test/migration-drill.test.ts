@@ -766,7 +766,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 test("FirstMate is one fork migration at schema 1001 after upstream's steps", async () => {
 	const source = await Bun.file(new URL("../src/store/migrations.ts", import.meta.url)).text();
 	const forkSource = await Bun.file(new URL("../src/store/fork-migrations.ts", import.meta.url)).text();
-	expect(LATEST_SCHEMA_VERSION).toBe(56);
+	expect(LATEST_SCHEMA_VERSION).toBe(60);
 	expect(FORK_LATEST_SCHEMA_VERSION).toBe(1006);
 	expect(source).not.toContain("firstmate_");
 	for (const table of [
@@ -1313,7 +1313,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 	}
 });
 
-test("a fresh database records upstream 1-56, base 1000 and fork 1001-1006 exactly once", async () => {
+test("a fresh database records upstream 1-60, base 1000 and fork 1001-1006 exactly once", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-fresh-fork-range-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1323,7 +1323,7 @@ test("a fresh database records upstream 1-56, base 1000 and fork 1001-1006 exact
 		fresh.close();
 		const rows = schemaMigrationSnapshot(path);
 		expect(rows.map((row) => row.version)).toEqual([
-			...Array.from({ length: 56 }, (_, index) => index + 1),
+			...Array.from({ length: 60 }, (_, index) => index + 1).filter((version) => version !== 58),
 			1000,
 			1001,
 			1002,
@@ -1685,13 +1685,51 @@ test("a publication-only schema-47 database upgrades through the merged change-o
 	}
 });
 
-test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006 with the fresh schema shape and preserves rows", async () => {
+test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 60/1006 with the fresh schema shape and preserves rows", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-schema48-to-56-"));
 	const freshPath = join(directory, "fresh.db");
 	const oldPath = join(directory, "old.db");
 	const schemaShape = (path: string) => {
 		const raw = new Database(path, { readonly: true });
 		try {
+			// ALTER TABLE appends columns, so a fork column added before a newer upstream
+			// one sits at a different position than on a fresh database. Compare table
+			// definitions with column order canonicalized; constraints keep their order.
+			const canonicalTableSql = (sql: string): string => {
+				const match = /^CREATE TABLE\s+(\S+)\s*\(([\s\S]*)\)$/.exec(sql);
+				if (!match) return sql;
+				const [, name, body] = match;
+				const parts: string[] = [];
+				let depth = 0;
+				let quote: string | null = null;
+				let current = "";
+				for (const char of body) {
+					if (quote) {
+						current += char;
+						if (char === quote) quote = null;
+						continue;
+					}
+					if (char === "'" || char === '"' || char === "`") {
+						quote = char;
+						current += char;
+						continue;
+					}
+					if (char === "(") depth++;
+					if (char === ")") depth--;
+					if (char === "," && depth === 0) {
+						parts.push(current.trim());
+						current = "";
+						continue;
+					}
+					current += char;
+				}
+				if (current.trim()) parts.push(current.trim());
+				const constraint = (part: string) => /^(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY)\b/i.test(part);
+				return `CREATE TABLE ${name} (${[
+					...parts.filter((part) => !constraint(part)).sort((left, right) => left.localeCompare(right)),
+					...parts.filter(constraint),
+				].join(", ")})`;
+			};
 			const objects = raw
 				.query<{ type: string; name: string; tbl_name: string; sql: string | null }, []>(
 					"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND tbl_name <> 'schema_migrations' ORDER BY type, name, tbl_name",
@@ -1700,7 +1738,10 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006
 				.map((object) => ({
 					...object,
 					// Older migration bodies differ only in SQL whitespace and trailing semicolons.
-					sql: object.sql?.replace(/\s+/g, " ").trim().replace(/;$/, "") ?? null,
+					sql: (() => {
+						const normalized = object.sql?.replace(/\s+/g, " ").trim().replace(/;$/, "") ?? null;
+						return normalized !== null && object.type === "table" ? canonicalTableSql(normalized) : normalized;
+					})(),
 				}));
 			const tables = raw
 				.query<{ name: string }, []>(
@@ -1712,10 +1753,21 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006
 				tables.map((table) => [
 					table,
 					raw
-						.query<{ name: string; type: string; notnull: number; dflt_value: string | null; pk: number }, []>(
-							`PRAGMA table_info(${table})`,
-						)
-						.all(),
+						.query<
+							{
+								cid: number;
+								name: string;
+								type: string;
+								notnull: number;
+								dflt_value: string | null;
+								pk: number;
+							},
+							[]
+						>(`PRAGMA table_info(${table})`)
+						.all()
+						// Column position is not part of the schema contract after ALTER TABLE.
+						.map(({ cid: _cid, ...column }) => column)
+						.sort((left, right) => left.name.localeCompare(right.name)),
 				]),
 			);
 			const indexes = Object.fromEntries(
@@ -1781,7 +1833,7 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006
 		const preserved = new Map(migratedRows.map((row) => [row.version, row.applied_at]));
 		for (const [version, time] of oldTimes) expect(preserved.get(version)).toBe(time);
 		expect(migratedRows.filter((row) => !oldTimes.has(row.version)).map((row) => row.version)).toEqual([
-			49, 50, 51, 52, 53, 54, 55, 56, 1006,
+			49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 1006,
 		]);
 		expect(after.query("SELECT name FROM monitors WHERE monitor_id = 'm-upgrade'").get()).toEqual({
 			name: "kept monitor",
@@ -1845,7 +1897,9 @@ test("a dev-56 database upgrades to schema 60 with lane report owner_json and no
 		fresh.close();
 		const raw = new Database(path);
 		try {
-			raw.exec("ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56;");
+			raw.exec(
+				"ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56 AND version < 1000;",
+			);
 		} finally {
 			raw.close();
 		}
@@ -1859,7 +1913,9 @@ test("a dev-56 database upgrades to schema 60 with lane report owner_json and no
 				after.query("SELECT 1 FROM pragma_table_info('lane_reports') WHERE name = 'owner_json'").get(),
 			).toBeTruthy();
 			expect(
-				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
+				after
+					.query("SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version")
+					.values(),
 			).toEqual([[56], [57], [59], [60]]);
 		} finally {
 			after.close();
