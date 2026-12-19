@@ -1,6 +1,6 @@
 # Standing directives
 
-`gajaeway work directive add "<text>"` records an operator constraint durably. Added from a host shell, the directive has owner scope and binds every lane. The gateway steers it into matching running lanes at once, printing `steered: <lane>` per lane, and prepends it to every later attempt of a matching lane. `work directive remove <id>` ends one, and `work directive list` shows the active directives.
+`scripts/gw.sh work directive add "<text>"` records an operator constraint durably. Added from a host shell, the directive has owner scope and binds every lane. The gateway steers it into matching running lanes at once, printing `steered: <lane>` per lane, and prepends it to every later attempt of a matching lane. `work directive remove <id>` ends one, and `work directive list` shows the active directives.
 
 ## Sub-features
 

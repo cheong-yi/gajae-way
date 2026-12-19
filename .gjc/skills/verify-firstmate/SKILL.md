@@ -24,6 +24,18 @@ There is nothing to start. The test gateway is the user unit `gajaeway-test-gate
 
 Do not drive the home at `/home/cheongnet/gajaeway/state`. Do not start a second gateway for the same test home.
 
+Unit checks (`bunx tsc -b --noEmit`, `bun test`, `pane-order-check.sh`, `uncertain-receipt-check.sh`) run from this checkout. In a fresh worktree run `bun install --frozen-lockfile` in that worktree before them; never copy `node_modules` from another checkout.
+
+### Host-shell CLI calls
+
+In the host tool shell, call the CLI only through `.gjc/skills/verify-firstmate/scripts/gw.sh`:
+
+```sh
+.gjc/skills/verify-firstmate/scripts/gw.sh work status NAME
+```
+
+The host shell inherits `GAJAEWAY_HOME=/home/cheongnet/gajaeway/state`, so a bare `gajaeway` reaches the production gateway. `gw.sh` sources `test-home-guard.sh`, which accepts only Promy's test home, exports `GAJAEWAY_HOME` and `GAJAEWAY_SOCKET` for that home, and unsets `GJC_SESSION_ID`, then runs `$TEST_HOME/bin/gajaeway --socket $TEST_HOME/gateway.sock` with the given arguments. It refuses a `--socket` argument (exit 2). A first mate, secondmate pane or lane session already runs in the test home environment; its own `gajaeway` calls need no wrapper.
+
 ## Doctor
 
 ```sh
@@ -106,6 +118,8 @@ Cleanup removes the disposable repository and the worktrees it registered. It do
 ## Helpers
 
 All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
+
+- `gw.sh ARGS...` is the host-shell CLI entry point: it runs the test home's `bin/gajaeway --socket $TEST_HOME/gateway.sock ARGS...` after `test-home-guard.sh`. Use it for every host-shell CLI call in a drive. It refuses `--socket` (exit 2) because it owns the destination.
 
 - `doctor-test-home.sh [test-home]` reads the deployment and writes nothing.
 - `disposable-repo.sh create [--local-origin] <absolute-path>` creates a repository with no remotes and one setup commit. `--local-origin` adds an empty bare `origin` at `<path>.origin/<basename>.git`, so the origin's repository name, and the pane's repo slug, is the path's basename. The correction drive and the pane-parent drive use it. `destroy` removes only a repository this helper created, and its local origin.

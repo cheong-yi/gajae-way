@@ -19,8 +19,8 @@ Preconditions:
 
 Steps:
 
-- `gajaeway work start NAME --cwd REPO "<repeat mandate>"`.
-- Poll `gajaeway work status NAME` until the attempt has an end. It must report a terminal with reason `no_progress`, and the lane must not show a successor attempt.
+- `scripts/gw.sh work start NAME --cwd REPO "<repeat mandate>"`.
+- Poll `scripts/gw.sh work status NAME` until the attempt has an end. It must report a terminal with reason `no_progress`, and the lane must not show a successor attempt.
 - Read the worker session JSONL: exactly one hidden `prewalk-notice` whose text starts `no_progress `, then the run's aborted end. The host must still answer a status read after the stop, because the gateway did not close it.
 - A lane that stops for another reason, or that never repeats, is not a pass. Record the run id, the session id, the repeat count and the end.
 
