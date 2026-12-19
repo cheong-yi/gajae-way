@@ -414,8 +414,8 @@ test("the runtime routes a monitor report into the target conversation's persona
 		expect(targetPrompt).toContain("[Internal report from another Gajae session");
 		expect(targetPrompt).toContain('Monitor "runtime-watch" result for runtime.completed');
 		expect(preambles[0]).toContain("monitors add");
-		expect(preambles[0]).toContain("omit `reportTo` to follow the delivery channel");
-		expect(preambles[0]).toContain('"reportTo": null');
+		expect(preambles[0]).toContain('set `"reportTo": null` unless the assistant should act on each note');
+		expect(preambles[0]).toContain("set `reportTo` explicitly to the conversation that should act");
 		expect(database.bindings.getSessionRecord(originKey(target))?.sessionId).toBe(`${originKey(target)}-session-0`);
 	} finally {
 		socket?.end();
