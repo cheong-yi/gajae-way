@@ -696,6 +696,8 @@ export class WorkLaneManager {
 	 * accepted start as an unknown lane (#707).
 	 */
 	readonly #admissions = new Map<string, { startedAt: string; failedAt?: string; reason?: string }>();
+	/** Last hold `sweepFirstmate` logged per reservation; a repeat is silent until the hold changes or clears. */
+	readonly #firstmateHeld = new Map<string, string>();
 	readonly #detachedOwners = new WeakSet<object>();
 	#generationRecovery?: Promise<void>;
 	#recovery?: Promise<void>;
@@ -1853,11 +1855,24 @@ export class WorkLaneManager {
 	 */
 	async sweepFirstmate(now = this.#now()): Promise<void> {
 		if (this.#stopped) return;
-		for (const name of this.#db.work.firstmate.reservingNames()) {
+		const names = this.#db.work.firstmate.reservingNames();
+		const reserving = new Set(names);
+		for (const name of this.#firstmateHeld.keys())
+			if (!reserving.has(name)) this.#firstmateHeld.delete(name);
+		for (const name of names) {
 			const due = this.#firstmateSweepDue(name, now);
-			if (!due) continue;
+			if (!due) {
+				this.#firstmateHeld.delete(name);
+				continue;
+			}
 			const result = await this.abandonFirstmate(name, due);
-			if (!result.abandoned) console.error(`firstmate_sweep_held name=${name} reason=${result.reason}`);
+			if (result.abandoned) {
+				this.#firstmateHeld.delete(name);
+				continue;
+			}
+			if (this.#firstmateHeld.get(name) === result.reason) continue;
+			this.#firstmateHeld.set(name, result.reason);
+			console.error(`firstmate_sweep_held name=${name} reason=${result.reason}`);
 		}
 	}
 
