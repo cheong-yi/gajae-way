@@ -119,16 +119,41 @@ exec /bin/mv "$@"
 	chmodSync(path, 0o755);
 }
 
-/** A fake gateway: `restore <backup>` records the call and installs the backup. */
+/**
+ * A fake gateway: `restore <backup>` records the call and installs the backup;
+ * `broker-agent provision` records its args, refuses while any broker unit is
+ * active, then writes a v3 manifest and rewrites the broker agent entries the
+ * way provisionBrokerAgent does.
+ */
 function fakeGateway(path: string): void {
 	writeFileSync(
 		path,
 		`#!/usr/bin/env bash
 set -u
 here=$(dirname "$0")
-[[ $1 == restore ]] || exit 1
-echo "$2" >"$here/.restored"
-cp "$2" "$GAJAEWAY_HOME/gateway.db"
+if [[ $1 == restore ]]; then
+  echo "$2" >"$here/.restored"
+  cp "$2" "$GAJAEWAY_HOME/gateway.db"
+  exit 0
+fi
+if [[ $1 == broker-agent && $2 == provision ]]; then
+  printf '%s\n' "$*" >>"$here/.provision"
+  if grep -qsE 'broker active$' "$FAKE_UNIT_STATE"; then
+    echo "broker unit still active" >&2
+    exit 1
+  fi
+  [[ -z "\${FAKE_PROVISION_FAIL:-}" ]] || exit 3
+  agent="$GAJAEWAY_HOME/broker/agent"
+  mkdir -p "$agent/model-presets"
+  printf 'v3-db\n' >"$agent/agent.db"
+  printf 'v3-models\n' >"$agent/models.yml"
+  printf '{"v":3}\n' >"$agent/model-presets/state.json"
+  jq '.version = 3' "$GAJAEWAY_HOME/broker/provision/manifest.json" >"$agent/.manifest.tmp"
+  mv "$agent/.manifest.tmp" "$GAJAEWAY_HOME/broker/provision/manifest.json"
+  printf 'v3-journal\n' >"$GAJAEWAY_HOME/broker/provision/journal.json"
+  exit 0
+fi
+exit 1
 `,
 	);
 	chmodSync(path, 0o755);
@@ -153,6 +178,7 @@ function makeHome(
 		sticky?: boolean;
 		current?: string;
 		binReady?: string;
+		brokerVersion?: 2 | 3;
 	} = {},
 ): Home {
 	const root = mkdtempSync(join(tmpdir(), "swap-test-"));
@@ -171,6 +197,25 @@ function makeHome(
 	writeFileSync(join(bin, "gajaeway-slack"), "old-slack\n");
 	writeFileSync(join(bin, "package.json"), '{"name":"old"}\n');
 	writeFileSync(join(state, "gateway.db"), "live-db-after-swap\n");
+	if (options.brokerVersion !== undefined) {
+		const agent = join(state, "broker", "agent");
+		const provision = join(state, "broker", "provision");
+		const source = join(root, "operator", "agent");
+		const dataSource = join(root, "operator", "data");
+		for (const dir of [agent, provision, source, dataSource]) mkdirSync(dir, { recursive: true });
+		writeFileSync(join(agent, "agent.db"), "v2-db\n");
+		writeFileSync(join(agent, "models.yml"), "v2-models\n");
+		writeFileSync(join(agent, "config.yml"), "v2-config\n");
+		writeFileSync(join(provision, "stale.txt"), "pre-swap\n");
+		writeFileSync(
+			join(provision, "manifest.json"),
+			`${JSON.stringify(
+				{ version: options.brokerVersion, genId: "gen0", source, dataSource, agentDir: agent, entries: {} },
+				null,
+				2,
+			)}\n`,
+		);
+	}
 	if (options.prefix !== false) {
 		writeFileSync(join(state, "gjc", "0.23.0", "marker"), "old-gjc\n");
 		symlinkSync(options.current ?? "0.21.1", join(state, "gjc", "current"));
@@ -239,6 +284,11 @@ function backupDir(h: Home): string {
 	);
 	expect(dirs.length).toBe(1);
 	return join(h.state, "backups", dirs[0]);
+}
+
+function provisionCalls(h: Home): string[] {
+	const file = join(h.bin, ".provision");
+	return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n") : [];
 }
 
 function seenEnvs(h: Home): string[] {
@@ -580,6 +630,121 @@ describe("swap.sh", () => {
 		expect(output(result)).toContain("RESULT REFUSED reason=promy-gateway-pid 0");
 		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
 		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+	});
+
+	test("a version 2 broker manifest is provisioned from the manifest paths before any unit starts", () => {
+		const h = makeHome({ brokerVersion: 2 });
+		const source = join(h.root, "operator", "agent");
+		const dataSource = join(h.root, "operator", "data");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		expect(provisionCalls(h)).toEqual([
+			`broker-agent provision --mode update --from ${source} --data-source ${dataSource}`,
+		]);
+		const manifest = JSON.parse(readFileSync(join(h.state, "broker", "provision", "manifest.json"), "utf8"));
+		expect(manifest.version).toBe(3);
+		expect(readFileSync(join(h.state, "broker", "agent", "agent.db"), "utf8")).toBe("v3-db\n");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+		// The success path drops the credential snapshot.
+		expect(existsSync(join(backupDir(h), "broker"))).toBe(false);
+	});
+
+	test("a version 3 broker manifest skips provisioning", () => {
+		const h = makeHome({ brokerVersion: 3 });
+		const before = readFileSync(join(h.state, "broker", "provision", "manifest.json"), "utf8");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		expect(provisionCalls(h)).toEqual([]);
+		expect(readFileSync(join(h.state, "broker", "provision", "manifest.json"), "utf8")).toBe(before);
+		expect(readFileSync(join(h.state, "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
+	});
+
+	test("a home without a broker manifest skips provisioning", () => {
+		const h = makeHome();
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		expect(provisionCalls(h)).toEqual([]);
+	});
+
+	test("a failed health check after provisioning restores the v2 manifest, provision dir and agent entries", () => {
+		const h = makeHome({ brokerVersion: 2, releaseReady: "false" });
+		const provision = join(h.state, "broker", "provision");
+		const agent = join(h.state, "broker", "agent");
+		const before = readFileSync(join(provision, "manifest.json"), "utf8");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(1);
+		expect(output(result)).toContain("RESULT ROLLED_BACK");
+		expect(provisionCalls(h)).toHaveLength(1);
+		expect(readFileSync(join(provision, "manifest.json"), "utf8")).toBe(before);
+		expect(JSON.parse(before).version).toBe(2);
+		expect(readFileSync(join(provision, "stale.txt"), "utf8")).toBe("pre-swap\n");
+		expect(existsSync(join(provision, "journal.json"))).toBe(false);
+		expect(readFileSync(join(agent, "agent.db"), "utf8")).toBe("v2-db\n");
+		expect(readFileSync(join(agent, "models.yml"), "utf8")).toBe("v2-models\n");
+		expect(readFileSync(join(agent, "config.yml"), "utf8")).toBe("v2-config\n");
+		expect(existsSync(join(agent, "model-presets"))).toBe(false);
+		expect(existsSync(join(backupDir(h), "broker"))).toBe(false);
+	});
+
+	test("a failed provision rolls back the broker state and restores the old binaries", () => {
+		const h = makeHome({ brokerVersion: 2 });
+		h.env.FAKE_PROVISION_FAIL = "1";
+		const provision = join(h.state, "broker", "provision");
+		const before = readFileSync(join(provision, "manifest.json"), "utf8");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(1);
+		expect(output(result)).toContain("RESULT ROLLED_BACK");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(join(provision, "manifest.json"), "utf8")).toBe(before);
+		expect(readFileSync(join(h.state, "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
+		expect(existsSync(join(h.state, "broker", "agent", "model-presets"))).toBe(false);
+		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
+	});
+
+	test("a v2 manifest whose source overlaps the broker home is refused before any stop", () => {
+		const h = makeHome({ brokerVersion: 2 });
+		const manifestPath = join(h.state, "broker", "provision", "manifest.json");
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+		manifest.source = join(h.state, "broker", "agent");
+		writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("RESULT REFUSED reason=broker-provision-source-overlaps-home");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+	});
+
+	test("a v2 manifest with an absent source is refused before any stop", () => {
+		const h = makeHome({ brokerVersion: 2 });
+		const manifestPath = join(h.state, "broker", "provision", "manifest.json");
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+		manifest.dataSource = join(h.root, "missing");
+		writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("RESULT REFUSED reason=broker-manifest-paths");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+	});
+
+	test("a v2 manifest naming another agent dir is refused before any stop", () => {
+		const h = makeHome({ brokerVersion: 2 });
+		const manifestPath = join(h.state, "broker", "provision", "manifest.json");
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+		manifest.agentDir = join(h.root, "elsewhere");
+		mkdirSync(manifest.agentDir, { recursive: true });
+		writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("RESULT REFUSED reason=broker-agent-dir-mismatch");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+	});
+
+	test("swap.sh's required broker manifest version matches broker-host.ts", () => {
+		const host = readFileSync(join(import.meta.dir, "..", "..", "packages", "gateway", "src", "broker-host.ts"), "utf8");
+		const script = readFileSync(SWAP, "utf8");
+		const required = /manifest\.version !== (\d+)/.exec(host)?.[1];
+		expect(required).toBe("3");
+		expect(script).toContain(`BROKER_MANIFEST_VERSION=${required}`);
 	});
 
 	test("the Promy gateway hash reads /proc/<MainPID>/exe directly", async () => {
