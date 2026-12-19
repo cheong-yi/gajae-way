@@ -67,6 +67,7 @@ is_repo_url() {
 check_path() {
 	local label=$1 value=$2 resolved
 	[[ -n $value ]] || refuse "$label with an empty path"
+	[[ $value != *:* ]] || refuse "$label $value contains ':'; only https, ssh and scp-style --repo URLs are allowed"
 	resolved=$(/usr/bin/realpath -m -- "$value") || refuse "$label $value cannot be resolved"
 	if [[ $resolved == "$DENIED_TEST_HOME" || $resolved == "$DENIED_TEST_HOME"/* ]]; then
 		refuse "$label $value resolves under the test home: $resolved"
