@@ -6792,7 +6792,7 @@ export class WorkLaneManager {
 				this.#logLaneReportTransition(row, row.state, "consumed", "steer_accepted");
 		} catch (error) {
 			if (error instanceof LaneReportEffectFencedError) return;
-			if (definitiveSteerRefusal(error)) {
+			if (isRefusedAnswer(error)) {
 				if (safeRefusal(error) === "session_not_found") {
 					if (
 						this.#reportMutation((tx) => this.#db.work.laneReportHold(tx, row.report_id, "steer_acceptance_uncertain"))

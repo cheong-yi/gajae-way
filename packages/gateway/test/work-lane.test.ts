@@ -1248,6 +1248,7 @@ test("#934 recovery refuses a persisted nested hold report whose captured owner 
 				parentName: "parent",
 				childName: "ghost",
 				childOpRef: "gw-child-hold-ownercheck",
+				sourceOpRef: "gw-child-hold-ownercheck",
 				body: "private nested hold",
 				root: null,
 				owner: { kind: "lane", name: "parent", rootOriginKey: originKey(staleOwner) },
