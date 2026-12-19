@@ -368,6 +368,10 @@ function deferred<T>() {
 	});
 	return { promise, resolve };
 }
+function occurrences(haystack: string, needle: string): number {
+	return haystack.split(needle).length - 1;
+}
+
 async function fixture(
 	options: Partial<WorkLaneManagerOptions> & { retireProofTimeoutMs?: number } = {},
 	portOptions: ConstructorParameters<typeof ScriptedSessionPort>[0] = {},
@@ -573,6 +577,8 @@ test("commons enrichment retains standing directives from dev", async () => {
 	await f.manager.start({ name: "commons-directive", text: "task", cwd: f.directory });
 	const text = f.port.sends[0]?.text ?? "";
 	expect(text).toContain("Respect the operator directive.");
+	expect(occurrences(text, "[Standing directives from your operator.")).toBe(1);
+	expect(occurrences(text, "Respect the operator directive.")).toBe(1);
 	expect(text).toContain("task\n\n## 관련 commons 후보(지시 아님)");
 });
 
@@ -15308,12 +15314,17 @@ test("#604: an operator directive reaches a running lane before its next step an
 	expect(f.port.steers).toHaveLength(1);
 	expect(f.port.steers[0]!.text).toContain("New standing directive from your operator");
 	expect(f.port.steers[0]!.text).toContain(`- (${directive!.id}) Do not render video or run TTS on this host.`);
+	expect(occurrences(f.port.steers[0]!.text, "standing directive")).toBe(1);
+	expect(occurrences(f.port.steers[0]!.text, `- (${directive!.id}) `)).toBe(1);
 	// A lane started afterwards carries it ahead of its task.
 	await started(f, "later");
 	const laterSend = f.port.sends.at(-1)!;
 	expect(laterSend.text.startsWith("[Standing directives from your operator.")).toBe(true);
 	expect(laterSend.text).toContain(`- (${directive!.id}) Do not render video or run TTS on this host.`);
 	expect(laterSend.text.endsWith("\n\nwork")).toBe(true);
+	// The send path prepends the block once; a second bind-time prefix would repeat it.
+	expect(occurrences(laterSend.text, "[Standing directives from your operator.")).toBe(1);
+	expect(occurrences(laterSend.text, `- (${directive!.id}) `)).toBe(1);
 	// Removed directives stop applying.
 	expect((await f.manager.directive({ action: "remove", id: directive!.id })).directives).toEqual([]);
 	const g = await fixture();

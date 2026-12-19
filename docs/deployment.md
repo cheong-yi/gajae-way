@@ -245,7 +245,7 @@ Inspect the provision result with `gajaeway-gateway broker-agent status` (or `--
 
 ### GitHub access for work lanes
 
-With the pinned GJC 0.22.0 broker, new and resumed work hosts receive a private
+With the pinned GJC 0.23.0 broker, new and resumed work hosts receive a private
 `GH_CONFIG_DIR` under `$GAJAEWAY_HOME/lane-gh/` keyed by the SHA-256 of the lane
 name. They do not inherit `GH_TOKEN` or `GITHUB_TOKEN`. Provision a separate bot
 identity there for authenticated PR operations. The owning conversation keeps

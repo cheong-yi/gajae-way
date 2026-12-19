@@ -1232,7 +1232,7 @@ test("fork schema 1006 heals missing change-only monitor objects and stays idemp
 	}
 });
 
-test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and runs upstream 47-54 with fork 1006", async () => {
+test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and runs upstream 47-56 with fork 1006", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-legacy-relabel-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1686,7 +1686,7 @@ test("a publication-only schema-47 database upgrades through the merged change-o
 });
 
 test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006 with the fresh schema shape and preserves rows", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-schema48-to-54-"));
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-schema48-to-56-"));
 	const freshPath = join(directory, "fresh.db");
 	const oldPath = join(directory, "old.db");
 	const schemaShape = (path: string) => {
