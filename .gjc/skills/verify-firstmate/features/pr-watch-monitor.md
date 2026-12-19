@@ -27,7 +27,7 @@ Preconditions:
 
 Steps:
 
-- Add the monitor with `gajaeway monitors add --json '<MonitorSpec>'`: trigger `{"kind":"script","command":[...pr-watch.py ...]}` and `channelTarget.mentionUserIds` set to `["1557246454714736723"]` only. Set the `instruction` to post the line and to remove the monitor after the final line, or when the owner gives up or someone takes over.
+- Add the monitor with `gajaeway monitors add --json '<MonitorSpec>'`: trigger `{"kind":"script","command":[...pr-watch.py ...]}` `channelTarget.mentionUserIds` set to `["1557246454714736723"]` only, and `"reportTo": null`. Set the `instruction` to post the line and to remove the monitor after the final line, or when the owner gives up or someone takes over.
 - The first tick prints the first note. Read the Discord message: one mention, the review bot's id, and no other mention. `gajaeway monitors inspect <id>` shows the event authored once.
 - Wait one more interval with no change. The state file's mtime may move, but no event is admitted and no new message appears.
 - Close or merge the pull request (a throwaway pull request is fine). One final line arrives and the next tick makes no GitHub call.
@@ -36,6 +36,7 @@ Steps:
 
 ## Gotchas
 
+- The note is one-way, so the spec sets `"reportTo": null`. Since upstream #815 an omitted `reportTo` follows the delivery channel: the channel's persona then answers its own watcher's note and the check double-posts. Confirm `reportTo` is null in the `monitors add` result.
 - One `mentionUserIds` list applies to every note of one monitor. The review bot's id is the only entry; the owner is not pinged, including on the final line.
 - A stopped script is not removed automatically. The monitor record stays until the persona or the operator removes it.
 - The monitor instruction is the only place that tells the persona to remove the monitor. Keep it in the `instruction`, not in the script.
