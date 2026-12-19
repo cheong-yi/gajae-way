@@ -1692,13 +1692,14 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 60/1006
 	const schemaShape = (path: string) => {
 		const raw = new Database(path, { readonly: true });
 		try {
-			// ALTER TABLE appends columns, so a fork column added before a newer upstream
-			// one sits at a different position than on a fresh database. Compare table
-			// definitions with column order canonicalized; constraints keep their order.
+			// ALTER TABLE appends columns, so lane_reports can differ in column order between
+			// an upgraded and a fresh database (source_op_ref against owner_json). Every
+			// other table keeps its column order in the comparison; constraints keep their order.
 			const canonicalTableSql = (sql: string): string => {
 				const match = /^CREATE TABLE\s+(\S+)\s*\(([\s\S]*)\)$/.exec(sql);
 				if (!match) return sql;
 				const [, name, body] = match;
+				if (name.replaceAll('"', "") !== "lane_reports") return sql;
 				const parts: string[] = [];
 				let depth = 0;
 				let quote: string | null = null;
@@ -1750,9 +1751,8 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 60/1006
 				.all()
 				.map((row) => row.name);
 			const columns = Object.fromEntries(
-				tables.map((table) => [
-					table,
-					raw
+				tables.map((table) => {
+					const rows = raw
 						.query<
 							{
 								cid: number;
@@ -1765,10 +1765,13 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 60/1006
 							[]
 						>(`PRAGMA table_info(${table})`)
 						.all()
-						// Column position is not part of the schema contract after ALTER TABLE.
-						.map(({ cid: _cid, ...column }) => column)
-						.sort((left, right) => left.name.localeCompare(right.name)),
-				]),
+						.map(({ cid: _cid, ...column }) => column);
+					// Column position is not part of the schema contract for lane_reports after ALTER TABLE.
+					return [
+						table,
+						table === "lane_reports" ? rows.sort((left, right) => left.name.localeCompare(right.name)) : rows,
+					];
+				}),
 			);
 			const indexes = Object.fromEntries(
 				tables.map((table) => [

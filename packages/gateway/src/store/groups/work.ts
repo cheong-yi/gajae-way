@@ -1281,7 +1281,7 @@ export interface LaneReportRow {
 	readonly parent_name: string;
 	readonly child_name: string;
 	readonly child_op_ref: string;
-	/** The child attempt this report came from; null only on a row older than fork schema 1004 that named none. */
+	/** The child attempt this report came from; null on a row older than fork schema 1004 that named none or on a private nested hold report with no attempt. */
 	readonly source_op_ref: string | null;
 	readonly body: string;
 	readonly root_json: string | null;
