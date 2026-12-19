@@ -24,10 +24,9 @@ while (($#)); do
 	esac
 done
 [[ -n $lane ]] || { echo "usage: --lane is required" >&2; exit 64; }
-TEST_HOME=${1:-${VERIFY_GAJAEWAY_TEST_HOME:-/home/cheongnet/gajaeway/test-state-firstmate-20261015}}
-CLI=$TEST_HOME/bin/gajaeway
-SOCK=$TEST_HOME/gateway.sock
-export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+# test-home-guard.sh refuses any home but the test home (exit 2) and sets TEST_HOME, SOCK and CLI.
+# shellcheck source=test-home-guard.sh
+source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "${1:-}" >&2 || exit 2
 
 poll() {
 	local status

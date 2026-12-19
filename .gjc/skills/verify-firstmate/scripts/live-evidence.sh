@@ -41,13 +41,13 @@ if [[ ${1:-} == --expect-continue ]]; then
 	shift
 fi
 [[ $# -le 1 && ${1:-} != -* ]] || usage
-TEST_HOME=$(realpath -m -- "${1:-${VERIFY_GAJAEWAY_TEST_HOME:-/home/cheongnet/gajaeway/test-state-firstmate-20261015}}")
+# test-home-guard.sh refuses any home but the test home (exit 2) and sets TEST_HOME, SOCK and CLI.
+# shellcheck source=test-home-guard.sh
+source "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "${1:-}" >&2 || exit 2
 SESSIONS=$TEST_HOME/broker/agent/sessions
 LANES=$TEST_HOME/lanes
 SCRATCH_ROOT=/home/cheongnet/gajaeway/verify-scratch
 LOG_DIR=${VERIFY_GAJAEWAY_GJC_LOG_DIR:-$HOME/.gjc/logs}
-CLI=$TEST_HOME/bin/gajaeway
-SOCK=$TEST_HOME/gateway.sock
 
 echo "since=$(date -u -d "@$since" +%FT%TZ) sessions=$SESSIONS lanes=$LANES logs=$LOG_DIR"
 
