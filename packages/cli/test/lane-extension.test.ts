@@ -134,6 +134,9 @@ function harness(options: HarnessOptions = {}) {
 			aborts.push(Date.now());
 			await options.abort?.();
 		},
+		async sendCustomMessage(message: any, sendOptions?: any) {
+			pi.sendMessage(message, sendOptions);
+		},
 	};
 	const pi = fakePi({ activeTools: options.activeTools });
 	const extension = createLaneExtension({

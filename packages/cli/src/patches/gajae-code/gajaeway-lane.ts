@@ -106,6 +106,10 @@ export interface LaneSession {
 		options?: { persistAsSessionDefault?: boolean; cause?: string; metadata?: Record<string, unknown> },
 	): Promise<void>;
 	abort(options?: { cause?: string; silent?: boolean }): Promise<void>;
+	sendCustomMessage(
+		message: Pick<LaneMessage, "customType" | "content" | "display" | "attribution">,
+		options?: { deliverAs?: "steer" | "followUp" | "nextTurn"; triggerTurn?: boolean },
+	): Promise<void>;
 }
 
 export interface LanePi {
@@ -127,6 +131,8 @@ export interface LaneDeps {
 }
 
 export interface LaneExtension {
+	/** True when the module registered for this process; false for a host without a lane. */
+	readonly active: boolean;
 	register(pi: LanePi): void;
 	bind(session: LaneSession): void;
 }
@@ -371,6 +377,7 @@ export function createLaneExtension(deps: LaneDeps): LaneExtension {
 	};
 
 	return {
+		active: policy,
 		register(pi: LanePi): void {
 			if (!policy) return;
 			activeTools = () => pi.getActiveTools();
