@@ -99,7 +99,7 @@ function redactAcrossFields(fields: readonly RedactField[], redact: (text: strin
 	for (let guard = 0; guard <= fields.length; guard++) {
 		let merged = false;
 		for (let start = 0; start < fields.length && !merged; start++) {
-			let values = [fields[start]!.get()];
+			const values = [fields[start]!.get()];
 			if (!values[0]) continue;
 			for (let end = start + 1; end < fields.length; end++) {
 				values.push(fields[end]!.get());

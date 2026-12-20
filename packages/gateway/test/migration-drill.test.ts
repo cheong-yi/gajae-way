@@ -1554,7 +1554,9 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 			.run(JSON.stringify({ kind: "persona" }), invalidId);
 		raw.query("UPDATE lane_reports SET created_at = ?, updated_at = ?").run(at, at);
 		raw.exec("DELETE FROM schema_migrations WHERE version >= 63 AND version < 1000");
-		expect(raw.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 62 });
+		expect(raw.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
+			version: 62,
+		});
 		raw.close();
 
 		const migrated = await Store.open(path);
@@ -1593,7 +1595,9 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const persisted = new Database(path, { readonly: true });
 		try {
-			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 63 });
+			expect(
+				persisted.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+			).toEqual({ version: 63 });
 		} finally {
 			persisted.close();
 		}
@@ -1951,9 +1955,10 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 63/1006
 				tables.map((table) => [
 					table,
 					raw
-						.query<{ cid: number; name: string; type: string; notnull: number; dflt_value: string | null; pk: number }, []>(
-							`PRAGMA table_info(${table})`,
-						)
+						.query<
+							{ cid: number; name: string; type: string; notnull: number; dflt_value: string | null; pk: number },
+							[]
+						>(`PRAGMA table_info(${table})`)
 						.all()
 						.sort((left, right) => left.name.localeCompare(right.name))
 						.map(({ name, type, notnull, dflt_value, pk }) => ({ name, type, notnull, dflt_value, pk })),
@@ -2086,7 +2091,9 @@ test("a dev-56 database upgrades to schema 63 with lane report owner_json and no
 		fresh.close();
 		const raw = new Database(path);
 		try {
-			raw.exec("ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56 AND version < 1000;");
+			raw.exec(
+				"ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56 AND version < 1000;",
+			);
 		} finally {
 			raw.close();
 		}

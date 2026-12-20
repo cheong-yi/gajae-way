@@ -1947,11 +1947,6 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						if (command !== "start" || requestId !== undefined || !value?.trim() || value.startsWith("--"))
 							throw new Error(usage);
 						requestId = value;
-					} else if (arg === "--request") {
-						const value = args[++i];
-						if (command !== "start" || requestId !== undefined || !value?.trim() || value.startsWith("--"))
-							throw new Error(usage);
-						requestId = value;
 					} else if (arg === "--successor-of" || arg === "--source-op" || arg === "--source-session") {
 						const value = args[++i];
 						if (!value?.trim() || value.startsWith("--")) throw new Error(usage);

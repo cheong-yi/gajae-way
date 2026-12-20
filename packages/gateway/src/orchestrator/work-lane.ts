@@ -20,9 +20,9 @@ import {
 	validateOriginRef,
 	WORK_PROGRESS_DEFAULT_LIMIT,
 	WORK_PROGRESS_MAX_LIMIT,
+	type WorkAnswersResult,
 	type WorkApproveParams,
 	type WorkApproveResult,
-	type WorkAnswersResult,
 	type WorkDirective,
 	type WorkDirectiveResult,
 	type WorkDisposeResult,
@@ -68,14 +68,15 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
-import { BrokerAuthorityError, type Store } from "../store";
-import { ANSWER_CHECK_MS } from "../store/groups/answers";
 import {
+	BrokerAuthorityError,
 	type FirstmateAssignment,
 	type FirstmatePrepare,
 	type FirstmateStore,
 	firstmateAssert,
+	type Store,
 } from "../store";
+import { ANSWER_CHECK_MS } from "../store/groups/answers";
 import { staleJournalKeys } from "../store/groups/journal";
 import {
 	isAgentBusyCode,
@@ -873,7 +874,12 @@ export class WorkLaneManager {
 		);
 	}
 
-	#prepareAttempt(runtime: WorkAttemptRuntime, record: LaneJobRecord, firstmate?: FirstmatePrepare, requestId?: string): void {
+	#prepareAttempt(
+		runtime: WorkAttemptRuntime,
+		record: LaneJobRecord,
+		firstmate?: FirstmatePrepare,
+		requestId?: string,
+	): void {
 		this.#db.transaction((tx) => {
 			if (requestId) {
 				const owner = runtime.authorizationOwner;
@@ -6366,7 +6372,8 @@ export class WorkLaneManager {
 			if (
 				(settled.state === "awaiting_operator" || settled.state === "stalled") &&
 				parseLaneJobRecord(this.#db.work.laneJobJson(job.jobId)!).holdEvents?.at(-1)?.routing === "admitted"
-			) return {};
+			)
+				return {};
 			if (assignment) {
 				if (redChecks) {
 					workAssert(last !== undefined && cycle.prNumber !== null, "checks_red_evidence_incomplete");
