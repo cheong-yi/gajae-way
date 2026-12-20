@@ -20,6 +20,8 @@ Current mechanism. The behaviour is the lane policy extension `packages/cli/src/
 
 ## Driving it with verify-firstmate
 
+Bare `gajaeway ...` commands in this file run inside the first mate, secondmate pane or lane session on the test home; they are not host-shell commands. From the host shell use `.gjc/skills/verify-firstmate/scripts/gw.sh`.
+
 Preconditions:
 
 - `doctor-test-home.sh` exits 0.

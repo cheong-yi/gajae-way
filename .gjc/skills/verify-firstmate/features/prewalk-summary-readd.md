@@ -21,11 +21,11 @@ Preconditions:
 
 - `doctor-test-home.sh` exits 0.
 - A model whose providers have credentials on the test home; pass `--model <provider/model[:level]>` when the default profile cannot create a session.
-- A low compaction threshold for the drive, for example `"compaction": {"thresholdTokens": 12000}` in the test home's `config.json`. Restart `gajaeway-test-gateway` after the change. Restore the previous value afterwards.
+- A low compaction threshold for the drive, for example `"compaction": {"thresholdTokens": 12000}` in the test home's `config.json`, path `$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path config.json)`. Restart `gajaeway-test-gateway` after the change. Restore the previous value afterwards.
 
 Steps:
 
-- `gajaeway work start NAME --cwd REPO "<a task with several edit and test steps>"`, prewalk on.
+- `scripts/gw.sh work start NAME --cwd REPO "<a task with several edit and test steps>"`, prewalk on.
 - Wait for the plan nudge, the `todo_write`, and the switch to the executor model. That is the first injection.
 - Keep the lane working until the session log records a compaction. Then read the worker session JSONL: a `custom` message with `customType` `prewalk-checklist` appears after the compaction, and the gateway log has `lane_model_switch re-added the checklist after compaction` once for it.
 - Let one more compaction, if any, pass: the message must not appear twice.
@@ -47,5 +47,5 @@ Steps:
 ## Observed in the full sweep 2026-12-17
 
 - The first attempt `psr-20261217T052752Z` did not compact because the PAD files were one long line and the `read` tool truncated each line to 768 chars, leaving about 32,680 chars total from 40 files; it was retired without a pass.
-- Run `psr-20261217T053021Z`, session `bc5ef005-99f7-49a4-a4c7-8fd58c3af382`, appended `compaction: {thresholdTokens: 50000}` to `$TEST_HOME/broker/agent/config.yml`. The session log held `prewalk-plan` at index 13 at 05:30:29.660Z and the initial 24,283-byte `prewalk-checklist` at index 20 at 05:30:37.019Z. Compactions occurred at index 47 at 05:31:05.615Z and index 71 at 05:31:22.034Z; each was followed at the next index by one 24,283-byte `prewalk-checklist`, at indexes 48 and 72, with no duplicates. The gateway log did not expose the re-add line; the session JSONL is the proof. `summary-no-switch` and `summary-render-fallback` stayed unit-tested only in `lane-extension.test.ts`.
-- `$TEST_HOME/broker/agent/config.yml` was restored from `psr-20261217T052752Z/config.yml.before` after a first copy from a missing backup path failed; the restored file matched the original sha256 `67698e017a6e16aab0c426013b13459005584a62fdf973ebd90fa8a73c536307`, no compaction line remained, the test units were restarted, and the doctor returned `doctor: ok`. The lane was retired and its repository destroyed.
+- Run `psr-20261217T053021Z`, session `bc5ef005-99f7-49a4-a4c7-8fd58c3af382`, appended `compaction: {thresholdTokens: 50000}` to the test home's `broker/agent/config.yml`. The session log held `prewalk-plan` at index 13 at 05:30:29.660Z and the initial 24,283-byte `prewalk-checklist` at index 20 at 05:30:37.019Z. Compactions occurred at index 47 at 05:31:05.615Z and index 71 at 05:31:22.034Z; each was followed at the next index by one 24,283-byte `prewalk-checklist`, at indexes 48 and 72, with no duplicates. The gateway log did not expose the re-add line; the session JSONL is the proof. `summary-no-switch` and `summary-render-fallback` stayed unit-tested only in `lane-extension.test.ts`.
+- The test home's `broker/agent/config.yml` was restored from `psr-20261217T052752Z/config.yml.before` after a first copy from a missing backup path failed; the restored file matched the original sha256 `67698e017a6e16aab0c426013b13459005584a62fdf973ebd90fa8a73c536307`, no compaction line remained, the test units were restarted, and the doctor returned `doctor: ok`. The lane was retired and its repository destroyed.

@@ -16,6 +16,8 @@ The pane is the secondmate persona that starts and then watches one running lane
 
 ## Driving it with verify-firstmate
 
+Bare `gajaeway ...` commands in this file run inside the first mate, secondmate pane or lane session on the test home; they are not host-shell commands. From the host shell use `.gjc/skills/verify-firstmate/scripts/gw.sh`.
+
 Preconditions:
 
 - This file has no passing live evidence.

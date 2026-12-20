@@ -5110,6 +5110,53 @@ test("a recorded release intent whose worker close was refused is never overtake
 	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
 });
 
+test("FirstMate sweep logs an unchanged hold once and logs again when the hold clears or changes", async () => {
+	const f = await releaseFixture();
+	f.port.closeOutcomes.set(f.start.sessionId, [new GjcCliError("refused", 0, "", { code: "busy", refused: true })]);
+	expect(await f.manager.retireFirstmate(f.request)).toMatchObject({ retired: false, reason: "session_busy" });
+	const heldLogs: string[] = [];
+	const log = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+		heldLogs.push(args.map(String).join(" "));
+	});
+	const sweepHeld = async () => {
+		heldLogs.length = 0;
+		await f.manager.sweepFirstmate();
+		return heldLogs.filter((line) => line.startsWith("firstmate_sweep_held name=a "));
+	};
+	const setActivity = (at: number) => {
+		const raw = new Database(join(f.directory, "gateway.db"));
+		try {
+			raw
+				.query("UPDATE sessions SET last_activity_at = ? WHERE origin_key = ?")
+				.run(new Date(at).toISOString(), f.start.sessionKey);
+		} finally {
+			raw.close();
+		}
+	};
+	try {
+		ageWorker(f);
+		expect(await sweepHeld()).toEqual([expect.stringContaining("reason=release_pending")]);
+		expect(await sweepHeld()).toEqual([]);
+		// Once the lane is no longer due, the hold clears; it logs again the next time it holds.
+		setActivity(Date.now());
+		expect(await sweepHeld()).toEqual([]);
+		ageWorker(f);
+		expect(await sweepHeld()).toEqual([expect.stringContaining("reason=release_pending")]);
+		// A changed held detail logs again; the same detail on the next sweep does not.
+		const repo = f.assignment.worktree.path;
+		await Bun.write(join(repo, "unique-untracked"), "preserve this\n");
+		expect(await sweepHeld()).toEqual([expect.stringContaining("dirty checkout at ")]);
+		expect(await sweepHeld()).toEqual([]);
+		await Bun.write(join(repo, "second-untracked"), "preserve that\n");
+		expect(await sweepHeld()).toEqual([expect.stringContaining("dirty checkout at ")]);
+		expect(f.owner.abandoned(f.assignment.name)).toBe(false);
+		expect(f.owner.reservingNames()).toContain(f.assignment.name);
+		expect(f.job().state).not.toBe("aborted");
+	} finally {
+		log.mockRestore();
+	}
+});
+
 test("native retire re-proves the abandonment nomination under the lock before the pane or worker closes", async () => {
 	const { pane, closePane } = scriptedPane();
 	pane.busy = false;

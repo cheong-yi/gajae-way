@@ -15,3 +15,4 @@ dist-packed/
 /.worktrees
 dist-*/
 __pycache__/
+*.tsbuildinfo

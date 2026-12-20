@@ -12,8 +12,8 @@ running in the test home (a host-shell directive binds every lane), then:
      in lane B's first user message before the task text;
   3. removes the directive and asserts list no longer shows it and lane C's
      first user message has no directive block.
-Always removes the directive it added. Exit 0 all passed, 1 failed, 2 guard or
-setup refusal, 64 usage.
+Always removes the directive it added. --out must be under verify-scratch. Exit 0
+all passed, 1 failed, 2 guard, setup or path refusal, 64 usage.
 """
 import argparse
 import datetime as dt
@@ -257,6 +257,12 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 64
 
+    if args.out:
+        requested = Path(args.out).resolve()
+        scratch = Path(SCRATCH_ROOT).resolve()
+        if requested == scratch or scratch not in requested.parents:
+            print(f"directive-check: refusing --out {args.out}; it must be under {SCRATCH_ROOT}", file=sys.stderr, flush=True)
+            return 2
     guard_and_doctor()
     try:
         other = running_jobs()
@@ -285,7 +291,7 @@ def main(argv):
         return 2
 
     run = args.run or ("dir-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
-    out = Path(args.out) if args.out else Path(SCRATCH_ROOT) / run
+    out = (Path(args.out) if args.out else Path(SCRATCH_ROOT) / run).resolve()
     out.mkdir(parents=True, exist_ok=True)
     lane_a, lane_b, lane_c = f"vfd-a-{run[-16:]}", f"vfd-b-{run[-16:]}", f"vfd-c-{run[-16:]}"
     repo_a, repo_b, repo_c = out / "repo-a", out / "repo-b", out / "repo-c"

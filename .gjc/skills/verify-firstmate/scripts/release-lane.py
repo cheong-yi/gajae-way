@@ -9,9 +9,12 @@ Run it before cleanup destroys the worktree, and destroy nothing when it exits 1
 A retire held only on an unconsumed lane report is retried for up to 3 minutes. Writes approve-NAME.json, retire-NAME.json
 and release-NAME.log to DIR. Reads gateway.db read-only. Prints PASS/FAIL lines.
 Exit 0: approval recorded `accept_outcome`, retire returned `retired: true`, and the
-lane's `work/task/NAME` session row is unbound. Exit 1: any of those failed. Exit 64: usage.
+lane's `work/task/NAME` session row is unbound. Exit 1: any of those failed. Exit 2: the
+test-home guard refused or --out is not under verify-scratch. Exit 64: usage.
 """
 import argparse, json, os, sqlite3, subprocess, sys, time
+
+SCRATCH_ROOT = "/home/cheongnet/gajaeway/verify-scratch"
 
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument("--lane", required=True)
@@ -22,14 +25,24 @@ try:
 except SystemExit:
     print("usage: release-lane.py --lane NAME --out DIR [test-home]", file=sys.stderr)
     sys.exit(64)
-home = args.home or os.environ.get("VERIFY_GAJAEWAY_TEST_HOME", "/home/cheongnet/gajaeway/test-state-firstmate-20261015")
-if os.path.realpath(home) == os.path.realpath(os.path.expanduser("~/gajaeway/state")):
-    print("refusing the live gateway home", file=sys.stderr)
-    sys.exit(64)
-name, out = args.lane, os.path.abspath(args.out)
+# test-home-guard.sh checks the [test-home] argument, else VERIFY_GAJAEWAY_TEST_HOME, and
+# refuses (exit 2) anything but the one test home below.
+home = "/home/cheongnet/gajaeway/test-state-firstmate-20261015"
+guard = subprocess.run(
+    ["bash", os.path.join(os.path.dirname(os.path.realpath(__file__)), "test-home-guard.sh"), args.home or ""],
+    stdout=sys.stderr,
+)
+if guard.returncode != 0:
+    sys.exit(2)
+name, out = args.lane, os.path.realpath(args.out)
+scratch = os.path.realpath(SCRATCH_ROOT)
+if out == scratch or not out.startswith(scratch + os.sep):
+    print(f"release-lane: refusing --out {args.out}; it must be under {SCRATCH_ROOT}", file=sys.stderr)
+    sys.exit(2)
 os.makedirs(out, exist_ok=True)
 cli = [f"{home}/bin/gajaeway", "--socket", f"{home}/gateway.sock"]
-env = {**os.environ, "GAJAEWAY_HOME": home}
+env = {**os.environ, "GAJAEWAY_HOME": home, "GAJAEWAY_SOCKET": f"{home}/gateway.sock"}
+env.pop("GJC_SESSION_ID", None)
 log = open(f"{out}/release-{name}.log", "w")
 
 

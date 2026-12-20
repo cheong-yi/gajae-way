@@ -21,13 +21,13 @@ Preconditions:
 
 - `doctor-test-home.sh` exits 0.
 - A disposable repository created with `--local-origin`, so it has an `origin` and can push. Create it with `scripts/disposable-repo.sh create --local-origin <path>`.
-- The stubbed check client, installed as `$TEST_HOME/bin/gh`: `cp scripts/fake-green-checks-gh.sh "$TEST_HOME/bin/gh" && chmod 0755 "$TEST_HOME/bin/gh"`. Put the marker in the repository's common git dir: `: > "$(git -C <repo> rev-parse --absolute-git-dir)/verify-gajaeway-fake-green-checks"`, and the same for `verify-gajaeway-fake-red-checks` when a red cycle is wanted. The fake answers one open pull request #1 at the worktree's HEAD, so no real pull request is needed. Remove both the file and the marker afterwards.
+- The stubbed check client, installed as the test home's `bin/gh`: `gh_stub=$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path bin/gh) && cp .gjc/skills/verify-firstmate/scripts/fake-green-checks-gh.sh "$gh_stub" && chmod 0755 "$gh_stub"`. Put the marker in the repository's common git dir: `: > "$(git -C <repo> rev-parse --absolute-git-dir)/verify-gajaeway-fake-green-checks"`, and the same for `verify-gajaeway-fake-red-checks` when a red cycle is wanted. The fake answers one open pull request #1 at the worktree's HEAD, so no real pull request is needed. Remove both the file (`rm "$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path bin/gh)"`) and the marker afterwards.
 - A model whose providers have credentials on the test home; pass `--model` when the default cannot create a session.
 
 Steps:
 
 - Start one lane on that repository with a mandate that edits, commits and pushes. It reaches public `awaiting_checks` with a PR number from the stub.
-- `checks-green`: the stub answers green; poll `gajaeway work status NAME` until the job is `done`. The log has `awaiting_checks_settled ... outcome=passed`.
+- `checks-green`: the stub answers green; poll `scripts/gw.sh work status NAME` until the job is `done`. The log has `awaiting_checks_settled ... outcome=passed`.
 - `checks-red-firstmate`: with the red marker, the report to the pane carries `pr=1`, the full head sha, the failing check name and the sanitized log tail; the attempt settles `attempt_ended` and no successor attempt is started.
 - `checks-red` ordinary lane: without a FirstMate pane, red re-steers the same lane once and then stops at the bound.
 - `checks-correction-bound`: spend the two corrections a task allows from the red report's `messageId`, then the next one is refused with `checks_correction_bound`.

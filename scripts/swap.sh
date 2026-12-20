@@ -12,6 +12,14 @@
 # backups/swap-<stamp>/, never copied. Every CLI call uses the target state's
 # socket explicitly, so an inherited GAJAEWAY_SOCKET cannot redirect it.
 #
+# A broker provision manifest older than the version the new broker requires
+# is migrated the way `gajaeway update` does it: with every unit stopped, the
+# new gateway runs `broker-agent provision --mode update` from the manifest's
+# source and dataSource. The broker provision directory and the agent entries
+# provisioning may replace are copied to backups/swap-<stamp>/broker first; a
+# rollback puts them back so the old broker finds its old manifest, and a
+# successful swap deletes that copy so no stale credential store is retained.
+#
 # Usage:
 #   scripts/swap.sh --release DIR [--bin DIR] [--state DIR] [--gjc DIR] [--test] [--wait SEC]
 #
@@ -67,6 +75,14 @@ BACKUP=$STATE/backups/swap-$STAMP.db
 PRIOR=$B/prior
 S=
 STAGE=
+# The provision manifest version broker-host.ts accepts (`manifest.version !== 3`).
+BROKER_MANIFEST_VERSION=3
+# What `broker-agent provision` may replace in the agent dir: BROKER_AGENT_ALLOWLIST
+# in broker-agent/allowlist.ts, with agent.db expanded to provision.ts DB_FILES.
+BROKER_ENTRIES=(agent.db agent.db-wal agent.db-shm agent.db-journal models.yml config.yml model-presets)
+BROKER_MANIFEST=$STATE/broker/provision/manifest.json
+BROKER_PROVISION=0 BROKER_SNAP=0 BROKER_SOURCE= BROKER_DATA_SOURCE= BROKER_AGENT=
+BS=$B/broker
 GJC_PATCHES=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/packages/cli/src/patches/gajae-code
 
 cleanup() { if [[ -n $STAGE && -d $STAGE ]]; then rm -rf -- "$STAGE" 2>/dev/null || true; fi; }
@@ -156,6 +172,73 @@ read_prior() {
 		esac
 	done <"$PRIOR"
 }
+# True when either path is the other or lies inside it (provision.ts pathsOverlap).
+overlaps() {
+	local a b
+	a=$(realpath -m -- "$1") b=$(realpath -m -- "$2")
+	[[ $a == "$b" || $a == "$b"/* || $b == "$a"/* ]]
+}
+# Decide before anything stops whether the installed broker manifest needs the
+# migration, and refuse a manifest whose source cannot be provisioned from.
+check_broker_manifest() {
+	local version path
+	if [[ ! -e $BROKER_MANIFEST && ! -L $BROKER_MANIFEST ]]; then
+		log "broker manifest absent; no broker provision"
+		return 0
+	fi
+	[[ -f $BROKER_MANIFEST && ! -L $BROKER_MANIFEST ]] || refuse "broker-manifest-invalid $BROKER_MANIFEST"
+	version=$(jq -r '.version | if type == "number" then tostring else empty end' "$BROKER_MANIFEST" 2>/dev/null)
+	[[ $version =~ ^[0-9]+$ ]] || refuse "broker-manifest-invalid $BROKER_MANIFEST"
+	if ((version >= BROKER_MANIFEST_VERSION)); then
+		log "broker manifest version $version; no broker provision"
+		return 0
+	fi
+	BROKER_SOURCE=$(jq -r '.source // empty | strings' "$BROKER_MANIFEST" 2>/dev/null)
+	BROKER_DATA_SOURCE=$(jq -r '.dataSource // empty | strings' "$BROKER_MANIFEST" 2>/dev/null)
+	BROKER_AGENT=$(jq -r '.agentDir // empty | strings' "$BROKER_MANIFEST" 2>/dev/null)
+	for path in "$BROKER_SOURCE" "$BROKER_DATA_SOURCE" "$BROKER_AGENT"; do
+		[[ $path == /* && -d $path ]] || refuse "broker-manifest-paths version=$version source=${BROKER_SOURCE:--} dataSource=${BROKER_DATA_SOURCE:--} agentDir=${BROKER_AGENT:--}"
+	done
+	[[ ! -L $BROKER_AGENT ]] || refuse "broker-agent-symlink $BROKER_AGENT"
+	# `broker-agent provision` targets the default agent dir the manifest must name.
+	[[ $BROKER_AGENT == "$STATE/broker/agent" ]] ||
+		refuse "broker-agent-dir-mismatch $BROKER_AGENT expect=$STATE/broker/agent"
+	# provision.ts refuses a source inside the home or the agent dir; say so before stopping.
+	for path in "$BROKER_SOURCE" "$BROKER_DATA_SOURCE"; do
+		if overlaps "$path" "$STATE" || overlaps "$path" "$BROKER_AGENT"; then
+			refuse "broker-provision-source-overlaps-home source=$path home=$STATE agentDir=$BROKER_AGENT"
+		fi
+	done
+	BROKER_PROVISION=1
+	log "broker manifest version $version < $BROKER_MANIFEST_VERSION; will provision from source=$BROKER_SOURCE dataSource=$BROKER_DATA_SOURCE"
+}
+# Copy the provision dir and every agent entry provisioning may replace, and
+# record which entries were absent, while the broker is stopped.
+snapshot_broker() {
+	local name list=''
+	mkdir -m 0700 "$BS" "$BS/agent" || return 1
+	cp -a -- "$STATE/broker/provision" "$BS/provision" || return 1
+	for name in "${BROKER_ENTRIES[@]}"; do
+		if [[ -e $BROKER_AGENT/$name || -L $BROKER_AGENT/$name ]]; then
+			cp -a -- "$BROKER_AGENT/$name" "$BS/agent/$name" || return 1
+			list+="present $name"$'\n'
+		else
+			list+="absent $name"$'\n'
+		fi
+	done
+	printf '%s' "$list" >"$BS/entries" || return 1
+}
+# Put the pre-swap provision dir and agent entries back for the old broker.
+restore_broker() {
+	local state name
+	[[ -r $BS/entries ]] || return 1
+	while read -r state name; do
+		rm -rf -- "${BROKER_AGENT:?}/$name" || return 1
+		if [[ $state == present ]]; then mv -- "$BS/agent/$name" "$BROKER_AGENT/$name" || return 1; fi
+	done <"$BS/entries"
+	rm -rf -- "$STATE/broker/provision" || return 1
+	mv -- "$BS/provision" "$STATE/broker/provision" || return 1
+}
 # Lists only work that may still be in the failed state: a binary-only swap
 # never mentions the gjc pin or the current link.
 manual() {
@@ -176,6 +259,10 @@ manual() {
 		elif [[ $(readlink "$STATE/gjc/current" 2>/dev/null) != "$PRIOR_CURRENT" ]]; then
 			log "manual: point $STATE/gjc/current at $PRIOR_CURRENT"
 		fi
+	fi
+	if ((BROKER_SNAP)) && [[ -r $BS/entries ]]; then
+		log "manual: for each 'present' entry in $BS/entries replace $BROKER_AGENT/<name> with $BS/agent/<name>; remove each 'absent' one"
+		log "manual: replace $STATE/broker/provision with $BS/provision"
 	fi
 	log "manual: env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP"
 	log "manual: start ${UNITS[*]}"
@@ -214,6 +301,13 @@ rollback() {
 			ln -sfn "$PRIOR_CURRENT" "$STATE/gjc/.current.rb" &&
 				mv -T "$STATE/gjc/.current.rb" "$STATE/gjc/current" || rollback_failed restore-current
 		fi
+	fi
+	# The old broker accepts only the manifest version it knew, so a migrated
+	# provision dir and agent store go back with the binaries.
+	if ((BROKER_SNAP)); then
+		restore_broker || rollback_failed restore-broker
+		rm -rf -- "$BS"
+		log "broker provision dir and agent entries restored from $BS"
 	fi
 	# A release may have migrated the schema; the previous binary refuses a
 	# newer one, so the database goes back with the binaries.
@@ -324,6 +418,8 @@ parked=$(awk '$2=="awaiting_operator"||$2=="stalled"||$2=="awaiting_checks" { pr
 [[ -z $stale ]] || log "rows with no session are not running: ${stale//$'\n'/ }"
 [[ -z $parked ]] || log "lanes that hold no process: ${parked//$'\n'/ }"
 
+check_broker_manifest
+
 # 3. Serialize the swap, then take the restore point from the running gateway.
 command -v flock >/dev/null 2>&1 || refuse flock-missing
 : >>"$BIN/.swap.lock" || refuse "swap-lock $BIN/.swap.lock"
@@ -348,6 +444,11 @@ printf '%s' "$prior" >"$PRIOR" || refuse "prior-record $PRIOR"
 # 5. From here every failure runs the rollback. Stop and prove stopped.
 for u in "${UNITS[@]}"; do systemctl --user stop "$u" || fail "stop $u"; done
 stopped || fail still-active
+((BROKER_PROVISION)) && {
+	snapshot_broker || { rm -rf -- "$BS"; fail snapshot-broker; }
+	BROKER_SNAP=1
+	log "broker provision snapshot $BS"
+}
 
 # 6. Move the previous binaries and prefix aside, then install.
 for i in "${!DESTS[@]}"; do
@@ -373,8 +474,18 @@ for i in "${!DESTS[@]}"; do
 done
 log "installed ${DESTS[*]}"
 
+if ((BROKER_PROVISION)); then
+	nex "$BIN/$GW" broker-agent provision --mode update --from "$BROKER_SOURCE" --data-source "$BROKER_DATA_SOURCE" >>"$R" 2>&1 ||
+		fail broker-provision
+	log "broker provisioned from source=$BROKER_SOURCE dataSource=$BROKER_DATA_SOURCE"
+fi
+
 # 7. Start, then poll the units and the gateway readiness.
 for u in "${UNITS[@]}"; do systemctl --user start "$u" && log "started $u"; done
 
-health && { log "RESULT OK status=$S"; exit 0; }
+health && {
+	((BROKER_SNAP)) && rm -rf -- "$BS"
+	log "RESULT OK status=$S"
+	exit 0
+}
 rollback health-failed

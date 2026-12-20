@@ -5,7 +5,8 @@ operator-post.py (an operator-bot stand-in for a human mention) and checks
 
     cross-thread-check.py [--timeout SEC] [--out DIR]
 
-Runs test-home-guard.sh first and exits 2 if the guard refuses. Reads
+Runs test-home-guard.sh first and exits 2 if the guard refuses or --out is not
+under verify-scratch. Reads
 gateway.db read-only and the gajaeway-test-gateway journal. Creates two new
 public threads in channel 1511208447939706972 and does not delete them.
 Prints one PASS/FAIL line per assertion. Exit 0 all passed, 1 failed,
@@ -188,7 +189,11 @@ def main(argv):
 
     guard()
     run = "ctm-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out = Path(args.out) if args.out else Path(SCRATCH_ROOT) / run
+    out = (Path(args.out) if args.out else Path(SCRATCH_ROOT) / run).resolve()
+    scratch = Path(SCRATCH_ROOT).resolve()
+    if out == scratch or scratch not in out.parents:
+        print(f"cross-thread-check: refusing --out {args.out}; it must be under {SCRATCH_ROOT}", file=sys.stderr, flush=True)
+        return 2
     out.mkdir(parents=True, exist_ok=True)
     since = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 

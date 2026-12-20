@@ -39,10 +39,10 @@ prior=$6
 since=$(date -u -d "$8" +%s 2>/dev/null) || usage
 [[ -n $lane && -n $session && -n $prior ]] || usage
 [[ $# -le 9 ]] || usage
-TEST_HOME=$(realpath -m -- "${9:-${VERIFY_GAJAEWAY_TEST_HOME:-/home/cheongnet/gajaeway/test-state-firstmate-20261015}}")
+# test-home-guard.sh refuses any home but the test home (exit 2) and sets TEST_HOME, SOCK and CLI.
+# shellcheck source=test-home-guard.sh
+source "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")/test-home-guard.sh" "${9:-}" >&2 || exit 2
 SESSIONS=$TEST_HOME/broker/agent/sessions
-CLI=$TEST_HOME/bin/gajaeway
-SOCK=$TEST_HOME/gateway.sock
 since_iso=$(date -u -d "@$since" +%FT%TZ)
 
 echo "since=$since_iso lane=$lane session=$session prior=$prior sessions=$SESSIONS"
