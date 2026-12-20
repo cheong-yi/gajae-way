@@ -77,6 +77,8 @@ const AUTHORITY_CENSUS_TABLES = [
 	"firstmate_release_intents",
 	"firstmate_release_receipts",
 	"firstmate_abandonments",
+	"requester_answers",
+	"requester_answer_links",
 	"broker_owned_bindings",
 	"broker_tail_cursors",
 	"broker_retired_sessions",

@@ -1,15 +1,222 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/protocol";
+import {
+	LANE_JOB_SCHEMA_VERSION,
+	type LaneJobRecord,
+	parseLaneJobRecord,
+	retainedReportReason,
+} from "@gajae-gateway/subsession";
 import { DatabaseStartupError } from "./errors";
 import { JOURNAL_PROJECTIONS, type JournalEntity, journalSnapshotSql } from "./groups/journal";
 import type { WorkAttemptRuntime, WorkParent } from "./groups/work";
-import { validateWorkRuntime, workAssert, workAttemptReportId } from "./groups/work";
+import {
+	collectKnownLaneReportSources,
+	laneJobDatabaseId,
+	laneReportOwner,
+	validateWorkRuntime,
+	workAssert,
+	workAttemptReportId,
+} from "./groups/work";
 
 export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | "get"> & {
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 56;
+export const LATEST_SCHEMA_VERSION = 63;
+
+type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
+
+function validatedRetainedOwner(candidate: unknown): RetainedLaneReport["owner"] {
+	if (candidate === null || candidate === undefined) return null;
+	try {
+		return laneReportOwner({ owner_json: JSON.stringify(candidate) });
+	} catch {
+		return null;
+	}
+}
+
+function retainedOwnerFromLaneReportJson(raw: string | null): RetainedLaneReport["owner"] {
+	try {
+		return laneReportOwner({ owner_json: raw });
+	} catch {
+		return null;
+	}
+}
+
+function retainedOwnerFromRuntimeJson(raw: string): RetainedLaneReport["owner"] {
+	try {
+		const runtime = JSON.parse(raw) as {
+			readonly authorizationOwner?: unknown;
+			readonly parent?: WorkParent | null;
+		};
+		if (runtime.authorizationOwner !== undefined) return validatedRetainedOwner(runtime.authorizationOwner);
+		const parent = runtime.parent;
+		if (!parent) return null;
+		if (parent.kind === "persona" && typeof parent.originKey === "string")
+			return validatedRetainedOwner({ kind: "persona", originKey: parent.originKey });
+		if (parent.kind === "lane" && typeof parent.name === "string")
+			return validatedRetainedOwner({
+				kind: "lane",
+				name: parent.name,
+				rootOriginKey: typeof parent.root?.originKey === "string" ? parent.root.originKey : null,
+			});
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+/** Promote legacy undeliverable reports and no_target holds outside bounded hold history. */
+function promoteLegacyLaneReports(host: MigrationHost): void {
+	const tableExists = (name: string) =>
+		Boolean(
+			host.database.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+		);
+	const columnsOf = (table: string) =>
+		new Set(
+			host.database
+				.statement<{ name: string }>(`PRAGMA table_info(${table})`)
+				.all()
+				.map((column) => column.name),
+		);
+	const hasLaneReports = tableExists("lane_reports");
+	const laneReportColumns = hasLaneReports ? columnsOf("lane_reports") : new Set<string>();
+	const hasLegacyLaneReports =
+		hasLaneReports &&
+		["report_id", "child_name", "child_op_ref", "body", "created_at", "state"].every((name) =>
+			laneReportColumns.has(name),
+		);
+	const hasLaneJobs = tableExists("lane_jobs");
+	const laneJobColumns = hasLaneJobs ? columnsOf("lane_jobs") : new Set<string>();
+	const hasLaneJobRecords = hasLaneJobs && ["job_id", "record_json"].every((name) => laneJobColumns.has(name));
+	const hasAttemptRuntime = tableExists("work_attempt_runtime");
+	const hasAttemptRuntimeRecords = hasAttemptRuntime && columnsOf("work_attempt_runtime").has("record_json");
+	const hasQuarantine = tableExists("broker_quarantine");
+	const hasQuarantineRows =
+		hasQuarantine && ["kind", "subject_id"].every((name) => columnsOf("broker_quarantine").has(name));
+	const hasJournal = tableExists("work_journal");
+	const hasJournalRows =
+		hasJournal &&
+		["entity", "entity_key", "event_type", "row_json", "recorded_at"].every((name) =>
+			columnsOf("work_journal").has(name),
+		);
+	const hasOwnerJson = laneReportColumns.has("owner_json");
+	const undeliverable = hasLegacyLaneReports
+		? host.database
+				.statement<{
+					report_id: string;
+					child_name: string;
+					child_op_ref: string;
+					body: string;
+					created_at: string;
+					owner_json: string | null;
+				}>(
+					`SELECT report_id, child_name, child_op_ref, body, created_at, ${hasOwnerJson ? "owner_json" : "NULL AS owner_json"} FROM lane_reports WHERE state = 'undeliverable' ORDER BY report_id`,
+				)
+				.all()
+		: [];
+	const byJob = new Map<string, typeof undeliverable>();
+	for (const row of undeliverable) {
+		const jobId = laneJobDatabaseId(row.child_name);
+		const rows = byJob.get(jobId) ?? [];
+		rows.push(row);
+		byJob.set(jobId, rows);
+	}
+	const attemptStmt = hasAttemptRuntimeRecords
+		? host.database.statement<{ record_json: string }>("SELECT record_json FROM work_attempt_runtime WHERE op_ref = ?")
+		: undefined;
+	const quarantineStmt = hasQuarantineRows
+		? host.database.statement<{ present: number }>(
+				"SELECT 1 AS present FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?",
+			)
+		: undefined;
+	const updateStmt = hasLaneJobRecords
+		? host.database.statement("UPDATE lane_jobs SET record_json = ? WHERE job_id = ?")
+		: undefined;
+	const journalStmt =
+		hasJournalRows &&
+		hasLaneJobRecords &&
+		JOURNAL_PROJECTIONS.lane_job.columns.every((name) => laneJobColumns.has(name))
+			? host.database.statement(
+					`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at)
+					 SELECT 'lane_job', ?, 'baseline', ${journalSnapshotSql("lane_job")}, ? FROM lane_jobs WHERE job_id = ?`,
+				)
+			: undefined;
+	const jobs = hasLaneJobRecords
+		? host.database
+				.statement<{ job_id: string; record_json: string }>("SELECT job_id, record_json FROM lane_jobs ORDER BY job_id")
+				.all()
+		: [];
+	for (const row of jobs) {
+		let record: LaneJobRecord;
+		let storedVersion: unknown;
+		try {
+			storedVersion = (JSON.parse(row.record_json) as { schemaVersion?: unknown }).schemaVersion;
+			record = parseLaneJobRecord(row.record_json);
+		} catch {
+			// Leave historical/corrupt JSON untouched; the sweep guard keeps its lane_reports.
+			continue;
+		}
+		const reports = new Map<string, RetainedLaneReport>();
+		for (const report of record.retainedReports ?? []) reports.set(report.id, report);
+		let changed = false;
+		for (const event of record.holdEvents ?? []) {
+			if (event.routing !== "no_target" || reports.has(event.id)) continue;
+			reports.set(event.id, {
+				id: event.id,
+				opRef: event.opRef ?? `hold-${event.id.slice(12)}`,
+				at: event.at,
+				body: event.body,
+				owner: event.owner,
+				reason: retainedReportReason(event.owner, event.routingFailure),
+				state: "retained",
+			});
+			changed = true;
+		}
+		for (const legacy of byJob.get(row.job_id) ?? []) {
+			const rowOwner = retainedOwnerFromLaneReportJson(legacy.owner_json);
+			const existing = reports.get(legacy.report_id);
+			if (existing) {
+				if (existing.owner === null && rowOwner !== null) {
+					reports.set(existing.id, { ...existing, owner: rowOwner });
+					changed = true;
+				}
+				continue;
+			}
+			const hold = record.holdEvents?.find((event) => event.id === legacy.report_id);
+			const knownOwner = hold?.owner ?? rowOwner;
+			const runtime = knownOwner === null ? attemptStmt?.get(legacy.child_op_ref) : undefined;
+			reports.set(legacy.report_id, {
+				id: legacy.report_id,
+				opRef: legacy.child_op_ref,
+				at: legacy.created_at,
+				body: legacy.body,
+				owner: knownOwner ?? (runtime ? retainedOwnerFromRuntimeJson(runtime.record_json) : null),
+				reason: "unavailable_root",
+				state: "retained",
+			});
+			changed = true;
+		}
+		if (!changed && !(reports.size > 0 && storedVersion !== LANE_JOB_SCHEMA_VERSION)) continue;
+		if (quarantineStmt?.get(row.job_id)) continue;
+		let serialized: string;
+		try {
+			serialized = JSON.stringify(
+				parseLaneJobRecord(
+					JSON.stringify({
+						...record,
+						schemaVersion: LANE_JOB_SCHEMA_VERSION,
+						retainedReports: [...reports.values()],
+					}),
+				),
+			);
+		} catch {
+			continue;
+		}
+		updateStmt?.run(serialized, row.job_id);
+		journalStmt?.run(row.job_id, new Date().toISOString(), row.job_id);
+	}
+}
 
 export interface MigrationHost {
 	readonly database: {
@@ -55,6 +262,47 @@ function ensureChangeOnlySchema(host: MigrationHost): void {
 		);
 		CREATE INDEX IF NOT EXISTS monitor_fact_delivery ON monitor_fact_reservations(delivery_id);
 	`);
+}
+
+/** Preserve pre-upgrade operator retry budgets once, before scheduled expiry. */
+function backfillMonitorRetryProvenance(host: MigrationHost): void {
+	// Before scheduled expiry, an operator reset left no durable distinction
+	// from an ordinary retry, even after attempts incremented again. Preserve
+	// those outstanding budgets once, not on every restart. An operator reset
+	// committed before dispatch persisted its turn pointer also leaves a
+	// linked scheduled slot with stage failed and no saved-turn pointer, either
+	// at attempts=0 or after reconciliation incremented attempts and crashed
+	// before saving the pointer. That post-increment state cannot be
+	// distinguished from an ordinary legacy retry, so every linked pointerless
+	// failed slot preserves its pre-upgrade budget before the one-time fence.
+	// Untouched v11 slots predate operator resets; unlinked legacy slots no
+	// longer qualify for next-slot expiry without an atomic claim.
+	host.database.execute(`
+		INSERT OR IGNORE INTO meta (key, value)
+		SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
+		FROM monitor_events e JOIN meta p ON p.key = 'monitor_authoring_turn:' || e.event_id
+		WHERE e.stage IN ('failed', 'dispatched', 'batched', 'admitted')
+			AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
+				AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+				AND (s.event_id = e.event_id OR (s.event_id IS NULL
+					AND e.updated_at >= (SELECT applied_at FROM schema_migrations WHERE version = 12))));
+		INSERT OR IGNORE INTO meta (key, value)
+		SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
+		FROM monitor_events e
+		WHERE e.stage = 'failed'
+			AND NOT EXISTS (SELECT 1 FROM meta p WHERE p.key = 'monitor_authoring_turn:' || e.event_id)
+			AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
+				AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+				AND s.event_id = e.event_id);
+		INSERT OR IGNORE INTO meta (key, value) VALUES ('monitor_retry_budget_upgrade_v1', '1');
+	`);
+}
+
+function monitorRetryProvenanceBackfillNeeded(host: MigrationHost): boolean {
+	return (
+		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
+		Boolean(host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get())
+	);
 }
 
 /** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
@@ -843,9 +1091,18 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			const seededAt = new Date().toISOString();
 			for (const entity of ["lane_job", "attempt", "delivery"] as const satisfies readonly JournalEntity[]) {
 				const { table, key } = JOURNAL_PROJECTIONS[entity];
+				// Columns from later migrations are not present yet; omit them from baseline
+				// snapshots and let replay normalize missing fields.
+				const present = new Set(
+					host.database
+						.statement<{ name: string }>(`PRAGMA table_info(${table})`)
+						.all()
+						.map((row) => row.name),
+				);
+				const columns = JOURNAL_PROJECTIONS[entity].columns.filter((column) => present.has(column));
 				host.database
 					.statement(
-						`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) SELECT ?, ${key}, 'baseline', ${journalSnapshotSql(entity)}, ? FROM ${table} ORDER BY ${key}`,
+						`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) SELECT ?, ${key}, 'baseline', ${journalSnapshotSql(entity, columns)}, ? FROM ${table} ORDER BY ${key}`,
 					)
 					.run(entity, seededAt);
 			}
@@ -1061,10 +1318,17 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 45) {
-		// Preserve the rowids used by context floors through VACUUM and future deletes.
+		// Version 5 lane jobs carry retainedReports outside bounded hold history. Promote legacy
+		// no_target holds and undeliverable lane_reports before retention can prune the evidence.
+		// Legacy v44 fixtures may omit some tables; only touch tables that exist.
 		host.withTransaction(() => {
-			host.database.execute(`
-				CREATE TABLE conversation_context_v45 (
+			const tableExists = (name: string) =>
+				Boolean(
+					host.database.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+				);
+			if (tableExists("conversation_context") && tableExists("conversation_context_state"))
+				host.database.execute(`
+					CREATE TABLE conversation_context_v45 (
 					context_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
 					message_id TEXT UNIQUE, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT,
 					body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT
@@ -1081,6 +1345,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				UPDATE sqlite_sequence SET seq = MAX(seq, (SELECT COALESCE(MAX(floor_row_id), 0) FROM conversation_context_state))
 					WHERE name = 'conversation_context';
 			`);
+			promoteLegacyLaneReports(host);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(45, new Date().toISOString());
@@ -1303,6 +1568,180 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(56, new Date().toISOString());
+		});
+	}
+	if (current < 57) {
+		// Marker only: schema-55 gateways accept the database but do not record
+		// operator-retry provenance, so a rollback could otherwise write retries
+		// that a later upgrade's one-time backfill cannot distinguish. Commit the
+		// backfill and fence atomically so an interrupted upgrade cannot leave the
+		// completion marker without the fence.
+		host.withTransaction(() => {
+			if (monitorRetryProvenanceBackfillNeeded(host)) backfillMonitorRetryProvenance(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(57, new Date().toISOString());
+		});
+	}
+	// 58 is reserved by another schema change; no synthetic marker rows.
+	if (current < 59) {
+		// Nested private hold reports persist the captured effective owner so
+		// cross-owner resumption can fail closed at delivery and recovery.
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(lane_reports)")
+					.all()
+					.map((row) => row.name),
+			);
+			// Minimal fixtures can reach v59 without the v24 lane_reports table.
+			if (columns.size > 0 && !columns.has("owner_json"))
+				host.database.execute("ALTER TABLE lane_reports ADD COLUMN owner_json TEXT");
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(59, new Date().toISOString());
+		});
+	}
+	if (current < 60) {
+		// Reconcile pre-fence pending work-lane reports: backfill provable source
+		// links, cancel disposed-source rows, and quarantine unprovable rows.
+		host.withTransaction(() => {
+			const columns = (table: string) =>
+				new Set(
+					host.database
+						.statement<{ name: string }>(`PRAGMA table_info(${table})`)
+						.all()
+						.map((row) => row.name),
+				);
+			const tables = new Set(
+				host.database
+					.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+					.all()
+					.map((row) => row.name),
+			);
+			const inboundColumns = tables.has("inbound_messages") ? columns("inbound_messages") : new Set<string>();
+			const quarantineColumns = tables.has("broker_quarantine") ? columns("broker_quarantine") : new Set<string>();
+			const metaColumns = tables.has("meta") ? columns("meta") : new Set<string>();
+			if (
+				["source", "state", "turn_state", "send_attempted_at"].every((name) => inboundColumns.has(name)) &&
+				quarantineColumns.has("cutover_id") &&
+				metaColumns.has("key") &&
+				metaColumns.has("value")
+			) {
+				const pending = host.database
+					.statement<{ message_id: string }>(
+						`SELECT i.message_id FROM inbound_messages i
+							WHERE i.source = 'lane_report' AND i.state = 'pending'
+								AND (i.turn_state IS NULL OR (i.turn_state = 'bound' AND i.send_attempted_at IS NULL))
+								AND i.message_id LIKE 'lane-report-%'
+								AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
+							ORDER BY i.rowid`,
+					)
+					.all()
+					.filter((row) => /^lane-report-[0-9a-f]{64}$/.test(row.message_id));
+				if (pending.length > 0) {
+					let known: ReadonlyMap<string, string> | undefined;
+					const jobs = tables.has("lane_jobs")
+						? host.database
+								.statement<{ job_id: string; record_json: string }>("SELECT job_id, record_json FROM lane_jobs")
+								.all()
+								.map((row) => ({ jobId: row.job_id, recordJson: row.record_json }))
+						: [];
+					const attempts = tables.has("work_attempt_runtime")
+						? host.database
+								.statement<{ job_id: string; op_ref: string }>("SELECT job_id, op_ref FROM work_attempt_runtime")
+								.all()
+								.map((row) => ({ jobId: row.job_id, opRef: row.op_ref }))
+						: [];
+					for (const { message_id } of pending) {
+						const recorded = host.database
+							.statement<{ value: string }>("SELECT value FROM meta WHERE key = ?")
+							.get(`lane-report-source:${message_id}`);
+						let jobId = recorded?.value;
+						if (jobId === undefined) {
+							known ??= collectKnownLaneReportSources(host.instanceId, { jobs, attempts });
+							jobId = known.get(message_id);
+							if (jobId !== undefined)
+								host.database
+									.statement(
+										"INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+									)
+									.run(`lane-report-source:${message_id}`, jobId);
+						}
+						if (jobId === undefined) {
+							host.database
+								.statement(
+									"INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES (?, ?, ?) ON CONFLICT(kind, subject_id) DO NOTHING",
+								)
+								.run("inbound", message_id, "lane-report-source-reconcile");
+							continue;
+						}
+						const lane = tables.has("lane_jobs")
+							? host.database.statement<{ state: string }>("SELECT state FROM lane_jobs WHERE job_id = ?").get(jobId)
+							: null;
+						if (!lane) {
+							host.database
+								.statement(
+									"INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES (?, ?, ?) ON CONFLICT(kind, subject_id) DO NOTHING",
+								)
+								.run("inbound", message_id, "lane-report-source-reconcile");
+						} else if (lane.state === "disposed")
+							host.database
+								.statement(
+									"UPDATE inbound_messages SET state = 'done', turn_state = CASE WHEN turn_state = 'bound' THEN 'done' ELSE turn_state END WHERE message_id = ? AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))",
+								)
+								.run(message_id);
+					}
+				}
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(60, new Date().toISOString());
+		});
+	}
+	// 58 and 61 are reserved by other schema changes; no synthetic marker rows.
+	if (current < 62) {
+		// Requester-answer obligations and authored delivery provenance. Never infer
+		// authorship from the destination or backfill old receipts. Databases at dev
+		// schema 60 upgrade directly to 62; the migration is idempotent for partially
+		// applied schemas.
+		host.withTransaction(() => {
+			const columns = host.database.statement<{ name: string }>("PRAGMA table_info(deliveries)").all();
+			if (columns.length > 0 && !columns.some(({ name }) => name === "coordinator_origin_key"))
+				host.database.execute("ALTER TABLE deliveries ADD COLUMN coordinator_origin_key TEXT");
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS requester_answers (
+					request_id TEXT PRIMARY KEY,
+					origin_key TEXT NOT NULL,
+					state TEXT NOT NULL CHECK(state IN ('open', 'delivered')),
+					created_at TEXT NOT NULL,
+					next_check_at TEXT NOT NULL,
+					delivery_id TEXT,
+					record_json TEXT NOT NULL CHECK(json_valid(record_json))
+				);
+				CREATE INDEX IF NOT EXISTS requester_answers_due ON requester_answers(state, next_check_at, request_id);
+				CREATE INDEX IF NOT EXISTS requester_answers_origin ON requester_answers(origin_key, created_at, request_id);
+				CREATE INDEX IF NOT EXISTS requester_answers_delivery ON requester_answers(delivery_id);
+				CREATE TABLE IF NOT EXISTS requester_answer_links (
+					request_id TEXT NOT NULL,
+					op_ref TEXT NOT NULL,
+					PRIMARY KEY(request_id, op_ref)
+				);
+				CREATE INDEX IF NOT EXISTS requester_answer_links_op ON requester_answer_links(op_ref);
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(62, new Date().toISOString());
+		});
+	}
+	if (current < 63) {
+		// Schema-62 databases skipped migration 45, so promote eligible legacy reports
+		// idempotently before a rollback can let retention prune the only evidence.
+		host.withTransaction(() => {
+			promoteLegacyLaneReports(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(63, new Date().toISOString());
 		});
 	}
 }

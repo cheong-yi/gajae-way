@@ -4,6 +4,7 @@ import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gat
 
 import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, loadConfig } from "./config";
 import { DeliveryService } from "./delivery/delivery";
+import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
 import { seedDefaultMonitors } from "./monitors/defaults";
 import { MonitorRegistry } from "./monitors/registry";
 import { assertNoRestoreJournal } from "./offline";
@@ -19,6 +20,7 @@ import {
 import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import { BrokerSessionPort } from "./orchestrator/session-port";
+import { activeSessionPrincipalTokens } from "./orchestrator/session-principal";
 import { TailRunner } from "./orchestrator/tail-runner";
 import { PersonaLoader } from "./persona/persona";
 import { type GatewayServer, startStdioServer, startUnixServer } from "./server/server";
@@ -178,6 +180,10 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				repo: personaWorkspace,
 				stallTimeoutMs: config.stallTimeoutMs,
 			});
+			const secretGuard = new SecretGuard({
+				...secretSourcesFromEnv(process.env, broker.agentDir, config.home),
+				dynamicValues: () => activeSessionPrincipalTokens(database),
+			});
 			const sessionPort = new BrokerSessionPort({
 				gatewayHome: config.home,
 				database,
@@ -188,6 +194,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				// port rotated the epoch inside bind after a poisoned create key.
 				onBindingPersisted: (tx, bound) => database.work.firstmate.recordBoundCorrectionSession(tx, bound),
 				brokerGeneration: () => supervisor.generation,
+				onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
 			});
 			const close = async () => {
 				try {
@@ -206,6 +213,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						config,
 						database,
 						sessionPort,
+						secretGuard,
 						persona,
 						broker,
 						slo,
@@ -219,6 +227,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						config,
 						database,
 						sessionPort,
+						secretGuard,
 						persona,
 						broker,
 						slo,

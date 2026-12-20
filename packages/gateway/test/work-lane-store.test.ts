@@ -2990,6 +2990,56 @@ describe("work attempt durable transactions", () => {
 		expect(f.database.outbox.rows()).toHaveLength(1);
 	});
 
+	test("disposed wake source settles undeliverable without public fallback", async () => {
+		const f = await fixture();
+		const linkedId = seedLinkedWakeReport(f, {
+			originKey: originKey(LOOPBACK_ORIGIN),
+			origin: LOOPBACK_ORIGIN,
+		});
+		const childJobId = `lanejob-${Buffer.from("child", "utf8").toString("hex")}`;
+		const childRecord = {
+			...createLaneJobRecord({
+				jobId: childJobId,
+				branch: "main",
+				worktreePath: "/child",
+				now: () => new Date(START),
+			}),
+			state: "disposed" as const,
+		};
+		f.database.transaction((tx) =>
+			f.database.work.putLaneJob(tx, {
+				...childRecord,
+				laneKey: "work-child",
+				json: JSON.stringify(childRecord),
+			}),
+		);
+		const runtime = { ...f.runtime, wakeReportId: linkedId };
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
+		const closed = closeAttempt({
+			record: f.record,
+			opRef: runtime.opRef,
+			endState: "failed",
+			errorCode: "send_rejected",
+			endedAt: END,
+		});
+		const result = f.database.transaction((tx) =>
+			settleAttempt(f.database, tx, runtime.opRef, 0, closed, {
+				terminal: { kind: "local", observedAt: END, reasonCode: "send_rejected" },
+				output: { ...runtime.output, disposition: "unavailable" },
+				decision: "wake_unaccepted",
+				settledAt: END,
+			}),
+		);
+		expect(result?.runtime.decision).toBe("wake_unaccepted");
+		expect(result?.childFallback).toBeUndefined();
+		expect(f.database.work.laneReportGet(linkedId)).toMatchObject({
+			state: "undeliverable",
+			claim_kind: null,
+			claim_ref: null,
+		});
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
 	test("accepted wake consumes its child and reports normally to its inherited persona", async () => {
 		const f = await fixture();
 		const root = { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN };
@@ -3444,6 +3494,27 @@ DELETE FROM schema_migrations WHERE version >= 21;
 		expect(afterReplay.sendPhase).toBe(beforeWipe.sendPhase);
 		expect(afterReplay.sendEvidence).toEqual(beforeWipe.sendEvidence);
 	});
+});
+
+test("sweep does not prune an undeliverable report without a durable retained receipt", async () => {
+	const f = await fixture();
+	f.database.transaction((tx) =>
+		f.database.work.putLaneJob(tx, {
+			...f.record,
+			laneKey: f.runtime.laneKey,
+			json: JSON.stringify(f.record),
+		}),
+	);
+	const reportId = `lane-report-${"9".repeat(64)}`;
+	const old = "2026-01-01T00:00:00.000Z";
+	f.raw
+		.query(
+			"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, 'parent', 'a', 'gw-unpromoted-01hq00000000', 'PRIVATE unpromoted', NULL, 'undeliverable', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
+		)
+		.run(reportId, old, old);
+	const result = f.database.sweep(new Date("2026-12-01T00:00:00.000Z"), 100);
+	expect(result.deleted.lane_reports).toBe(0);
+	expect(f.database.work.laneReportGet(reportId)?.state).toBe("undeliverable");
 });
 
 test("#778: settles and validates force-retired attempt with operator_abandoned reason", async () => {

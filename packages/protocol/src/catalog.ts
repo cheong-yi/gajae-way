@@ -980,7 +980,12 @@ export interface WorkFirstmateCorrectionParams {
 
 /** Ordinary native start, mapped assignment, or correction; never a merged payload. */
 export type WorkStartParams =
-	| (WorkRunParams & { readonly firstmate?: never; readonly firstmateCorrection?: never })
+	| (WorkRunParams & {
+			/** Explicit accepted inbound message whose final answer this work owes. */
+			readonly requestId?: string;
+			readonly firstmate?: never;
+			readonly firstmateCorrection?: never;
+	  })
 	| (WorkFirstmateStartParams & { readonly [K in keyof WorkRunParams]?: never })
 	| ({
 			readonly firstmateCorrection: WorkFirstmateCorrectionParams;
@@ -992,6 +997,41 @@ export type WorkStartParams =
 			 */
 			readonly callerSessionId?: string;
 	  } & { readonly [K in Exclude<keyof WorkRunParams, "callerSessionId">]?: never });
+
+export interface RequesterAnswer {
+	readonly requestId: string;
+	readonly originKey: string;
+	readonly originRefJson: string;
+	readonly answerOriginKey: string;
+	/** Most recent work attempts linked to this request, bounded per record. */
+	readonly work: readonly { readonly jobId: string; readonly opRef: string }[];
+	readonly state: "open" | "delivered";
+	readonly createdAt: string;
+	readonly lastProgressAt: string;
+	readonly nextCheckAt: string;
+	readonly lastRecoveryAt: string | null;
+	readonly recoverySequence: number;
+	readonly blocker: string | null;
+	readonly nextAction: "await_work" | "retrieve_result_or_blocker" | "reconcile_delivery" | "restore_owner" | "none";
+	readonly deliveryId: string | null;
+	readonly deliveredAt: string | null;
+	/** Delivery confirmation is not human acknowledgement. */
+	readonly acknowledgedAt: string | null;
+}
+
+export interface WorkAnswersParams {
+	readonly action: "list" | "resolve";
+	/** Untrusted routing hint; authorization comes from the connection's authenticated session principal. */
+	readonly callerSessionId?: string;
+	readonly requestIds?: readonly string[];
+	readonly deliveryId?: string;
+	/** Concise coordinator-authored answer, atomically linked before delivery. Mutually exclusive with deliveryId. */
+	readonly text?: string;
+	readonly offset?: number;
+}
+export interface WorkAnswersResult {
+	readonly answers: readonly RequesterAnswer[];
+}
 
 export type WorkStartResult =
 	| {
@@ -2196,11 +2236,36 @@ export interface VerbCatalogV01 {
 	"work.start": { params: WorkStartParams; result: WorkStartResult };
 	"work.inspect": { params: WorkInspectParams; result: WorkInspectResult };
 	"work.approve": { params: WorkApproveParams; result: WorkApproveResult };
+	"work.answers": { params: WorkAnswersParams; result: WorkAnswersResult };
 	"work.queue.add": { params: WorkQueueAddParams; result: WorkQueueAddResult };
 	"work.queue.list": { params: WorkQueueListParams; result: WorkQueueListResult };
 	"work.queue.remove": { params: WorkQueueRemoveParams; result: WorkQueueRemoveResult };
 	"work.queue.limit": { params: WorkQueueLimitParams; result: WorkQueueLimitResult };
 	"work.status": { params: WorkStatusParams; result: WorkStatusResult };
+	"work.reports": {
+		params: {
+			name: string;
+			action?: "list" | "recover" | "resolve";
+			id?: string;
+			key?: string;
+			reason?: string;
+			evidence?: string;
+			callerSessionId?: string;
+			/** Operator-only credential for cross-owner inspection or disposition. */
+			operatorToken?: string;
+		};
+		result: {
+			reports: readonly {
+				id: string;
+				opRef: string;
+				at: string;
+				ageMs: number;
+				reason: string;
+				state: string;
+				actions: readonly string[];
+			}[];
+		};
+	};
 	"work.progress": { params: WorkProgressParams; result: WorkProgressResult };
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
@@ -2277,11 +2342,13 @@ export const VERBS_V01 = [
 	"work.start",
 	"work.inspect",
 	"work.approve",
+	"work.answers",
 	"work.queue.add",
 	"work.queue.list",
 	"work.queue.remove",
 	"work.queue.limit",
 	"work.status",
+	"work.reports",
 	"work.progress",
 	"work.steer",
 	"work.jobs",

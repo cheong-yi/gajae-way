@@ -151,6 +151,11 @@ import {
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
+import {
+	activeSessionPrincipalTokens,
+	type SessionPrincipal,
+	verifySessionPrincipalToken,
+} from "../orchestrator/session-principal";
 import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
 	deterministicHeldPostDeliveryId,
@@ -272,10 +277,13 @@ interface Connection {
 	/**
 	 * Chat platform the adapter declared on hello. Used to route ledger replays
 	 * to the adapter that can actually deliver them; undefined for untyped clients.
+	 * Delivery destination declared by this adapter, independently of owner metadata.
 	 */
 	adapterPlatform?: string;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
+	/** Authenticated conversation session identity from the hello session token, when valid. */
+	sessionPrincipal?: SessionPrincipal;
 	/**
 	 * Platform user ids the ADAPTER resolved as owners of its own application
 	 * (issue #862), recorded at negotiation together with the platform they
@@ -566,6 +574,7 @@ interface Runtime {
 	/** Canonical persona workspace shared by session binding and outbound file checks. */
 	readonly workspace: string;
 	readonly delivery: DeliveryService;
+	readonly outbox: Store["outbox"];
 	readonly persona: PersonaLoader;
 	readonly sessionPort: SessionPort;
 	readonly personaSessions: PersonaSessionManager;
@@ -607,6 +616,8 @@ interface Runtime {
 	readonly requests: Set<Promise<void>>;
 	/** Supervisor socket that owns each restart drain; disconnect cancels an uncommitted drain. */
 	readonly restartDrainOwners: Map<string, Connection>;
+	/** Connection that received each routed linked requester-answer delivery. */
+	readonly requesterAnswerDestinations: Map<string, Connection>;
 	/** Terminal reply deliveries remain a restart barrier after their actor settles. */
 	readonly restartTerminalDeliveryIds: Set<string>;
 	/** Read-only runtime-cycle projection (ops.cycle); owns no writes. */
@@ -966,6 +977,8 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			close(socket) {
 				runtime.work.detachWaiters(socket.data.connection);
 				if (!stopping) cancelRestartDrainsForConnection(runtime, socket.data.connection);
+				for (const [deliveryId, recipient] of runtime.requesterAnswerDestinations)
+					if (recipient === socket.data.connection) runtime.requesterAnswerDestinations.delete(deliveryId);
 				socket.data.writer.close();
 				runtime.connections.delete(socket.data.connection);
 			},
@@ -1225,10 +1238,14 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const connections = new Set<Connection>();
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
+	const requesterAnswerDestinations = new Map<string, Connection>();
 	const inbound = new Map<string, InboundContext>();
 	const secretGuard =
 		options.secretGuard ??
-		new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home));
+		new SecretGuard({
+			...secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home),
+			dynamicValues: () => activeSessionPrincipalTokens(options.database),
+		});
 	const delivery = new DeliveryService(options.database, (text) =>
 		redactContextText(secretGuard, text, "delivery_context"),
 	);
@@ -1663,6 +1680,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		stopping: false,
 		workspace,
 		delivery,
+		outbox: options.database.outbox,
 		persona: options.persona ?? new PersonaLoader(options.config.home),
 		sessionPort,
 		personaSessions,
@@ -1700,6 +1718,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		restartDrainOwners,
 		restartTerminalDeliveryIds,
 		threadOpens: new Map(),
+		requesterAnswerDestinations,
 		permissionPanels,
 		memoryOps: new Map(),
 		memoryOperationTasks: new Set(),
@@ -1907,9 +1926,11 @@ function confirmAndSettleMonitorDelivery(
 				repairPostContextInConfirm(store, tx, delivery, redactBody);
 				store.monitors.settleForTurn(tx, delivery.turnId, stage);
 			}
+			store.answers.reconcileConfirmed(tx);
 			return "already_terminal";
 		}
 		store.outbox.confirm(tx, deliveryId);
+		store.answers.reconcileConfirmed(tx);
 		recordConfirmedDeliveryRoots(store, tx, delivery, rootParams, redactBody);
 		const fileContext = fileDeliveryContext(delivery, redactBody);
 		if (fileContext) store.inbox.contextRecord(tx, fileContext);
@@ -1948,6 +1969,8 @@ async function handleFrame(
 				!hello.supportedVersions.every((version) => typeof version === "string")
 			)
 				throw new ProtocolError("malformed_frame", "hello requires supportedVersions string array");
+			if (hello.sessionToken !== undefined && typeof hello.sessionToken !== "string")
+				throw new ProtocolError("malformed_frame", "hello sessionToken must be a string");
 			const result = negotiate(hello);
 			if (!result.ok)
 				throw new ProtocolError(result.code, result.detail, {
@@ -1955,6 +1978,8 @@ async function handleFrame(
 					capabilities: result.capabilities,
 				});
 			connection.negotiated = true;
+			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
+			if (principal) connection.sessionPrincipal = principal;
 			const info = hello.clientInfo;
 			// An authenticated adapter may report the platform user ids it resolved
 			// as its own application's owners (issue #862). Kept per connection:
@@ -2008,7 +2033,11 @@ async function handleFrame(
 					continue;
 				// Refresh the ledger before writing: restart.prepare must treat this
 				// replayed reply as actively in flight until confirmed or ACK timeout.
-				if (payload.deliveryId) runtime.delivery.markInflight(payload.deliveryId);
+				if (payload.deliveryId) {
+					if (runtime.outbox.isRequesterAnswer(payload.deliveryId))
+						runtime.requesterAnswerDestinations.set(payload.deliveryId, connection);
+					runtime.delivery.markInflight(payload.deliveryId);
+				}
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
 			}
 			return;
@@ -2323,6 +2352,7 @@ async function handleRequest(
 			if (typeof id !== "string") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack.
 			const delivery = options.database.outbox.get(id);
+			assertRequesterAnswerDestination(runtime, connection, delivery, { allowReceipt: true });
 			const batchEvents = delivery ? options.database.monitors.eventsByBatch(delivery.turnId) : [];
 			const hasFailedMonitorEvent = batchEvents.some(
 				({ stage }) => stage === "failed" || stage === "failed_no_retry" || stage === "contract_unmet",
@@ -2387,6 +2417,7 @@ async function handleRequest(
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack (the
 			// adapter may be retrying a stale outcome).
 			const pendingDelivery = runtime.delivery.get(params.deliveryId);
+			assertRequesterAnswerDestination(runtime, connection, pendingDelivery, { allowReceipt: true });
 			const batchEvents = pendingDelivery ? options.database.monitors.eventsByBatch(pendingDelivery.turnId) : [];
 			const failOutcome = runtime.delivery.fail(params.deliveryId, params.ambiguous, params.reason);
 			if (failOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
@@ -2462,6 +2493,11 @@ async function handleRequest(
 			});
 			return;
 		}
+		case "work.answers": {
+			const result = runtime.work.answers(request.params, connection.sessionPrincipal);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.start": {
 			const params = request.params;
 			if (workObject(params) && Object.hasOwn(params, "firstmateCorrection")) {
@@ -2505,7 +2541,7 @@ async function handleRequest(
 				return;
 			}
 			if (!workObject(params)) invalidWorkWire("params");
-			const result = await runtime.work.start(params);
+			const result = await runtime.work.start(params, connection.sessionPrincipal);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -2562,10 +2598,15 @@ async function handleRequest(
 			}
 			const result =
 				request.verb === "work.run"
-					? await runtime.work.run(request.params, connection)
+					? await runtime.work.run(request.params, connection, undefined, connection.sessionPrincipal)
 					: request.verb === "work.status"
 						? await runtime.work.status(request.params)
 						: await runtime.work.steer(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.reports": {
+			const result = await runtime.work.reports(request.params, connection.sessionPrincipal);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -3607,7 +3648,11 @@ async function handleRequest(
 	}
 }
 function isInternalReportMessageId(messageId: string): boolean {
-	return messageId.startsWith("lane-report-") || messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX);
+	return (
+		messageId.startsWith("lane-report-") ||
+		messageId.startsWith("requester-answer/") ||
+		messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX)
+	);
 }
 
 function claimInboundWatches(
@@ -4964,7 +5009,7 @@ async function createInboundTurnLifecycle(
 			) !== deliveryId
 		)
 			return;
-		const payload = runtime.delivery.prepare(turnId, origin, text, undefined, deliveryId);
+		const payload = runtime.delivery.prepare(turnId, origin, text, undefined, deliveryId, true, key);
 		if (!payload) return;
 		deliveredParts.push(text);
 		assistantDeliveryStarted = true;
@@ -5563,6 +5608,7 @@ async function createInboundTurnLifecycle(
 				step.replyTo,
 				deliveryId,
 				source === "terminal" && step === local.at(-1),
+				key,
 			);
 			if (!payload) {
 				if (source === "terminal") {
@@ -6192,11 +6238,62 @@ export function spokenReply(parts: readonly string[], voiceTurn: boolean): strin
 		.join("\n\n");
 }
 
-/** Marks a prepared delivery in flight and fans it out to every negotiated adapter. */
+/** Linked answers enter flight only when handed to their destination adapter. */
 function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void {
+	if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
+		const recipient = [...runtime.connections].find(
+			(connection) =>
+				connection.negotiated &&
+				connection.adapterDeclared === true &&
+				connection.adapterPlatform === payload.origin.platform,
+		);
+		if (!recipient) return;
+		if (payload.deliveryId) runtime.requesterAnswerDestinations.set(payload.deliveryId, recipient);
+		runtime.delivery.markInflight(payload.deliveryId as string);
+		recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+		return;
+	}
 	runtime.delivery.markInflight(payload.deliveryId as string);
 	for (const recipient of runtime.connections)
 		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+}
+
+/**
+ * Linked requester answers settle only through the connection their delivery was routed to.
+ * After a destination disconnect, gateway restart, or a late link of an ordinary broadcast
+ * the in-memory routing map is gone; a receipt-only confirmation or failure may come back
+ * from the same authenticated logical adapter (the connection that declared the delivery
+ * origin's platform), without replaying it.
+ */
+function assertRequesterAnswerDestination(
+	runtime: Runtime,
+	connection: Connection,
+	delivery: { readonly deliveryId: string; readonly state: string; readonly originKey: string } | undefined,
+	options: { readonly allowReceipt?: boolean } = {},
+): void {
+	if (!delivery || delivery.state === "confirmed" || delivery.state === "expired") return;
+	if (!runtime.outbox.isRequesterAnswer(delivery.deliveryId)) return;
+	const destination = runtime.requesterAnswerDestinations.get(delivery.deliveryId);
+	if (destination !== undefined) {
+		if (destination === connection) return;
+		throw new ProtocolError("unauthorized", "requester answer delivery belongs to another destination");
+	}
+	if (options.allowReceipt === true && (delivery.state === "inflight" || delivery.state === "failed_ambiguous")) {
+		let platform: string | undefined;
+		try {
+			platform = parseOriginKey(delivery.originKey).platform;
+		} catch {
+			platform = undefined;
+		}
+		if (
+			platform !== undefined &&
+			connection.negotiated &&
+			connection.adapterDeclared === true &&
+			connection.adapterPlatform === platform
+		)
+			return;
+	}
+	throw new ProtocolError("unauthorized", "requester answer delivery belongs to another destination");
 }
 
 /**
@@ -6598,6 +6695,11 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// A conversation turn is the owner's line to the persona; it must not be
 		// spent waiting. Waits are backgrounded or handed to a lane that reports to its parent.
 		"## Staying responsive while you work",
+		...(isChatPlatform(origin.platform)
+			? [
+					'When delegating an explicit human request that requires a final answer, use `gajaeway work start <name> --request <msg:id from this conversation> ...`. Do not use --request for routine background work. The gateway retains that answer obligation independently of worker completion and inbox steers. Inspect `gajaeway work answers list --json`. Recover the existing result or a concise blocker; never paste raw worker output. Send the final response with `gajaeway work answers resolve --text "<concise answer or blocker>" <request-id>...`: it atomically links the delivery and can explicitly answer multiple requests in this conversation. Then do not repeat the same answer in your terminal reply. For an answer already sent, use `resolve --delivery <verified delivery-id> <request-id>...` instead. Delivery confirmation, not a steering acknowledgement or unrelated reply, closes the obligation. Ambiguous delivery must be reconciled, not resent.',
+				]
+			: []),
 		"FirstMate panes are gateway-created child threads with durable task and owning-persona provenance, not ordinary session bindings. Only that owning persona may POST, WAKE or WATCH its recorded pane. Each pane is that task's secondmate: its own ordinary persona session, scoped to that one task and worktree. The secondmate starts the lane with one ordinary `gajaeway work start NAME --cwd WORKTREE \"<mandate text>\"`, then steers an open attempt, inspects and reports on it, sends same-task corrections into it, and relays a changed ask to you as a wake. FirstMate routes work to the secondmate and never reaches past it into the lane. A pane message never approves an outcome or silently resumes a dead lane. Approval, `work approve`, `work start --firstmate` and `work retire --firstmate` stay with FirstMate, under their existing exact task/session/epoch requirements; the secondmate never approves. Running transcript stays in the pane; the lane's parent is the secondmate, which receives one gateway-authored state-and-pointers outcome per terminal event, and preserving release waits for that specific outcome's confirmed delivery. You get a copy of each of those outcomes in your own thread, so a finished lane reaches you without a wake. You open the next gate yourself: review, then install, then production. A secondmate may run a checklist of steps inside one gate but never crosses into the next gate. When you are FirstMate and a follow-up arrives on the same task, relay the review finding or owner addition to the secondmate with [WAKE:lane:<name>], where <name> is the lane name; the gateway resolves the pane, so never copy a thread id. Do not submit the correction yourself. The secondmate sends `gajaeway work start --firstmate-correction` into the same lane once that lane is settled. It resumes the lane's session in place, or binds a fresh session for the same lane when that session is gone. Corrections always go to the same lane; only unrelated work starts a new lane name, and it goes to a new secondmate.",
 		"Explicit trusted-local outcome decisions use `gajaeway work approve --firstmate APPROVAL_JSON_FILE`: provide the exact WorkApproveParams identity, owner/message/thread/mandate, scope, decision and inspected evidence including reasons. Complete or partial evidence can be accepted with its exact limits; unavailable evidence permits acknowledgement only, never outcome approval. Native success alone is not approval. A recorded receipt neither releases the session nor grants publication or deletion authority. Scoped FirstMate release is not available through this approval command.",
 		"Trusted local FirstMate submission: `gajaeway work start --firstmate ASSIGNMENT_JSON_FILE` transports an explicit immutable owner/message/thread/mandate and registered worktree assignment; it does not infer authority or map chat automatically. It records the assignment and opens that task's secondmate pane; it creates no lane and no session. The secondmate's ordinary `gajaeway work start NAME --cwd WORKTREE \"<mandate text>\"` creates the lane, with the secondmate as its parent, and only then does the name/taskId/opRef association exist. Use `gajaeway work inspect NAME --task TASK_ID --op OP_REF [--native]` for exact evidence, not latest status. Preserve complete/partial/unavailable labels, provenance and reasons; lifecycle is separate and execution is not evaluated. Native reads are opt-in and best-effort, with no original-output guarantee above 16KiB or after release. Ordinary `work status` is a lane observation, not exact result inspection; `work steer` does not correct mapped tasks. The secondmate's trusted-local correction uses `gajaeway work start --firstmate-correction CORRECTION_JSON_FILE` with name, taskId, ownerId, a new messageId, the same thread, mandateId, the exact latest completed priorOpRef, and text within the unchanged mandate. It preserves the task/worktree/session and appends an independent attempt; a result or native done state is not owner approval. Exact duplicates return the original accepted correction or hold unproven acceptance without replay. Never bypass a hold with a new message, invent correction authority, or treat correction as approval, publication or closeout.",

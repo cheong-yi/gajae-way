@@ -135,6 +135,15 @@ export class BindingsGroup {
 			: undefined;
 	}
 
+	/** Current bound session identities whose launch credential is still valid. */
+	sessionPrincipalBindings(): Array<{ readonly originKey: string; readonly epoch: number }> {
+		return (
+			this.#db
+				.prepare("SELECT origin_key, epoch FROM sessions WHERE gjc_session_id <> '' ORDER BY origin_key")
+				.all() as Array<{ origin_key: string; epoch: number }>
+		).map((row) => ({ originKey: row.origin_key, epoch: row.epoch }));
+	}
+
 	getOriginByKey(originKey: string): Record<string, unknown> | undefined {
 		const row = this.#db.prepare("SELECT origin_ref_json FROM sessions WHERE origin_key = ?").get(originKey) as {
 			origin_ref_json: string | null;
@@ -615,6 +624,14 @@ export class BindingsGroup {
 			.run(tx, "work", jobId, "recovery-auto-quarantine");
 	}
 
+	quarantineUnprovenLaneReport(tx: WriteTx, messageId: string): void {
+		this.#db
+			.prepare(
+				"INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES (?, ?, ?) ON CONFLICT(kind, subject_id) DO NOTHING",
+			)
+			.run(tx, "inbound", messageId, "lane-report-source-reconcile");
+	}
+
 	hasCutoverTarget(authority: BrokerAuthority): boolean {
 		return (
 			this.#db
@@ -659,6 +676,9 @@ export class BindingsGroup {
 		if (typeof input.evidence !== "string" || !input.evidence.trim()) throw new Error("cutover evidence is required");
 		if (input.disposition !== undefined && input.disposition !== "quarantine")
 			throw new Error("invalid cutover disposition");
+		// Quarantining the originating inbound or lane would prevent subsequent answer correlation.
+		if (this.#db.prepare("SELECT 1 FROM requester_answers WHERE state = 'open' LIMIT 1").get())
+			throw new Error("resolve open requester answers under the current authority before cutover");
 
 		// Queue identities share the work quarantine but never the lanejob- namespace.
 		const pendingQueue = this.#db

@@ -73,10 +73,37 @@ export function stripGitNewline(text: string): string {
 	return text.replace(/\r?\n$/u, "");
 }
 
-/** The git subcommand, past any leading `-C <dir>` / `-c <key=value>` globals. */
+const GIT_SCHEME_URL = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const WINDOWS_DRIVE_PATH = /^[A-Za-z]:/;
+const GIT_SCP_LIKE_URL = /^(?:[^/@:\s]+@)?[^/:\\\s]+:.+/;
+
+/** True for scp-like remotes, including supported `host:path` without a username. */
+export function isScpLikeGitUrl(value: string): boolean {
+	return !WINDOWS_DRIVE_PATH.test(value) && !GIT_SCHEME_URL.test(value) && GIT_SCP_LIKE_URL.test(value);
+}
+
+/** True for transport URLs and scp-like remotes, excluding Windows drive paths. */
+export function isGitRemoteUrl(value: string): boolean {
+	if (WINDOWS_DRIVE_PATH.test(value)) return false;
+	return GIT_SCHEME_URL.test(value) || GIT_SCP_LIKE_URL.test(value);
+}
+
+/** The git subcommand, past any leading global options. */
 function subcommand(args: readonly string[]): string {
 	let index = 0;
-	while (args[index] === "-C" || args[index] === "-c") index += 2;
+	while (index < args.length) {
+		const arg = args[index];
+		if (arg === undefined) break;
+		if (arg === "-C" || arg === "-c" || arg === "--git-dir" || arg === "--work-tree") {
+			index += 2;
+			continue;
+		}
+		if (arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) {
+			index++;
+			continue;
+		}
+		break;
+	}
 	return args[index] ?? "git";
 }
 

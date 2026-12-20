@@ -19,6 +19,7 @@ import type {
 	OpsSloResult,
 	SessionListParams,
 	SessionListResult,
+	WorkAnswersResult,
 	WorkApproveParams,
 	WorkApproveResult,
 	WorkDirectiveResult,
@@ -57,7 +58,6 @@ import {
 } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
-
 import type { GjcInstallRunner } from "./gjc-install";
 import {
 	columnNames,
@@ -91,6 +91,7 @@ import {
 } from "./services";
 import { type RunSetupOptions, runSetup } from "./setup";
 import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type UpdateDeps } from "./update";
+import { parseWorkAnswersArgs } from "./work-answers";
 
 /**
  * Replaces C0 control characters (0x00–0x1f) and DEL (0x7f) with a space.
@@ -119,9 +120,18 @@ function stripControlCharacters(value: string): string {
 
 async function connectGatewaySocket(
 	path: string,
-	options: { readonly requestTimeoutMs?: number; readonly negotiationTimeoutMs?: number } = {},
+	options: {
+		readonly requestTimeoutMs?: number;
+		readonly negotiationTimeoutMs?: number;
+		readonly requiredCapabilities?: readonly string[];
+	} = {},
 ): Promise<GajaewayClient> {
-	return GajaewayClient.connectSocketWithBackoff(path, { ...options, deadlineMs: 30_000 });
+	const sessionToken = process.env.GAJAEWAY_SESSION_TOKEN?.trim();
+	return GajaewayClient.connectSocketWithBackoff(path, {
+		...options,
+		...(sessionToken ? { sessionToken } : {}),
+		deadlineMs: 30_000,
+	});
 }
 
 function successorRefusalMessage(error: unknown): string | undefined {
@@ -1516,7 +1526,57 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					break;
 				}
 				const usage =
-					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--prewalk|--no-prewalk (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|start --firstmate ASSIGNMENT_JSON_FILE|start --firstmate-correction CORRECTION_JSON_FILE|approve --firstmate APPROVAL_JSON_FILE|inspect NAME --task TASK_ID --op OP_REF [--native]|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name> [--force]|retire --all-dead|retire --firstmate CLOSEOUT_JSON_FILE|dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]|jobs|directive add "<text>"|directive list|directive remove <id>|queue add|list|remove|limit';
+					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--prewalk|--no-prewalk (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|start --firstmate ASSIGNMENT_JSON_FILE|start --firstmate-correction CORRECTION_JSON_FILE|approve --firstmate APPROVAL_JSON_FILE|inspect NAME --task TASK_ID --op OP_REF [--native]|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name> [--force]|retire --all-dead|retire --firstmate CLOSEOUT_JSON_FILE|dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>|queue add|list|remove|limit';
+				if (command === "answers") {
+					const { params, json } = parseWorkAnswersArgs(args, process.env.GJC_SESSION_ID?.trim());
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const result = await client.request<WorkAnswersResult>("work.answers", params);
+						if (json) console.log(JSON.stringify(result));
+						else
+							for (const answer of result.answers)
+								console.log(
+									`${answer.requestId} ${answer.state} created=${answer.createdAt} progress=${answer.lastProgressAt} next=${answer.nextAction}@${answer.nextCheckAt} recovery=${answer.lastRecoveryAt ?? "-"} blocker=${answer.blocker ?? "-"} delivery=${answer.deliveryId ?? "-"} acknowledged=${answer.acknowledgedAt ?? "-"}`,
+								);
+					} finally {
+						await client.close();
+					}
+					break;
+				}
+				if (command === "reports") {
+					const [name, action = "list", id, key, reason, evidence] = args;
+					if (
+						!name ||
+						!["list", "recover", "resolve"].includes(action) ||
+						args.length > 6 ||
+						(action === "list" ? args.length > 2 : !id) ||
+						(action === "recover" && args.length !== 3) ||
+						(action === "resolve" && (!key || !reason || !evidence))
+					)
+						throw new Error(
+							'usage: gajaeway work reports <name> [list|recover <id>|resolve <id> <key> "<reason>" "<evidence>"]',
+						);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+						const operatorToken = process.env.GAJAEWAY_PROGRESS_TOKEN?.trim();
+						console.log(
+							JSON.stringify(
+								await client.request("work.reports", {
+									name,
+									action,
+									...(id ? { id } : {}),
+									...(key ? { key, reason, evidence } : {}),
+									...(callerSessionId ? { callerSessionId } : {}),
+									...(operatorToken ? { operatorToken } : {}),
+								}),
+							),
+						);
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				if (command === "dispose") {
 					const [name, ...flags] = args;
 					const values: Record<string, string> = {};
@@ -1785,9 +1845,16 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					} else if (args.length !== 0) {
 						jobsPage = parseWorkJobsArgs(args, usage);
 					}
-					const client = await connectGatewaySocket(parsed.socket);
+					const client = await connectGatewaySocket(
+						parsed.socket,
+						command === "retire" ? { requiredCapabilities: ["work.retire.preserve"] } : {},
+					);
 					try {
 						if (command === "retire") {
+							if (!client.negotiatedCapabilities.includes("work.retire.preserve"))
+								throw new Error(
+									"gateway does not support safe work retirement (missing capability work.retire.preserve); restart it on a newer build first",
+								);
 							const result = await client.request<WorkRetireResult>("work.retire", {
 								...(name !== undefined ? { name } : {}),
 								...(force ? { force } : {}),
@@ -1852,6 +1919,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				let model: string | { preset: string } | undefined;
 				let prewalk: boolean | undefined;
 				let sourceName: string | undefined;
+				let requestId: string | undefined;
 				let sourceOpRef: string | undefined;
 				let sourceSessionId: string | undefined;
 				let acknowledgeUnresolved = false;
@@ -1874,6 +1942,16 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							if (model !== undefined) throw new Error(`${usage}\n--model and --preset are mutually exclusive`);
 							model = arg === "--preset" ? { preset: value } : value;
 						}
+					} else if (arg === "--request") {
+						const value = args[++i];
+						if (command !== "start" || requestId !== undefined || !value?.trim() || value.startsWith("--"))
+							throw new Error(usage);
+						requestId = value;
+					} else if (arg === "--request") {
+						const value = args[++i];
+						if (command !== "start" || requestId !== undefined || !value?.trim() || value.startsWith("--"))
+							throw new Error(usage);
+						requestId = value;
 					} else if (arg === "--successor-of" || arg === "--source-op" || arg === "--source-session") {
 						const value = args[++i];
 						if (!value?.trim() || value.startsWith("--")) throw new Error(usage);
@@ -1941,7 +2019,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				});
 				try {
 					const callerSessionId = process.env.GJC_SESSION_ID?.trim();
-					const params: WorkRunParams = {
+					const params: WorkStartParams = {
 						name,
 						text,
 						...(cwd ? { cwd } : {}),
@@ -1950,6 +2028,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						...(resume ? { resume: true } : {}),
 						...(successorOf === undefined ? {} : { successorOf }),
 						...(prewalk === undefined ? {} : { prewalk }),
+						...(requestId === undefined ? {} : { requestId }),
 						...(model === undefined ? {} : { model }),
 						...(callerSessionId ? { callerSessionId } : {}),
 					};

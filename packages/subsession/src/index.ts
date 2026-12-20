@@ -56,6 +56,7 @@ export {
 	recordChecksRetry,
 	recordCompletionResteer,
 	reopenCompletedJob,
+	retainedReportReason,
 	retireHeldJob,
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,

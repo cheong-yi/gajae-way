@@ -76,6 +76,7 @@ export class DeliveryService {
 		replyToMessageId?: string,
 		deliveryId: string = crypto.randomUUID(),
 		final = true,
+		coordinatorOriginKey?: string,
 	): ChatMessagePayload | undefined {
 		const payload = buildDeliveryPayload(
 			turnId,
@@ -93,6 +94,7 @@ export class DeliveryService {
 					deliveryId,
 					turnId,
 					originKey: originKey(origin),
+					coordinatorOriginKey,
 					payloadJson: JSON.stringify(payload),
 				}),
 			)

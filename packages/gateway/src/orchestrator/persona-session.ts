@@ -185,6 +185,9 @@ const MAX_PRESET_FAILURE_ATTEMPTS = 3;
 
 class SendTurnNoLongerBoundError extends Error {}
 
+/** The steer row or its source lane was fenced before the transport write. */
+class SteerEffectFencedError extends Error {}
+
 /** The pre-send compaction may still be running on the host; the send must wait for evidence it is over. */
 class CompactionUnresolvedError extends Error {
 	constructor(
@@ -3485,6 +3488,7 @@ class OriginActor {
 
 	async recover(): Promise<void> {
 		this.#recoveryScanned = true;
+		this.#manager.database.reconcileLaneReportSources();
 		await this.#replayPendingAutonomousCompletion();
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
@@ -4874,6 +4878,19 @@ class OriginActor {
 		// Outside the bind retry: the stored binding's liveness probe throws only
 		// on lost broker authority, which fails closed as on the attach-failure probe.
 		const stored = await this.#reuseStoredBinding(epoch);
+		if (stored) {
+			try {
+				await this.#requireSessionPrincipal(stored);
+			} catch (error) {
+				if (error instanceof BrokerAuthorityError) throw error;
+				try {
+					await this.#noteBindFailure(trigger, epoch, error);
+				} finally {
+					this.#manager.releaseHostAdmission(this);
+				}
+				return;
+			}
+		}
 		try {
 			binding = stored ?? (await this.#bindSession(epoch));
 			this.#clearBindWedgeProbe();
@@ -5209,7 +5226,7 @@ class OriginActor {
 					// The exact frame is already validated; persist intent and context before it can land.
 					if (
 						!this.#manager.database.transaction((tx) =>
-							this.#manager.database.inbox.markSendAttempted(tx, opRef, [...(lifecycle.contextMessageIds ?? [])]),
+							this.#manager.database.markSendAttempted(tx, opRef, [...(lifecycle.contextMessageIds ?? [])]),
 						)
 					)
 						throw new SendTurnNoLongerBoundError();
@@ -5388,9 +5405,11 @@ class OriginActor {
 					repo: this.#manager.repo,
 					text: laneSteerText(held),
 					clientRef,
+					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, opRef) } : {}),
 				});
 				await this.#finalizeSteerAcceptance(held, epoch, opRef, undefined);
 			} catch (error) {
+				if (error instanceof SteerEffectFencedError) continue;
 				if (isDefinitiveSteerRejection(error))
 					this.#manager.database.transaction((tx) =>
 						this.#manager.database.inbox.steerRefused(tx, held.message_id, opRef),
@@ -5696,6 +5715,19 @@ class OriginActor {
 	 * stop: the outcome is still unknown (row held, durably attributed to this
 	 * turn) or the session refused and is being recovered.
 	 */
+	#steerBeforeWrite(row: InboundMessageRow, opRef: string): () => void {
+		return () => {
+			const allowed = this.#manager.database.transaction((tx) =>
+				this.#manager.database.markSteerSendAttempted(tx, {
+					messageId: row.message_id,
+					originKey: this.originKey,
+					opRef,
+				}),
+			);
+			if (!allowed) throw new SteerEffectFencedError();
+		};
+	}
+
 	async #steerRow(current: BoundTurn, row: InboundMessageRow): Promise<boolean> {
 		// turn.steer is text-only; uncertain persisted image data stays queued as well.
 		if (hasPersistedImages(row.images_json)) return false;
@@ -5729,6 +5761,25 @@ class OriginActor {
 			return true;
 		}
 		{
+			try {
+				await this.#requireSessionPrincipal({
+					sessionId: current.sessionId,
+					originKey: this.originKey,
+					epoch: current.epoch,
+					repo: this.#manager.repo,
+				});
+			} catch (error) {
+				if (error instanceof BrokerAuthorityError) throw error;
+				const key = `${current.turn.opRef}:steer_principal`;
+				if (!this.#loggedRecoveryHolds.has(key)) {
+					this.#loggedRecoveryHolds.add(key);
+					this.#manager.log(
+						`steer_principal_hold origin=${this.originKey} session=${current.sessionId} opRef=${current.turn.opRef} detail=${safeDiagnostic(error)}`,
+						"warn",
+					);
+				}
+				return false;
+			}
 			assertControlAllowed("turn.steer", { operatorApproval: true });
 			const clientRef = steerClientRef(this.#manager.instanceId, this.originKey, current.epoch, row.message_id);
 			// Durable BEFORE the first attempt: from here the row belongs to this
@@ -5747,6 +5798,7 @@ class OriginActor {
 				repo: this.#manager.repo,
 				text: laneSteerText(row, current.lifecycle),
 				clientRef,
+				...(row.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(row, current.turn.opRef) } : {}),
 				...(current.tail ? { relay: current.tail } : {}),
 			};
 			let outcome: "accepted" | "refused" | "ambiguous" = "accepted";
@@ -5765,6 +5817,13 @@ class OriginActor {
 					outcome = "accepted";
 					break;
 				} catch (error) {
+					if (error instanceof SteerEffectFencedError) {
+						this.#manager.log(
+							`steer_fenced origin=${this.originKey} message=${row.message_id} opRef=${current.turn.opRef} reason=pre_write_fence`,
+							"warn",
+						);
+						return false;
+					}
 					failure = error;
 					if (isDefinitiveSteerRejection(error)) {
 						outcome = "refused";
@@ -5805,7 +5864,24 @@ class OriginActor {
 	}
 
 	async #ensureSession(epoch: number): Promise<SessionBinding> {
-		return (await this.#reuseStoredBinding(epoch)) ?? (await this.#bindSession(epoch));
+		const stored = await this.#reuseStoredBinding(epoch);
+		if (stored) {
+			await this.#requireSessionPrincipal(stored);
+			return stored;
+		}
+		return await this.#bindSession(epoch);
+	}
+
+	/** A stored binding is dispatched only after its host carries the session principal credential. */
+	async #requireSessionPrincipal(binding: SessionBinding): Promise<void> {
+		const ensure = this.#manager.port.ensureSessionPrincipal;
+		if (!ensure) return;
+		await ensure.call(this.#manager.port, {
+			sessionId: binding.sessionId,
+			repo: this.#manager.repo,
+			originKey: this.originKey,
+			epoch: binding.epoch,
+		});
 	}
 
 	/** The stored binding when its session is live or was resumed; undefined when a bind must replace it. */
@@ -7991,9 +8067,11 @@ class OriginActor {
 					repo: this.#manager.repo,
 					text: laneSteerText(held, bound.lifecycle),
 					clientRef,
+					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, bound.turn.opRef) } : {}),
 				});
 				await this.#finalizeSteerAcceptance(held, bound.epoch, bound.turn.opRef, bound);
 			} catch (error) {
+				if (error instanceof SteerEffectFencedError) continue;
 				if (isDefinitiveSteerRejection(error)) {
 					// Never reached the turn: an ordinary pending message for the next one.
 					this.#manager.database.transaction((tx) =>

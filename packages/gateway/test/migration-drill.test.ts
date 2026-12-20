@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createLaneJobRecord, LANE_JOB_SCHEMA_VERSION, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { runRestore } from "../src/ops/restore";
 import { FORK_LATEST_SCHEMA_VERSION, LATEST_SCHEMA_VERSION, Store } from "../src/store";
@@ -766,7 +767,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 test("FirstMate is one fork migration at schema 1001 after upstream's steps", async () => {
 	const source = await Bun.file(new URL("../src/store/migrations.ts", import.meta.url)).text();
 	const forkSource = await Bun.file(new URL("../src/store/fork-migrations.ts", import.meta.url)).text();
-	expect(LATEST_SCHEMA_VERSION).toBe(56);
+	expect(LATEST_SCHEMA_VERSION).toBe(63);
 	expect(FORK_LATEST_SCHEMA_VERSION).toBe(1006);
 	expect(source).not.toContain("firstmate_");
 	for (const table of [
@@ -1055,6 +1056,91 @@ test("fork schema 1005 heals a database that recorded the fork's old schema 44 a
 	}
 });
 
+test("migration 45 promotes legacy undeliverable reports and no_target holds before retention sweep", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-retained-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const name = "legacy";
+		const jobId = `lanejob-${Buffer.from(name, "utf8").toString("hex")}`;
+		const holdId = `lane-report-${"e".repeat(64)}`;
+		const reportId = `lane-report-${"d".repeat(64)}`;
+		const hold = {
+			id: holdId,
+			sequence: 1,
+			opRef: null,
+			at: "2026-01-01T00:00:00.000Z",
+			state: "awaiting_operator" as const,
+			reason: "execution end unproven",
+			body: "PRIVATE legacy hold",
+			owner: { kind: "lane" as const, name: "parent", rootOriginKey: null },
+			execution: "unproven" as const,
+			observationActive: false,
+			nextAction: "do not replay",
+			routing: "no_target" as const,
+			routingFailure: "owner_unavailable" as const,
+		};
+		const record = createLaneJobRecord({
+			jobId,
+			branch: "work/legacy",
+			worktreePath: "/tmp/legacy",
+			now: () => new Date("2026-01-01T00:00:00.000Z"),
+		});
+		const legacyJob = { ...record, schemaVersion: 4, state: "awaiting_operator" as const, holdEvents: [hold] };
+		initial.transaction((tx) =>
+			initial.work.putLaneJob(tx, {
+				...legacyJob,
+				laneKey: `work-${name}`,
+				json: JSON.stringify(legacyJob),
+			}),
+		);
+		initial.close();
+
+		const raw = new Database(path);
+		raw
+			.query(
+				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, 'parent', ?, 'gw-lanejob-01hq00000000', 'PRIVATE legacy report', NULL, 'undeliverable', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
+			)
+			.run(reportId, name, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 45");
+		raw.close();
+
+		const migrated = await Store.open(path);
+		try {
+			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			const jobJson = migrated.work.laneJobJson(jobId);
+			if (jobJson === undefined) throw new Error("legacy job missing");
+			const job = parseLaneJobRecord(jobJson);
+			expect(job.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
+			expect(job.retainedReports).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						id: holdId,
+						owner: hold.owner,
+						reason: "unavailable_root",
+						state: "retained",
+					}),
+					expect.objectContaining({
+						id: reportId,
+						body: "PRIVATE legacy report",
+						reason: "unavailable_root",
+						state: "retained",
+					}),
+				]),
+			);
+			migrated.sweep(new Date(), 100);
+			expect(migrated.work.laneReportGet(reportId)).toBeUndefined();
+			const sweptJson = migrated.work.laneJobJson(jobId);
+			if (sweptJson === undefined) throw new Error("legacy job missing after sweep");
+			expect(parseLaneJobRecord(sweptJson).retainedReports).toHaveLength(2);
+		} finally {
+			migrated.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a database that recorded fork schema 1001 without the FirstMate tables gets them created once", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-firstmate-gap-"));
 	const path = join(directory, "gateway.db");
@@ -1232,7 +1318,7 @@ test("fork schema 1006 heals missing change-only monitor objects and stays idemp
 	}
 });
 
-test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and runs upstream 47-56 with fork 1006", async () => {
+test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and runs upstream 47-63 with fork 1006", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-legacy-relabel-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1261,7 +1347,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 			.all();
 		const upstreamRows = after
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version BETWEEN 47 AND 54 ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version BETWEEN 47 AND 63 ORDER BY version",
 			)
 			.all()
 			.map((row) => row.version);
@@ -1292,7 +1378,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 				applied_at: timestamps.get(47 + index)!,
 			});
 		expect(forkRows[6]?.version).toBe(1006);
-		expect(upstreamRows).toEqual([47, 48, 49, 50, 51, 52, 53, 54]);
+		expect(upstreamRows).toEqual([47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 62, 63]);
 		expect(duplicates?.count).toBe(0);
 		for (const table of ["monitor_delivered_facts", "monitor_fact_reservations", "monitor_delivery_facts"])
 			expect(tables.has(table)).toBe(true);
@@ -1313,7 +1399,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 	}
 });
 
-test("a fresh database records upstream 1-56, base 1000 and fork 1001-1006 exactly once", async () => {
+test("a fresh database records upstream 1-63 (except 58 and 61), base 1000 and fork 1001-1006 exactly once", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-fresh-fork-range-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1323,7 +1409,7 @@ test("a fresh database records upstream 1-56, base 1000 and fork 1001-1006 exact
 		fresh.close();
 		const rows = schemaMigrationSnapshot(path);
 		expect(rows.map((row) => row.version)).toEqual([
-			...Array.from({ length: 56 }, (_, index) => index + 1),
+			...Array.from({ length: 63 }, (_, index) => index + 1).filter((version) => version !== 58 && version !== 61),
 			1000,
 			1001,
 			1002,
@@ -1399,7 +1485,124 @@ test("a crash after the legacy relabel and before upstream 47 resumes without re
 	}
 });
 
-test("migrations 46, 47, and 56 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+test("migration 63 promotes schema-62 legacy reports with validated owners and fences rollback", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-63-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const name = "legacy63";
+		const jobId = `lanejob-${Buffer.from(name, "utf8").toString("hex")}`;
+		const existingId = `lane-report-${"a".repeat(64)}`;
+		const legacyId = `lane-report-${"b".repeat(64)}`;
+		const invalidId = `lane-report-${"c".repeat(64)}`;
+		const at = "2026-01-01T00:00:00.000Z";
+		const owner = { kind: "persona" as const, originKey: "discord/dm/legacy63/peer=owner" };
+		const record = createLaneJobRecord({
+			jobId,
+			branch: "work/legacy63",
+			worktreePath: "/tmp/legacy63",
+			now: () => new Date(at),
+		});
+		const job = {
+			...record,
+			state: "awaiting_operator" as const,
+			retainedReports: [
+				{
+					id: existingId,
+					opRef: `hold-${"1".repeat(64)}`,
+					at,
+					body: "PRIVATE existing retained",
+					owner: null,
+					reason: "missing_parent" as const,
+					state: "retained" as const,
+				},
+			],
+		};
+		initial.transaction((tx) => {
+			initial.work.putLaneJob(tx, {
+				...job,
+				laneKey: `work-${name}`,
+				json: JSON.stringify(job),
+			});
+			for (const [id, index, body, rowOwner] of [
+				[existingId, "1", "row existing body", owner],
+				[legacyId, "2", "PRIVATE legacy63", owner],
+				[invalidId, "3", "PRIVATE invalid owner", null],
+			] as const) {
+				initial.work.laneReportInsert(
+					tx,
+					{
+						reportId: id,
+						parentName: "parent",
+						childName: name,
+						childOpRef: `hold-${index.repeat(64)}`,
+						sourceOpRef: `hold-${index.repeat(64)}`,
+						body,
+						root: null,
+						...(rowOwner ? { owner: rowOwner } : {}),
+					},
+					at,
+				);
+				initial.work.laneReportUndeliverable(tx, id);
+			}
+		});
+		initial.close();
+
+		const raw = new Database(path);
+		raw
+			.query("UPDATE lane_reports SET owner_json = ? WHERE report_id = ?")
+			.run(JSON.stringify({ kind: "persona" }), invalidId);
+		raw.query("UPDATE lane_reports SET created_at = ?, updated_at = ?").run(at, at);
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 63 AND version < 1000");
+		expect(raw.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 62 });
+		raw.close();
+
+		const migrated = await Store.open(path);
+		try {
+			expect(migrated.schemaVersion).toBe(63);
+			expect(LATEST_SCHEMA_VERSION).toBe(63);
+			const persistedJson = migrated.work.laneJobJson(jobId);
+			if (persistedJson === undefined) throw new Error("migrated job missing");
+			const persisted = parseLaneJobRecord(persistedJson);
+			expect(persisted.retainedReports).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ id: existingId, owner, body: "PRIVATE existing retained" }),
+					expect.objectContaining({ id: legacyId, owner, body: "PRIVATE legacy63", state: "retained" }),
+					expect.objectContaining({ id: invalidId, owner: null, body: "PRIVATE invalid owner" }),
+				]),
+			);
+			expect(persisted.retainedReports).toHaveLength(3);
+			migrated.sweep(new Date(), 100);
+			expect(migrated.work.laneReportGet(existingId)).toBeUndefined();
+			expect(migrated.work.laneReportGet(legacyId)).toBeUndefined();
+			expect(migrated.work.laneReportGet(invalidId)).toBeUndefined();
+			const sweptJson = migrated.work.laneJobJson(jobId);
+			if (sweptJson === undefined) throw new Error("migrated job missing after sweep");
+			expect(parseLaneJobRecord(sweptJson).retainedReports).toHaveLength(3);
+		} finally {
+			migrated.close();
+		}
+		const reopened = await Store.open(path);
+		try {
+			expect(reopened.schemaVersion).toBe(63);
+			const reopenedJson = reopened.work.laneJobJson(jobId);
+			if (reopenedJson === undefined) throw new Error("reopened job missing");
+			expect(parseLaneJobRecord(reopenedJson).retainedReports).toHaveLength(3);
+		} finally {
+			reopened.close();
+		}
+		const persisted = new Database(path, { readonly: true });
+		try {
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 63 });
+		} finally {
+			persisted.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("migrations 46, 47, 56, and 58 are idempotent when a partially upgraded database already has their columns and index (PR #781, #946)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1460,11 +1663,18 @@ test("migrations 46, 47, and 56 are idempotent when a partially upgraded databas
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 62) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }]);
+		expect(recorded).toEqual([
+			{ version: 46 },
+			{ version: 47 },
+			{ version: 55 },
+			{ version: 56 },
+			{ version: 57 },
+			{ version: 62 },
+		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -1685,11 +1895,40 @@ test("a publication-only schema-47 database upgrades through the merged change-o
 	}
 });
 
-test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006 with the fresh schema shape and preserves rows", async () => {
+test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 63/1006 with the fresh schema shape and preserves rows", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-schema48-to-56-"));
 	const freshPath = join(directory, "fresh.db");
 	const oldPath = join(directory, "old.db");
 	const schemaShape = (path: string) => {
+		const canonicalSql = (sql: string | null): string | null => {
+			if (sql === null) return null;
+			const normalized = sql.replace(/\s+/g, " ").trim().replace(/;$/, "");
+			if (!normalized.startsWith("CREATE TABLE ")) return normalized;
+			const open = normalized.indexOf("(");
+			const close = normalized.lastIndexOf(")");
+			if (open < 0 || close < open) return normalized;
+			const parts: string[] = [];
+			let start = open + 1;
+			let depth = 0;
+			let quote: string | undefined;
+			for (let index = open + 1; index < close; index++) {
+				const character = normalized[index]!;
+				if (quote !== undefined) {
+					if (character === quote) {
+						if (normalized[index + 1] === quote) index++;
+						else quote = undefined;
+					}
+				} else if (character === "'" || character === '"' || character === "`") quote = character;
+				else if (character === "(") depth++;
+				else if (character === ")") depth--;
+				else if (character === "," && depth === 0) {
+					parts.push(normalized.slice(start, index).trim());
+					start = index + 1;
+				}
+			}
+			parts.push(normalized.slice(start, close).trim());
+			return `${normalized.slice(0, open + 1)}${parts.sort().join(", ")}${normalized.slice(close)}`;
+		};
 		const raw = new Database(path, { readonly: true });
 		try {
 			const objects = raw
@@ -1699,8 +1938,8 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006
 				.all()
 				.map((object) => ({
 					...object,
-					// Older migration bodies differ only in SQL whitespace and trailing semicolons.
-					sql: object.sql?.replace(/\s+/g, " ").trim().replace(/;$/, "") ?? null,
+					// Older migration bodies differ only in SQL whitespace, trailing semicolons and column order.
+					sql: canonicalSql(object.sql),
 				}));
 			const tables = raw
 				.query<{ name: string }, []>(
@@ -1712,10 +1951,12 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006
 				tables.map((table) => [
 					table,
 					raw
-						.query<{ name: string; type: string; notnull: number; dflt_value: string | null; pk: number }, []>(
+						.query<{ cid: number; name: string; type: string; notnull: number; dflt_value: string | null; pk: number }, []>(
 							`PRAGMA table_info(${table})`,
 						)
-						.all(),
+						.all()
+						.sort((left, right) => left.name.localeCompare(right.name))
+						.map(({ name, type, notnull, dflt_value, pk }) => ({ name, type, notnull, dflt_value, pk })),
 				]),
 			);
 			const indexes = Object.fromEntries(
@@ -1781,7 +2022,7 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 56/1006
 		const preserved = new Map(migratedRows.map((row) => [row.version, row.applied_at]));
 		for (const [version, time] of oldTimes) expect(preserved.get(version)).toBe(time);
 		expect(migratedRows.filter((row) => !oldTimes.has(row.version)).map((row) => row.version)).toEqual([
-			49, 50, 51, 52, 53, 54, 55, 56, 1006,
+			49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 62, 63, 1006,
 		]);
 		expect(after.query("SELECT name FROM monitors WHERE monitor_id = 'm-upgrade'").get()).toEqual({
 			name: "kept monitor",
@@ -1829,6 +2070,40 @@ test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema
 			expect(
 				after.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'recall_snippets_dedupe_key'").get(),
 			).toBeTruthy();
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a dev-56 database upgrades to schema 63 with lane report owner_json and no synthetic 58 or 61 rows", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-owner-json-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec("ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56 AND version < 1000;");
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(LATEST_SCHEMA_VERSION).toBe(63);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(
+				after.query("SELECT 1 FROM pragma_table_info('lane_reports') WHERE name = 'owner_json'").get(),
+			).toBeTruthy();
+			expect(
+				after
+					.query("SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version")
+					.values(),
+			).toEqual([[56], [57], [59], [60], [62], [63]]);
 		} finally {
 			after.close();
 		}

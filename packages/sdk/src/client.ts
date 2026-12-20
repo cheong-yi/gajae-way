@@ -49,6 +49,8 @@ export interface GajaewayClientOptions {
 	requiredCapabilities?: readonly string[];
 	/** Identifies this process in `gateway.status` generation diagnostics. */
 	clientName?: string;
+	/** Per-session credential from the gateway-injected hosted-session environment. */
+	sessionToken?: string;
 	/** Cancels an in-progress socket connection or negotiation. */
 	signal?: AbortSignal;
 	/** Adapter-resolved application owner ids reported on the hello (#862). */
@@ -217,6 +219,11 @@ export class GajaewayClient {
 				);
 			} catch (error) {
 				if (clientOptions.signal?.aborted) throw error;
+				if (
+					error instanceof ProtocolError &&
+					(error.code === "missing_required_capability" || error.code === "incompatible_profile_version")
+				)
+					throw error;
 				const remainingMs = deadlineMs === undefined ? Number.POSITIVE_INFINITY : deadlineMs - (Date.now() - startedAt);
 				if (remainingMs <= 0) throw error;
 				const waitMs = Math.min(delayMs, remainingMs);
@@ -279,6 +286,7 @@ export class GajaewayClient {
 	#requestTimeoutMs: number;
 	#negotiationTimeoutMs: number;
 	#clientName: string;
+	#sessionToken?: string;
 	readonly #requiredCapabilities: readonly string[];
 	/** Adapter-resolved application owner ids (#862); reported on the hello when set. */
 	#adapterOwnerIds?: readonly string[];
@@ -293,6 +301,7 @@ export class GajaewayClient {
 		this.#requestTimeoutMs = options?.requestTimeoutMs ?? 30_000;
 		this.#negotiationTimeoutMs = options?.negotiationTimeoutMs ?? this.#requestTimeoutMs;
 		this.#clientName = options?.clientName ?? "@gajae-gateway/sdk";
+		this.#sessionToken = options?.sessionToken;
 		this.#requiredCapabilities = [...(options?.requiredCapabilities ?? [])];
 		this.#adapterOwnerIds = options?.adapterOwnerIds;
 		this.#adapterPlatform = options?.adapterPlatform;
@@ -446,6 +455,7 @@ export class GajaewayClient {
 						supportedVersions: [PROFILE_VERSION],
 						requiredCapabilities: this.#requiredCapabilities,
 						clientInfo: { name: this.#clientName, startedAt: processStartedAt() },
+						...(this.#sessionToken ? { sessionToken: this.#sessionToken } : {}),
 						...(this.#adapterPlatform || this.#adapterOwnerIds || this.#adapterMediaDirectories
 							? {
 									adapter: {
