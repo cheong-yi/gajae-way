@@ -18,7 +18,9 @@
 # source and dataSource. The broker provision directory and the agent entries
 # provisioning may replace are copied to backups/swap-<stamp>/broker first; a
 # rollback puts them back so the old broker finds its old manifest, and a
-# successful swap deletes that copy so no stale credential store is retained.
+# successful swap keeps that copy and prints broker_snapshot=<path>. When the
+# provision reported filtered providers, a successful swap also tells the
+# operator that provider logins must be redone under GJC_CODING_AGENT_DIR.
 #
 # Usage:
 #   scripts/swap.sh --release DIR [--bin DIR] [--state DIR] [--gjc DIR] [--test] [--wait SEC]
@@ -484,7 +486,14 @@ fi
 for u in "${UNITS[@]}"; do systemctl --user start "$u" && log "started $u"; done
 
 health && {
-	((BROKER_SNAP)) && rm -rf -- "$BS"
+	if ((BROKER_SNAP)); then
+		log "broker_snapshot=$BS"
+		filtered=
+		((BROKER_PROVISION)) && filtered=$(jq -r '(.filteredProviders // []) | if type == "array" then map(select(type == "string" and length > 0)) | join(",") else "" end' "$BROKER_MANIFEST" 2>/dev/null) || filtered=
+		if [[ -n $filtered ]]; then
+			log "broker provider logins must be redone under GJC_CODING_AGENT_DIR=$BROKER_AGENT for filteredProviders=$filtered"
+		fi
+	fi
 	log "RESULT OK status=$S"
 	exit 0
 }

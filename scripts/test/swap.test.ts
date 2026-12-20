@@ -9,6 +9,7 @@ import {
 	readFileSync,
 	readlinkSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	utimesSync,
 	writeFileSync,
@@ -148,7 +149,11 @@ if [[ $1 == broker-agent && $2 == provision ]]; then
   printf 'v3-db\n' >"$agent/agent.db"
   printf 'v3-models\n' >"$agent/models.yml"
   printf '{"v":3}\n' >"$agent/model-presets/state.json"
-  jq '.version = 3' "$GAJAEWAY_HOME/broker/provision/manifest.json" >"$agent/.manifest.tmp"
+  if [[ -n "\${FAKE_PROVISION_FILTERED:-}" ]]; then
+    jq --arg p "$FAKE_PROVISION_FILTERED" '.version = 3 | .filteredProviders = ($p | split(","))' "$GAJAEWAY_HOME/broker/provision/manifest.json" >"$agent/.manifest.tmp"
+  else
+    jq '.version = 3' "$GAJAEWAY_HOME/broker/provision/manifest.json" >"$agent/.manifest.tmp"
+  fi
   mv "$agent/.manifest.tmp" "$GAJAEWAY_HOME/broker/provision/manifest.json"
   printf 'v3-journal\n' >"$GAJAEWAY_HOME/broker/provision/journal.json"
   exit 0
@@ -645,8 +650,26 @@ describe("swap.sh", () => {
 		expect(manifest.version).toBe(3);
 		expect(readFileSync(join(h.state, "broker", "agent", "agent.db"), "utf8")).toBe("v3-db\n");
 		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
-		// The success path drops the credential snapshot.
-		expect(existsSync(join(backupDir(h), "broker"))).toBe(false);
+		// The success path keeps the credential snapshot for operator recovery.
+		const snapshot = join(backupDir(h), "broker");
+		expect(existsSync(snapshot)).toBe(true);
+		expect(statSync(snapshot).mode & 0o777).toBe(0o700);
+		expect(statSync(join(snapshot, "agent")).mode & 0o777).toBe(0o700);
+		expect(readFileSync(join(snapshot, "agent", "agent.db"), "utf8")).toBe("v2-db\n");
+		expect(output(result)).toContain(`broker_snapshot=${snapshot}`);
+		expect(output(result)).not.toContain("provider logins must be redone");
+	});
+
+	test("a provision that filtered rotating OAuth rows tells the operator to redo logins in the broker agent dir", () => {
+		const h = makeHome({ brokerVersion: 2 });
+		h.env.FAKE_PROVISION_FILTERED = "anthropic,openai-codex";
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		const text = output(result);
+		expect(text).toContain("provider logins must be redone under");
+		expect(text).toContain(`GJC_CODING_AGENT_DIR=${join(h.state, "broker", "agent")}`);
+		expect(text).toContain("filteredProviders=anthropic,openai-codex");
+		expect(text).toContain(`broker_snapshot=${join(backupDir(h), "broker")}`);
 	});
 
 	test("a version 3 broker manifest skips provisioning", () => {
@@ -654,6 +677,7 @@ describe("swap.sh", () => {
 		const before = readFileSync(join(h.state, "broker", "provision", "manifest.json"), "utf8");
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(0);
+		expect(output(result)).not.toContain("broker_snapshot=");
 		expect(provisionCalls(h)).toEqual([]);
 		expect(readFileSync(join(h.state, "broker", "provision", "manifest.json"), "utf8")).toBe(before);
 		expect(readFileSync(join(h.state, "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
