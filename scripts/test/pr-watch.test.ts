@@ -59,14 +59,16 @@ function setup(state: string) {
 	for (const name of ["reviews.jsonl", "review_comments.jsonl", "issue_comments.jsonl"])
 		writeFileSync(join(dir, name), "");
 	const tick = () => {
-		const result = Bun.spawnSync(
-			["python3", WATCH, "--repo", "o/r", "--pr", "7", "--state", join(dir, "state.json")],
-			{ env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir, PR_DIR: dir }, stdout: "pipe", stderr: "pipe" },
-		);
+		const result = Bun.spawnSync(["python3", WATCH, "--repo", "o/r", "--pr", "7", "--state", join(dir, "state.json")], {
+			env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir, PR_DIR: dir },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
 		expect(result.exitCode).toBe(0);
 		return result.stdout.toString();
 	};
-	const calls = () => (existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").split("\n").length - 1 : 0);
+	const calls = () =>
+		existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").split("\n").length - 1 : 0;
 	return { dir, view, tick, calls, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
@@ -92,7 +94,9 @@ test("a merged PR prints its final line once, then nothing and no GitHub call", 
 	try {
 		w.tick();
 		w.view("MERGED");
-		expect(w.tick()).toBe("PR https://github.com/o/r/pull/7 is merged. The watch stops here; this is its final message.\n");
+		expect(w.tick()).toBe(
+			"PR https://github.com/o/r/pull/7 is merged. The watch stops here; this is its final message.\n",
+		);
 		const calls = w.calls();
 		expect(w.tick()).toBe("");
 		expect(w.tick()).toBe("");

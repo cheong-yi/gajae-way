@@ -2034,8 +2034,7 @@ export class WorkLaneManager {
 		if (this.#stopped) return;
 		const names = this.#db.work.firstmate.reservingNames();
 		const reserving = new Set(names);
-		for (const name of this.#firstmateHeld.keys())
-			if (!reserving.has(name)) this.#firstmateHeld.delete(name);
+		for (const name of this.#firstmateHeld.keys()) if (!reserving.has(name)) this.#firstmateHeld.delete(name);
 		for (const name of names) {
 			const due = this.#firstmateSweepDue(name, now);
 			if (!due) {

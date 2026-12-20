@@ -740,7 +740,10 @@ describe("swap.sh", () => {
 	});
 
 	test("swap.sh's required broker manifest version matches broker-host.ts", () => {
-		const host = readFileSync(join(import.meta.dir, "..", "..", "packages", "gateway", "src", "broker-host.ts"), "utf8");
+		const host = readFileSync(
+			join(import.meta.dir, "..", "..", "packages", "gateway", "src", "broker-host.ts"),
+			"utf8",
+		);
 		const script = readFileSync(SWAP, "utf8");
 		const required = /manifest\.version !== (\d+)/.exec(host)?.[1];
 		expect(required).toBe("3");
