@@ -2651,7 +2651,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			db.core.metaDelete("monitor_retry_budget_upgrade_v1");
 			const legacy = new Database(join(home, "gateway.db"));
 			try {
-				legacy.exec("DELETE FROM schema_migrations WHERE version > 55");
+				legacy.exec("DELETE FROM schema_migrations WHERE version > 55 AND version < 1000");
 			} finally {
 				legacy.close();
 			}
@@ -2731,7 +2731,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		db.core.metaDelete("monitor_retry_budget_upgrade_v1");
 		const legacy = new Database(join(home, "gateway.db"));
 		try {
-			legacy.exec("DELETE FROM schema_migrations WHERE version > 55");
+			legacy.exec("DELETE FROM schema_migrations WHERE version > 55 AND version < 1000");
 		} finally {
 			legacy.close();
 		}
@@ -2826,7 +2826,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		db.core.metaDelete("monitor_retry_budget_upgrade_v1");
 		const legacy = new Database(join(home, "gateway.db"));
 		try {
-			legacy.exec("DELETE FROM schema_migrations WHERE version > 55");
+			legacy.exec("DELETE FROM schema_migrations WHERE version > 55 AND version < 1000");
 		} finally {
 			legacy.close();
 		}
