@@ -6430,29 +6430,16 @@ export class WorkLaneManager {
 							at,
 						)
 					: {};
-			if (route.persona && assignment && parent?.kind === "persona") {
+			if (assignment && parent?.kind === "persona" && (route.persona || route.fallback)) {
 				// FirstMate records which native route carried this outcome; it never chooses another one.
 				workAssert(last !== undefined && runtime !== undefined && this.#isWorkerParent(runtime, assignment));
+				const checksRoute = route.persona ? { route: "persona", id: reportId } : { route: "fallback", id: deliveryId };
 				this.#db.core.metaSet(
 					checksOutcomePrefix(assignment.taskId) + reportRef,
 					JSON.stringify({
 						taskId: assignment.taskId,
 						opRef: last.opRef,
-						route: "persona",
-						id: reportId,
-						turnId: reportRef,
-					}),
-				);
-			}
-			if (route.fallback && assignment && parent?.kind === "persona") {
-				workAssert(last !== undefined && runtime !== undefined && this.#isWorkerParent(runtime, assignment));
-				this.#db.core.metaSet(
-					checksOutcomePrefix(assignment.taskId) + reportRef,
-					JSON.stringify({
-						taskId: assignment.taskId,
-						opRef: last.opRef,
-						route: "fallback",
-						id: deliveryId,
+						...checksRoute,
 						turnId: reportRef,
 					}),
 				);

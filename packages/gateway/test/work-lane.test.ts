@@ -5312,6 +5312,50 @@ test("approval and the preserving release close a held done FirstMate lane", asy
 	expect(f.job().state).toBe("done");
 });
 
+test("a FirstMate checks outcome records the fallback delivery identity", async () => {
+	const checks = scriptedChecks({ prNumber: 612, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client, personaHold: () => "broker_wedged" });
+	const start = await startWorker(f);
+	await settleFirstmateSetup(f, start.opRef);
+	checks.set({ prNumber: 612, status: "green", failingChecks: [] });
+	await pollUntil(f, () => f.job().state === "done");
+	const prefix = `firstmate-outcome/checks/${createHash("sha256").update(f.assignment.taskId).digest("hex")}/`;
+	const outcomes = f.db.core.metaKeysInRange(prefix, `${prefix}\uffff`);
+	expect(outcomes).toHaveLength(1);
+	const outcome = JSON.parse(f.db.core.metaGet(outcomes[0]!)!) as {
+		route: string;
+		id: string;
+		turnId: string;
+		taskId: string;
+		opRef: string;
+	};
+	const outbox = f.db.outbox.rows();
+	expect(outbox.filter((row) => row.delivery_id === outcome.id)).toHaveLength(1);
+	expect(outcome).toEqual({
+		taskId: f.assignment.taskId,
+		opRef: start.opRef,
+		route: "fallback",
+		id: outcome.id,
+		turnId: outcomes[0]!.slice(prefix.length),
+	});
+});
+
+test("a silent FirstMate checks outcome writes no checks receipt without a route", async () => {
+	const checks = scriptedChecks({ prNumber: 613, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const start = await startWorker(f);
+	const runtime = f.db.work.workAttemptGet(start.opRef)!;
+	f.git("-C", runtime.cwd, "commit", "-q", "--allow-empty", "-m", "lane work");
+	f.git("-C", runtime.cwd, "push", "-q", "-u", "origin", f.job(f.assignment.name).lane.branch);
+	f.port.complete(start.opRef, "[SILENT]");
+	await until(() => Boolean(f.db.work.workAttemptGet(start.opRef)?.settledAt));
+	expect(f.job().state).toBe("awaiting_checks");
+	checks.set({ prNumber: 613, status: "green", failingChecks: [] });
+	await pollUntil(f, () => f.job().state === "done");
+	const prefix = `firstmate-outcome/checks/${createHash("sha256").update(f.assignment.taskId).digest("hex")}/`;
+	expect(f.db.core.metaKeysInRange(prefix, `${prefix}\uffff`)).toEqual([]);
+});
+
 test("the idle limit abandons a held done FirstMate lane and keeps the job done", async () => {
 	const f = await heldDoneFixture();
 	const stamp = f.db.bindings.sessionClock(f.start.sessionKey)?.lastActivityAt;
