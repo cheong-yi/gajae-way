@@ -225,7 +225,6 @@ test("installing into one home and moving it still loads the executor guidance",
 			isExplicitEmptyToolSelection: () => false,
 			async setModelTemporary() {},
 			async abort() {},
-			async sendCustomMessage() {},
 		};
 		let bound = false;
 		for (const handler of handlers.get("gajaeway_lane_bind") ?? [])
