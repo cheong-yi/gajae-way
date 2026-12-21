@@ -1189,8 +1189,6 @@ export interface WorkInspectParams {
 	readonly approvalId?: string;
 	/** Opt in to one bounded exact-op read when retained evidence is incomplete. */
 	readonly native?: boolean;
-	/** Internal trusted-local inspection only; never accepted on the wire. */
-	readonly allowClosed?: boolean;
 }
 
 /** Public structural projection of native and retained output provenance. */

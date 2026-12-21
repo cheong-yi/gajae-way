@@ -153,6 +153,9 @@ interface CorrectionFreshIdentity {
 }
 
 /** Internal trusted-local observation only. Select an immutable task and exact operation, never latest. */
+/** Gateway-only inspection params; the wire never accepts allowClosed. */
+type InternalWorkInspectParams = WorkInspectParams & { readonly allowClosed?: boolean };
+
 export type FirstmateInspection = Pick<WorkInspectResult, "execution" | "reasons" | "receipts"> & {
 	readonly identity: (FirstmateResultIdentity & { readonly sessionKey: string }) | null;
 	readonly lifecycle: {
@@ -1819,7 +1822,7 @@ export class WorkLaneManager {
 		return this.#start(parseInput(params), "start", undefined, principal);
 	}
 	/** No recovery, admission, SQL writes, polling, settlement or session adoption. */
-	async inspectFirstmate(input: WorkInspectParams): Promise<FirstmateInspection> {
+	async inspectFirstmate(input: InternalWorkInspectParams): Promise<FirstmateInspection> {
 		let receipts: WorkInspectResult["receipts"] = { approval: null, release: null };
 		const receiptReasons: string[] = [];
 		const unavailable = (reason: string): FirstmateInspection => ({

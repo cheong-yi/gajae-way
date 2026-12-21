@@ -5288,8 +5288,17 @@ test("approval and the preserving release close a held done FirstMate lane", asy
 	const prefix = `firstmate-outcome/checks/${createHash("sha256").update(f.assignment.taskId).digest("hex")}/`;
 	const outcomes = f.db.core.metaKeysInRange(prefix, `${prefix}\uffff`);
 	expect(outcomes).toHaveLength(1);
-	const outcome = JSON.parse(f.db.core.metaGet(outcomes[0]!)!) as { route: string; id: string };
-	expect(outcome.route).toBe("persona");
+	const outcomeJson = f.db.core.metaGet(outcomes[0]!)!;
+	const outcome = JSON.parse(outcomeJson) as { route: string; id: string };
+	expect(outcomeJson).toBe(
+		JSON.stringify({
+			taskId: f.assignment.taskId,
+			opRef: f.start.opRef,
+			route: "persona",
+			id: outcome.id,
+			turnId: outcomes[0]!.slice(prefix.length),
+		}),
+	);
 	consumeReport(f, outcome.id);
 	const released = await f.manager.retireFirstmate({
 		firstmate: {
@@ -5322,7 +5331,8 @@ test("a FirstMate checks outcome records the fallback delivery identity", async 
 	const prefix = `firstmate-outcome/checks/${createHash("sha256").update(f.assignment.taskId).digest("hex")}/`;
 	const outcomes = f.db.core.metaKeysInRange(prefix, `${prefix}\uffff`);
 	expect(outcomes).toHaveLength(1);
-	const outcome = JSON.parse(f.db.core.metaGet(outcomes[0]!)!) as {
+	const outcomeJson = f.db.core.metaGet(outcomes[0]!)!;
+	const outcome = JSON.parse(outcomeJson) as {
 		route: string;
 		id: string;
 		turnId: string;
@@ -5331,13 +5341,15 @@ test("a FirstMate checks outcome records the fallback delivery identity", async 
 	};
 	const outbox = f.db.outbox.rows();
 	expect(outbox.filter((row) => row.delivery_id === outcome.id)).toHaveLength(1);
-	expect(outcome).toEqual({
-		taskId: f.assignment.taskId,
-		opRef: start.opRef,
-		route: "fallback",
-		id: outcome.id,
-		turnId: outcomes[0]!.slice(prefix.length),
-	});
+	expect(outcomeJson).toBe(
+		JSON.stringify({
+			taskId: f.assignment.taskId,
+			opRef: start.opRef,
+			route: "fallback",
+			id: outcome.id,
+			turnId: outcomes[0]!.slice(prefix.length),
+		}),
+	);
 });
 
 test("a silent FirstMate checks outcome writes no checks receipt without a route", async () => {
