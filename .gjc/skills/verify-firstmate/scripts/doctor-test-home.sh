@@ -34,6 +34,16 @@ else
 	fail "config.work.prewalk is not true ($CONFIG)"
 fi
 
+# 1b. config.json and broker/agent/config.yml match the saved copy. A driver that
+#     changed one and exited before restoring leaves a diff here.
+# shellcheck source=config-guard.sh
+source "$script_dir/config-guard.sh"
+if config_out=$(config_guard_check 2>&1); then
+	pass "config matches saved copy ($BASELINE_DIR)"
+else
+	fail "${config_out//$'\n'/; }"
+fi
+
 # 2. The installed pin was patched with this checkout's matching bytes: the patches
 #    in order, then the lane policy module, NUL separated. A leftover receipt for
 #    an older version does not prove the running pin.

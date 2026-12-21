@@ -25,7 +25,7 @@ The operator wait is a job in `awaiting_operator` or `stalled`. It is not termin
 Preconditions:
 
 - Run every host-shell CLI call through `scripts/gw.sh`, which targets the test home and refuses production. Do not drive `/home/cheongnet/gajaeway/state`.
-- Lower `work.idleRetireMs` in the test home's `config.json`, path `$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path config.json)`, to `60000` (the config minimum) for this run only. Record the value that was there before and restore it afterwards, then restart the test gateway.
+- Lower `work.idleRetireMs` in the test home's `config.json`, path `$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path config.json)`, to `60000` (the config minimum) for this run only. Before the edit, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` and install `trap '.gjc/skills/verify-firstmate/scripts/config-guard.sh restore' EXIT` in the shell that makes the change; run the edit, restart and drive in that shell. After the change restart the test gateway, and restart it again after the trap restores the file. The doctor fails if `config.json` still differs from the saved copy.
 - A disposable repository and a new `SINCE` stamp. Release any FirstMate lane before destroying its repository.
 
 Steps:

@@ -21,7 +21,7 @@ Preconditions:
 
 - `doctor-test-home.sh` exits 0.
 - A model whose providers have credentials on the test home; pass `--model <provider/model[:level]>` when the default profile cannot create a session.
-- A low compaction threshold for the drive, for example `"compaction": {"thresholdTokens": 12000}` in the test home's `config.json`, path `$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path config.json)`. Restart `gajaeway-test-gateway` after the change. Restore the previous value afterwards.
+- A low compaction threshold for the drive, for example `"compaction": {"thresholdTokens": 12000}` in the test home's `broker/agent/config.yml`. Before the edit, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` and install `trap '.gjc/skills/verify-firstmate/scripts/config-guard.sh restore' EXIT` in the shell that makes the change; run the edit, restart and drive in that shell. Restart `gajaeway-test-gateway` after the change and again after the trap restores the file. The doctor fails if either config file still differs from the saved copy.
 
 Steps:
 

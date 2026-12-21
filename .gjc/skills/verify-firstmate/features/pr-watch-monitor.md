@@ -21,7 +21,7 @@ A script monitor watches one pull request and prints a line only when the review
 
 Preconditions:
 
-- `scriptRoot` is set in the test home's `config.json` and the gateway was restarted after it was added. Without it a script monitor is skipped with `scriptRoot must be configured`.
+- `scriptRoot` is set in the test home's `config.json` and the gateway was restarted after it was added. Without it a script monitor is skipped with `scriptRoot must be configured`. Before the edit, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` and install `trap '.gjc/skills/verify-firstmate/scripts/config-guard.sh restore' EXIT` in the shell that makes the change; run the edit, restart and drive in that shell. Restart the gateway after the change and again after the trap restores the file. The doctor fails if `config.json` still differs from the saved copy.
 - The watcher script and its state file live under that `scriptRoot`.
 - A real pull request in `Yeachan-Heo/gajae-way` that stays open for the drive, and `gh` authenticated for the gateway's user.
 
