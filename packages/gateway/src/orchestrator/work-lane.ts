@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	type ChatMessagePayload,
 	type FirstmateReleaseIntent,
+	type FirstmateResultIdentity,
 	isSilentOutput,
 	isWorkRefusalCause,
 	type MonitorChannelTarget,
@@ -29,7 +30,8 @@ import {
 	type WorkFirstmateCorrectionParams,
 	type WorkFirstmateRetireParams,
 	type WorkFirstmateRetireResult,
-	type WorkInspectionReceipts,
+	type WorkInspectParams,
+	type WorkInspectResult,
 	type WorkProgressResult,
 	type WorkQueueAddParams,
 	type WorkQueueAddResult,
@@ -151,26 +153,8 @@ interface CorrectionFreshIdentity {
 }
 
 /** Internal trusted-local observation only. Select an immutable task and exact operation, never latest. */
-export interface FirstmateInspectionInput {
-	readonly allowClosed?: boolean;
-	readonly name: string;
-	readonly taskId: string;
-	readonly opRef: string;
-	readonly approvalId?: string;
-	/** Opt in to one bounded exact-op read when retained evidence is incomplete. */
-	readonly native?: boolean;
-}
-
-export interface FirstmateInspection {
-	readonly identity: {
-		readonly taskId: string;
-		readonly jobId: string;
-		readonly ordinal: number;
-		readonly opRef: string;
-		readonly sessionKey: string;
-		readonly sessionId: string;
-		readonly epoch: number;
-	} | null;
+export type FirstmateInspection = Pick<WorkInspectResult, "execution" | "reasons" | "receipts"> & {
+	readonly identity: (FirstmateResultIdentity & { readonly sessionKey: string }) | null;
 	readonly lifecycle: {
 		readonly jobState: LaneJobRecord["state"];
 		readonly sendPhase: WorkAttemptRuntime["sendPhase"] | null;
@@ -186,11 +170,7 @@ export interface FirstmateInspection {
 			| WorkerOutputEvidence["provenance"]
 			| WorkerOutputPartial["provenance"];
 	};
-	/** Observation never grants execution admission, even when the worktree exists. */
-	readonly execution: "not_evaluated";
-	readonly reasons: readonly string[];
-	readonly receipts: WorkInspectionReceipts;
-}
+};
 /** Consecutive failed reconciliations between authority re-checks through recovery. */
 /** Attempt end states recorded without broker-confirmed terminality (mirrors LaneGovernor). */
 const UNPROVEN_ATTEMPT_END_STATES = new Set([
@@ -1842,8 +1822,8 @@ export class WorkLaneManager {
 		return this.#start(parseInput(params), "start", undefined, principal);
 	}
 	/** No recovery, admission, SQL writes, polling, settlement or session adoption. */
-	async inspectFirstmate(input: FirstmateInspectionInput): Promise<FirstmateInspection> {
-		let receipts: WorkInspectionReceipts = { approval: null, release: null };
+	async inspectFirstmate(input: WorkInspectParams): Promise<FirstmateInspection> {
+		let receipts: WorkInspectResult["receipts"] = { approval: null, release: null };
 		const receiptReasons: string[] = [];
 		const unavailable = (reason: string): FirstmateInspection => ({
 			identity: null,

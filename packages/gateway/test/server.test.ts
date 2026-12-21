@@ -740,6 +740,7 @@ for (const { output, state, unavailable } of [
 				{ ...selectors, taskId: " " },
 				{ ...selectors, opRef: "" },
 				{ ...selectors, latest: true },
+				{ ...selectors, allowClosed: true },
 			]) {
 				await expect(sdk.request("work.inspect", params)).rejects.toMatchObject({ code: "invalid_params" });
 			}
@@ -754,6 +755,7 @@ for (const { output, state, unavailable } of [
 				expect(inspect).toHaveBeenCalledWith({ ...selectors, approvalId: "approval-explicit" });
 				await sdk.workInspect(selectors);
 				expect(inspect.mock.calls.at(-1)?.[0]).not.toHaveProperty("approvalId");
+				expect(inspect.mock.calls.at(-1)?.[0]).not.toHaveProperty("allowClosed");
 			} finally {
 				inspect.mockRestore();
 			}
