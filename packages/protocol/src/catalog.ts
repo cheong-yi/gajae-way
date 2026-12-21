@@ -63,6 +63,37 @@ export interface AdapterOwnersResult {
 	readonly ownerIds?: readonly string[];
 }
 
+/**
+ * Maximum pre-listener startup window after acquiring the gateway lease. Covers
+ * the two bounded broker waits (10 minutes each) plus boot overhead while still
+ * bounding a stalled pre-bind startup: status probes fail past it and the
+ * daemon boot watchdog exits for a supervisor restart.
+ */
+export const GATEWAY_STARTING_GRACE_MS = 25 * 60_000;
+
+export type GatewayRestartExitCause =
+	| "running"
+	| "shutdown"
+	| "owner_restart"
+	| "signal"
+	| "broker_unreachable"
+	| "boot_failure"
+	| "event_loop_stalled"
+	| "uncaught_exception"
+	| "unhandled_rejection"
+	| "unexpected_exit"
+	| "unclean_exit";
+
+/** One gateway process generation in the durable restart history. */
+export interface GatewayRestartRecord {
+	readonly bootId: string;
+	readonly pid: number;
+	readonly startedAt: string;
+	readonly stoppedAt: string | null;
+	readonly exitCause: GatewayRestartExitCause;
+	readonly stopReason: string | null;
+}
+
 export interface GatewayStatusResult {
 	readonly profileVersion: string;
 	readonly capabilities: readonly string[];
@@ -70,6 +101,10 @@ export interface GatewayStatusResult {
 	readonly startedAt: string;
 	readonly schemaVersion: number;
 	readonly forkSchemaVersion: number;
+	/** Present on a CLI fallback while the gateway lease is held but the socket is not accepting. */
+	readonly lifecycle?: "starting" | "stopping";
+	/** Most recent gateway process generations, newest last. */
+	readonly restartHistory?: readonly GatewayRestartRecord[];
 	/** Functional health when reported; older gateways may omit this additive field. */
 	readonly readiness?: GatewayReadinessResult;
 	/** Session census (grows in later phases). */
@@ -703,7 +738,14 @@ export interface MonitorCoverageState {
 }
 
 export interface MonitorSpec {
-	/** Explicit payload.coverage intervals are continuously owed until verified. */
+	/**
+	 * Explicit payload.coverage intervals are owed until verified, except that
+	 * reconciling a terminal authored_no_delivery result with a blank or
+	 * `[SILENT]` note waives that interval as routine success: it creates no gap,
+	 * removes the pending entry (including pre-upgrade pending entries), cannot
+	 * close existing gaps, and leaves no inspection or removal obligation.
+	 * Already materialized gaps remain obligations until resolved.
+	 */
 	readonly continuousCoverage?: boolean;
 	readonly name: string;
 	readonly trigger: TriggerSpec;
@@ -1703,7 +1745,9 @@ export interface ChatReactResult {
  * Inbound reaction (engagement.reaction): someone reacted to a message, or took
  * their reaction back. This is engagement metadata and NEVER a turn: it is
  * recorded as conversation context for the next engaged turn to read, and it does
- * not wake the persona. `engaged` is therefore always false.
+ * not wake the persona. `engaged` is therefore always false. Reactions from bots
+ * (including this gateway's own progress markers), marked `engagement.authorIsBot`,
+ * are not recorded: `recorded` is false so progress noise never reaches unread context.
  */
 export interface EngagementReactionParams {
 	readonly origin: OriginRef;
@@ -1967,6 +2011,30 @@ export interface OpsHoldsResult {
 	readonly nextOffset?: number;
 }
 
+/**
+ * Sampled observation of one currently-active fail-closed gate. Gates are
+ * evaluated only at cycle snapshot instants (periodic reconcile sweeps and
+ * on-demand ops.cycle reads), so a gate may clear and reactivate between
+ * observations without being recorded. This record reports the age of the
+ * sampled observed-active run, never a proven continuous degraded duration.
+ */
+export interface CycleGateObservation {
+	readonly gate: CycleGateReason;
+	/**
+	 * ISO-8601 timestamp of the earliest sample in the current observed-active
+	 * run (persisted across restarts within the observation-gap bound).
+	 */
+	readonly observedSince: string;
+	/**
+	 * Elapsed milliseconds from `observedSince` to `generatedAt`. This is the
+	 * age of the sampled run, not a continuous duration of degradation; 0 when
+	 * first observed in this snapshot.
+	 */
+	readonly sampledAgeMs: number;
+	/** Always "sampled": gate continuity between observations is unproven. */
+	readonly basis: "sampled";
+}
+
 export interface OpsCycleResult {
 	/** Aggregate runtime phase; "degraded" is emitted whenever gates is non-empty. */
 	readonly phase: CyclePhase;
@@ -1975,6 +2043,19 @@ export interface OpsCycleResult {
 	 * settlement states surface as gates, never as healthy silence.
 	 */
 	readonly gates: readonly CycleGateReason[];
+	/**
+	 * Sampled first-observed age for each active gate, in the same order as
+	 * `gates`. Reports the observed-active span only; an unobserved clear and
+	 * reactivation between samples is not observable and is never asserted away.
+	 * Omitted by gateways that predate this diagnostic, so consumers must handle
+	 * an absent field.
+	 */
+	readonly gateObservations?: readonly CycleGateObservation[];
+	/**
+	 * Bounded diagnostic when persisting `gateObservations` timestamps failed; the
+	 * computed cycle result is still returned. Absent on healthy writes.
+	 */
+	readonly gateObservationPersistenceError?: string;
 	readonly generatedAt: string;
 	/** Gateway instance id that produced this snapshot (provenance). */
 	readonly instanceId: string;

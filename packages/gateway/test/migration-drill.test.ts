@@ -7,6 +7,7 @@ import { createLaneJobRecord, LANE_JOB_SCHEMA_VERSION, parseLaneJobRecord } from
 import { MonitorRegistry } from "../src/monitors/registry";
 import { runRestore } from "../src/ops/restore";
 import { FORK_LATEST_SCHEMA_VERSION, LATEST_SCHEMA_VERSION, Store } from "../src/store";
+import { HISTORY_RETENTION_MS } from "../src/store/groups/inbox";
 
 function dropFirstmateApprovalSchema(database: Database): void {
 	// Drop dependent receipts before attribution; SQLite also removes each table's immutable triggers.
@@ -243,6 +244,47 @@ test("migrates a migration-001 database to the latest schema", async () => {
 			migrated.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'instance_id'").get()?.value,
 		).toBeString();
 		migrated.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a fresh database records first-attempt bind observation coverage at schema 66", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-fresh-schema-66-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const database = await Store.open(path);
+		try {
+			expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			const appliedAt65 = database.core.schemaMigrationAppliedAt(65);
+			const appliedAt66 = database.core.schemaMigrationAppliedAt(66);
+			expect(appliedAt65).toBeDefined();
+			if (appliedAt66 === undefined) throw new Error("schema 66 applied_at missing");
+			expect(
+				database.monitors.firstAttemptBindSummary("1970-01-01T00:00:00.000Z", "2100-01-01T00:00:00.000Z").coverageStart,
+			).toBe(appliedAt66);
+			expect(database.inbox.slackMonitorCommandLegacyCutoffMs()).toBe(
+				Date.parse(appliedAt65 as string) - HISTORY_RETENTION_MS,
+			);
+		} finally {
+			database.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(
+				after.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version").values(),
+			).toEqual([[64], [65], [66], [67]]);
+			expect(
+				after
+					.query(
+						"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monitor_first_attempt_bind_observations'",
+					)
+					.get(),
+			).toBeTruthy();
+		} finally {
+			after.close();
+		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -767,7 +809,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 test("FirstMate is one fork migration at schema 1001 after upstream's steps", async () => {
 	const source = await Bun.file(new URL("../src/store/migrations.ts", import.meta.url)).text();
 	const forkSource = await Bun.file(new URL("../src/store/fork-migrations.ts", import.meta.url)).text();
-	expect(LATEST_SCHEMA_VERSION).toBe(63);
+	expect(LATEST_SCHEMA_VERSION).toBe(67);
 	expect(FORK_LATEST_SCHEMA_VERSION).toBe(1006);
 	expect(source).not.toContain("firstmate_");
 	for (const table of [
@@ -1318,7 +1360,7 @@ test("fork schema 1006 heals missing change-only monitor objects and stays idemp
 	}
 });
 
-test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and runs upstream 47-63 with fork 1006", async () => {
+test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and runs upstream 47-67 with fork 1006", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-legacy-relabel-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1347,7 +1389,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 			.all();
 		const upstreamRows = after
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version BETWEEN 47 AND 63 ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version BETWEEN 47 AND 67 ORDER BY version",
 			)
 			.all()
 			.map((row) => row.version);
@@ -1378,7 +1420,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 				applied_at: timestamps.get(47 + index)!,
 			});
 		expect(forkRows[6]?.version).toBe(1006);
-		expect(upstreamRows).toEqual([47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 62, 63]);
+		expect(upstreamRows).toEqual([47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63, 64, 65, 66, 67]);
 		expect(duplicates?.count).toBe(0);
 		for (const table of ["monitor_delivered_facts", "monitor_fact_reservations", "monitor_delivery_facts"])
 			expect(tables.has(table)).toBe(true);
@@ -1399,7 +1441,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 	}
 });
 
-test("a fresh database records upstream 1-63 (except 58 and 61), base 1000 and fork 1001-1006 exactly once", async () => {
+test("a fresh database records upstream 1-67 (except 58), base 1000 and fork 1001-1006 exactly once", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-fresh-fork-range-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1409,7 +1451,7 @@ test("a fresh database records upstream 1-63 (except 58 and 61), base 1000 and f
 		fresh.close();
 		const rows = schemaMigrationSnapshot(path);
 		expect(rows.map((row) => row.version)).toEqual([
-			...Array.from({ length: 63 }, (_, index) => index + 1).filter((version) => version !== 58 && version !== 61),
+			...Array.from({ length: 67 }, (_, index) => index + 1).filter((version) => version !== 58),
 			1000,
 			1001,
 			1002,
@@ -1561,8 +1603,8 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 
 		const migrated = await Store.open(path);
 		try {
-			expect(migrated.schemaVersion).toBe(63);
-			expect(LATEST_SCHEMA_VERSION).toBe(63);
+			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(LATEST_SCHEMA_VERSION).toBe(67);
 			const persistedJson = migrated.work.laneJobJson(jobId);
 			if (persistedJson === undefined) throw new Error("migrated job missing");
 			const persisted = parseLaneJobRecord(persistedJson);
@@ -1586,7 +1628,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const reopened = await Store.open(path);
 		try {
-			expect(reopened.schemaVersion).toBe(63);
+			expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			const reopenedJson = reopened.work.laneJobJson(jobId);
 			if (reopenedJson === undefined) throw new Error("reopened job missing");
 			expect(parseLaneJobRecord(reopenedJson).retainedReports).toHaveLength(3);
@@ -1597,7 +1639,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		try {
 			expect(
 				persisted.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
-			).toEqual({ version: 63 });
+			).toEqual({ version: LATEST_SCHEMA_VERSION });
 		} finally {
 			persisted.close();
 		}
@@ -1606,7 +1648,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 	}
 });
 
-test("migrations 46, 47, 56, and 58 are idempotent when a partially upgraded database already has their columns and index (PR #781, #946)", async () => {
+test("migrations 46, 47, 56, 61, 62, 63, and 64 are idempotent when a partially upgraded database already has their columns and index (PR #781, #946)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1667,7 +1709,7 @@ test("migrations 46, 47, 56, and 58 are idempotent when a partially upgraded dat
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 62) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61, 62, 63, 64, 65, 66, 67) ORDER BY version",
 			)
 			.all();
 		versions.close();
@@ -1677,7 +1719,13 @@ test("migrations 46, 47, 56, and 58 are idempotent when a partially upgraded dat
 			{ version: 55 },
 			{ version: 56 },
 			{ version: 57 },
+			{ version: 61 },
 			{ version: 62 },
+			{ version: 63 },
+			{ version: 64 },
+			{ version: 65 },
+			{ version: 66 },
+			{ version: 67 },
 		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -1899,7 +1947,7 @@ test("a publication-only schema-47 database upgrades through the merged change-o
 	}
 });
 
-test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 63/1006 with the fresh schema shape and preserves rows", async () => {
+test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 67/1006 with the fresh schema shape and preserves rows", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-schema48-to-56-"));
 	const freshPath = join(directory, "fresh.db");
 	const oldPath = join(directory, "old.db");
@@ -2027,7 +2075,7 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 63/1006
 		const preserved = new Map(migratedRows.map((row) => [row.version, row.applied_at]));
 		for (const [version, time] of oldTimes) expect(preserved.get(version)).toBe(time);
 		expect(migratedRows.filter((row) => !oldTimes.has(row.version)).map((row) => row.version)).toEqual([
-			49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 62, 63, 1006,
+			49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63, 64, 65, 66, 67, 1006,
 		]);
 		expect(after.query("SELECT name FROM monitors WHERE monitor_id = 'm-upgrade'").get()).toEqual({
 			name: "kept monitor",
@@ -2050,7 +2098,7 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 63/1006
 	}
 });
 
-test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema 56", async () => {
+test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema 61", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v55-collision-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -2083,7 +2131,7 @@ test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema
 	}
 });
 
-test("a dev-56 database upgrades to schema 63 with lane report owner_json and no synthetic 58 or 61 rows", async () => {
+test("a dev-56 database upgrades to the latest schema with retry budget generation columns and lane report owner_json and no synthetic 58 row", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-owner-json-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -2092,17 +2140,25 @@ test("a dev-56 database upgrades to schema 63 with lane report owner_json and no
 		const raw = new Database(path);
 		try {
 			raw.exec(
-				"ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56 AND version < 1000;",
+				"ALTER TABLE monitor_events DROP COLUMN retry_budget_generation; ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation; ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56 AND version < 1000;",
 			);
+			expect(
+				raw.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations WHERE version < 1000").get()?.v,
+			).toBe(56);
 		} finally {
 			raw.close();
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(63);
+		expect(LATEST_SCHEMA_VERSION).toBe(67);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
+			for (const table of ["monitor_events", "monitor_failures"]) {
+				expect(
+					after.query(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = 'retry_budget_generation'`).get(),
+				).toBeTruthy();
+			}
 			expect(
 				after.query("SELECT 1 FROM pragma_table_info('lane_reports') WHERE name = 'owner_json'").get(),
 			).toBeTruthy();
@@ -2110,7 +2166,885 @@ test("a dev-56 database upgrades to schema 63 with lane report owner_json and no
 				after
 					.query("SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version")
 					.values(),
-			).toEqual([[56], [57], [59], [60], [62], [63]]);
+			).toEqual([[56], [57], [59], [60], [61], [62], [63], [64], [65], [66], [67]]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a schema-62 database applies retry budget generation columns and legacy shutdown attribution on upgrade to the latest schema", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v62-retry-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "schema-62-retry",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["schema62.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "schema62.tick",
+				payloadJson: "{}",
+				firedAt: "2026-01-01T00:00:00.000Z",
+			});
+			initial.monitors.eventIncrementAttempts(tx, eventId);
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(tx, eventId, "gateway_shutdown", "pre-upgrade shutdown");
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DROP TABLE monitor_first_attempt_bind_observations;
+				DELETE FROM schema_migrations WHERE version > 62 AND version < 1000;
+			`);
+			expect(legacy.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations WHERE version < 1000").get()?.v).toBe(62);
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			// The new monitor queries reference retry_budget_generation and must work
+			// immediately after a schema-62 upgrade.
+			expect(upgraded.monitors.eventGet(eventId)).toBeDefined();
+			expect(upgraded.transaction((tx) => upgraded.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(
+				true,
+			);
+		} finally {
+			upgraded.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(after.query("SELECT retry_budget_generation FROM monitor_events WHERE event_id = ?").get(eventId)).toEqual(
+				{ retry_budget_generation: 0 },
+			);
+			expect(
+				after.query("SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?").get(eventId),
+			).toEqual({ retry_budget_generation: 0 });
+			expect(
+				after
+					.query(
+						"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monitor_first_attempt_bind_observations'",
+					)
+					.get(),
+			).toBeTruthy();
+			expect(
+				after.query("SELECT version FROM schema_migrations WHERE version >= 62 AND version < 1000 ORDER BY version").values(),
+			).toEqual([[62], [63], [64], [65], [66], [67]]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a schema-63 database keeps a base-shaped shutdown duplicate consumed and unrefunded on upgrade to the latest schema", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v63-shutdown-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "schema-63-shutdown",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["schema63.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "schema63.tick",
+				payloadJson: "{}",
+				firedAt: "2026-01-01T00:00:00.000Z",
+			});
+			initial.monitors.eventIncrementAttempts(tx, eventId);
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(
+				tx,
+				eventId,
+				"authoring_context_exhausted",
+				`dispatch phase failed (authoring_context_exhausted): empty authoring response ${JSON.stringify({ attempt: 1 })}`,
+			);
+			initial.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				`dispatch interrupted by gateway shutdown (gateway_shutdown): compaction in flight ${JSON.stringify({ attempt: 1 })}`,
+			);
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DROP TABLE monitor_first_attempt_bind_observations;
+				DELETE FROM schema_migrations WHERE version > 63 AND version < 1000;
+			`);
+			expect(legacy.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations WHERE version < 1000").get()?.v).toBe(63);
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.monitors.eventDispatchAttempts(eventId)).toBe(1);
+			expect(upgraded.transaction((tx) => upgraded.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(
+				false,
+			);
+			expect(upgraded.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		} finally {
+			upgraded.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			const generations = after
+				.query<{ retry_budget_generation: number | null }, [string]>(
+					"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ? ORDER BY id",
+				)
+				.all(eventId);
+			expect(generations.map((row) => row.retry_budget_generation)).toEqual([null, 0]);
+			expect(
+				after.query("SELECT version FROM schema_migrations WHERE version >= 63 AND version < 1000 ORDER BY version").values(),
+			).toEqual([[63], [64], [65], [66], [67]]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a schema-63 database applies retry budget provenance at schema 64 before first-attempt bind observations at schema 66", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v63-retry-budget-66-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "schema-63-retry",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["schema63.tick"],
+		});
+		const eventId = `evt-${crypto.randomUUID()}`;
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "schema63.tick",
+				payloadJson: "{}",
+				firedAt: "2026-01-01T00:00:00.000Z",
+			});
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(tx, eventId, "gateway_shutdown", "pre-upgrade shutdown");
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DROP TABLE monitor_first_attempt_bind_observations;
+				DELETE FROM schema_migrations WHERE version > 63 AND version < 1000;
+			`);
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 63 });
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			// Runtime monitor queries reference retry_budget_generation immediately.
+			expect(upgraded.monitors.eventGet(eventId)).toBeDefined();
+		} finally {
+			upgraded.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(after.query("SELECT retry_budget_generation FROM monitor_events WHERE event_id = ?").get(eventId)).toEqual(
+				{ retry_budget_generation: 0 },
+			);
+			expect(
+				after.query("SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?").get(eventId),
+			).toEqual({ retry_budget_generation: 0 });
+			expect(
+				after
+					.query(
+						"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monitor_first_attempt_bind_observations'",
+					)
+					.get(),
+			).toBeTruthy();
+			expect(
+				after.query("SELECT version FROM schema_migrations WHERE version >= 62 AND version < 1000 ORDER BY version").values(),
+			).toEqual([[62], [63], [64], [65], [66], [67]]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a dev schema-65 database applies first-attempt bind observations at schema 66 and repairs the skipped retry-budget migration", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-dev65-to-66-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "schema-65-retry-repair",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["schema65.tick"],
+		});
+		const eventId = `evt-${crypto.randomUUID()}`;
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "schema65.tick",
+				payloadJson: "{}",
+				firedAt: "2026-01-01T00:00:00.000Z",
+			});
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(tx, eventId, "gateway_shutdown", "pre-repair shutdown");
+		});
+		initial.close();
+		const legacy = new Database(path);
+		const appliedAt65 = "2000-01-01T00:00:00.000Z";
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DROP TABLE monitor_first_attempt_bind_observations;
+				DELETE FROM schema_migrations WHERE version IN (64, 66, 67);
+			`);
+			legacy.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 65").run(appliedAt65);
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 65 });
+		} finally {
+			legacy.close();
+		}
+		const applied66Values: string[] = [];
+		for (let reopen = 0; reopen < 2; reopen++) {
+			const repaired = await Store.open(path);
+			try {
+				expect(repaired.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+				expect(repaired.monitors.eventGet(eventId)).toBeDefined();
+				const appliedAt66 = repaired.core.schemaMigrationAppliedAt(66);
+				if (appliedAt66 === undefined) throw new Error("schema 66 applied_at missing");
+				expect(appliedAt66).not.toBe(appliedAt65);
+				expect(repaired.core.schemaMigrationAppliedAt(65)).toBe(appliedAt65);
+				expect(
+					repaired.monitors.firstAttemptBindSummary("1970-01-01T00:00:00.000Z", "2100-01-01T00:00:00.000Z")
+						.coverageStart,
+				).toBe(appliedAt66);
+				applied66Values.push(appliedAt66 as string);
+			} finally {
+				repaired.close();
+			}
+		}
+		expect(applied66Values[1]).toBe(applied66Values[0]);
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(after.query("SELECT retry_budget_generation FROM monitor_events WHERE event_id = ?").get(eventId)).toEqual(
+				{ retry_budget_generation: 0 },
+			);
+			expect(
+				after.query("SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?").get(eventId),
+			).toEqual({ retry_budget_generation: 0 });
+			expect(after.query("SELECT applied_at FROM schema_migrations WHERE version = 65").get()).toEqual({
+				applied_at: appliedAt65,
+			});
+			expect(after.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 65").get()).toEqual({
+				count: 1,
+			});
+			expect(after.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 66").get()).toEqual({
+				count: 1,
+			});
+			expect(after.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 67").get()).toEqual({
+				count: 1,
+			});
+			expect(
+				after
+					.query(
+						"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monitor_first_attempt_bind_observations'",
+					)
+					.get(),
+			).toBeTruthy();
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a 0.5.6 schema-64 database repairs the skipped retry-budget migration while upgrading to schema 67", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v64-repair-66-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "schema-64-repair",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["schema64.tick"],
+		});
+		const eventId = `evt-${crypto.randomUUID()}`;
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "schema64.tick",
+				payloadJson: "{}",
+				firedAt: "2026-01-01T00:00:00.000Z",
+			});
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(tx, eventId, "gateway_shutdown", "pre-repair shutdown");
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DROP TABLE monitor_first_attempt_bind_observations;
+				DELETE FROM schema_migrations WHERE version > 64 AND version < 1000;
+			`);
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 64 });
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.monitors.eventGet(eventId)).toBeDefined();
+			const appliedAt66 = upgraded.core.schemaMigrationAppliedAt(66);
+			if (appliedAt66 === undefined) throw new Error("schema 66 applied_at missing");
+			expect(
+				upgraded.monitors.firstAttemptBindSummary("1970-01-01T00:00:00.000Z", "2100-01-01T00:00:00.000Z").coverageStart,
+			).toBe(appliedAt66);
+		} finally {
+			upgraded.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(after.query("SELECT retry_budget_generation FROM monitor_events WHERE event_id = ?").get(eventId)).toEqual(
+				{ retry_budget_generation: 0 },
+			);
+			expect(
+				after.query("SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?").get(eventId),
+			).toEqual({ retry_budget_generation: 0 });
+			expect(
+				after.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version").values(),
+			).toEqual([[64], [65], [66], [67]]);
+			expect(
+				after
+					.query(
+						"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monitor_first_attempt_bind_observations'",
+					)
+					.get(),
+			).toBeTruthy();
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an existing schema-64 database records fresh migration-65 /monitor cutover and migration-66 observation coverage", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-schema64-monitor-cutover-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const legacyAppliedAt = "2020-01-01T00:00:00.000Z";
+		const raw = new Database(path);
+		try {
+			raw.exec("DROP TABLE monitor_first_attempt_bind_observations; DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000");
+			raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 64").run(legacyAppliedAt);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			const appliedAt65 = upgraded.core.schemaMigrationAppliedAt(65);
+			expect(appliedAt65).toBeDefined();
+			expect(Date.parse(appliedAt65 as string)).toBeGreaterThan(Date.parse(legacyAppliedAt));
+			expect(upgraded.inbox.slackMonitorCommandLegacyCutoffMs()).toBe(
+				Date.parse(appliedAt65 as string) - HISTORY_RETENTION_MS,
+			);
+			const appliedAt66 = upgraded.core.schemaMigrationAppliedAt(66);
+			if (appliedAt66 === undefined) throw new Error("schema 66 applied_at missing");
+			expect(
+				upgraded.monitors.firstAttemptBindSummary("1970-01-01T00:00:00.000Z", "2100-01-01T00:00:00.000Z").coverageStart,
+			).toBe(appliedAt66);
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+function tableColumnNames(database: Database, table: string): string[] {
+	return database
+		.query<{ name: string }, []>(`PRAGMA table_info(${table})`)
+		.all()
+		.map((column) => column.name);
+}
+
+test("a released v0.5.6 schema-64 database upgrades to schema 67 with retry-budget columns and monitor operations", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v056-schema64-retry-budget-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "v056-schema64-retry",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["v056.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "v056.tick",
+				payloadJson: "{}",
+				firedAt: "2026-01-01T00:00:00.000Z",
+			});
+			initial.monitors.eventIncrementAttempts(tx, eventId);
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(tx, eventId, "gateway_shutdown", "pre-v0.5.6 upgrade shutdown");
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DELETE FROM schema_migrations WHERE version = 61;
+				DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000;
+				UPDATE schema_migrations SET applied_at = '2020-01-01T00:00:00.000Z' WHERE version = 64;
+				DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
+				DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
+			`);
+			expect(tableColumnNames(legacy, "monitor_events")).not.toContain("retry_budget_generation");
+			expect(tableColumnNames(legacy, "monitor_failures")).not.toContain("retry_budget_generation");
+			expect(
+				legacy
+					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version")
+					.values(),
+			).toEqual([[56], [57], [59], [60], [62], [63], [64]]);
+			expect(
+				legacy.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+			).toEqual({
+				version: 64,
+			});
+		} finally {
+			legacy.close();
+		}
+
+		const postUpgradeEventId = crypto.randomUUID();
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(upgraded.monitors.eventGet(eventId)).toMatchObject({
+				stage: "failed",
+				dispatch_attempts: 1,
+				retry_budget_generation: 0,
+			});
+			expect(upgraded.transaction((tx) => upgraded.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(
+				true,
+			);
+			expect(upgraded.monitors.eventDispatchAttempts(eventId)).toBe(0);
+
+			upgraded.transaction((tx) => {
+				upgraded.monitors.eventCreate(tx, {
+					eventId: postUpgradeEventId,
+					monitorId: monitor.monitorId,
+					eventType: "v056.tick",
+					payloadJson: "{}",
+					firedAt: "2026-01-02T00:00:00.000Z",
+				});
+				upgraded.monitors.eventIncrementAttempts(tx, postUpgradeEventId);
+				upgraded.monitors.eventUpdate(tx, postUpgradeEventId, "failed");
+				upgraded.monitors.failureRecord(tx, postUpgradeEventId, "authoring_turn_unresolved", "post-upgrade failure");
+			});
+			expect(upgraded.monitors.eventGet(postUpgradeEventId)).toMatchObject({ retry_budget_generation: 0 });
+		} finally {
+			upgraded.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			for (const table of ["monitor_events", "monitor_failures"]) {
+				expect(tableColumnNames(after, table)).toContain("retry_budget_generation");
+			}
+			expect(
+				after
+					.query<{ retry_budget_generation: number }, [string]>(
+						"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
+					)
+					.get(eventId),
+			).toEqual({ retry_budget_generation: 0 });
+			expect(
+				after
+					.query<{ retry_budget_generation: number }, [string]>(
+						"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
+					)
+					.get(postUpgradeEventId),
+			).toEqual({ retry_budget_generation: 0 });
+			expect(
+				after
+					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
+					.values(),
+			).toEqual([[64], [65], [66], [67]]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a base-stamped schema-65 database repairs retry-budget columns before monitor reconciliation", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-base-schema65-retry-budget-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "base-schema65-retry",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["base65.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "base65.tick",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			initial.monitors.eventIncrementAttempts(tx, eventId);
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(tx, eventId, "gateway_shutdown", "base-stamped schema-65 shutdown");
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DROP TABLE monitor_first_attempt_bind_observations;
+				DELETE FROM schema_migrations WHERE version = 61;
+				DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000;
+				UPDATE schema_migrations SET applied_at = '2020-01-01T00:00:00.000Z' WHERE version = 64;
+				DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
+				DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
+			`);
+			// Emulate the base build opening this released v0.5.6 schema-64 database:
+			// base migration 65 commits the reaction cleanup and schema marker without
+			// the retry-budget repair.
+			legacy.transaction(() => {
+				legacy
+					.query(
+						"UPDATE conversation_context SET consumed_at = ? WHERE consumed_at IS NULL AND message_id LIKE 'reaction/%'",
+					)
+					.run(new Date().toISOString());
+				legacy
+					.query("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+					.run(65, new Date().toISOString());
+			})();
+			expect(tableColumnNames(legacy, "monitor_events")).not.toContain("retry_budget_generation");
+			expect(tableColumnNames(legacy, "monitor_failures")).not.toContain("retry_budget_generation");
+			expect(
+				legacy
+					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version")
+					.values(),
+			).toEqual([[56], [57], [59], [60], [62], [63], [64], [65]]);
+			expect(
+				legacy.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+			).toEqual({ version: 65 });
+		} finally {
+			legacy.close();
+		}
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.monitors.eventGet(eventId)).toMatchObject({
+				stage: "failed",
+				dispatch_attempts: 1,
+				retry_budget_generation: 0,
+			});
+			expect(upgraded.monitors.eventsOpen().map((row) => row.event_id)).toContain(eventId);
+			expect(upgraded.monitors.failureBackoffCode(eventId)).toBe("gateway_shutdown");
+			expect(upgraded.transaction((tx) => upgraded.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(
+				true,
+			);
+			expect(upgraded.monitors.eventDispatchAttempts(eventId)).toBe(0);
+		} finally {
+			upgraded.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			for (const table of ["monitor_events", "monitor_failures"]) {
+				expect(tableColumnNames(after, table)).toContain("retry_budget_generation");
+			}
+			expect(
+				after
+					.query<{ retry_budget_generation: number }, [string]>(
+						"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
+					)
+					.get(eventId),
+			).toEqual({ retry_budget_generation: 0 });
+			expect(
+				after
+					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
+					.values(),
+			).toEqual([[64], [65], [66], [67]]);
+			expect(
+				after
+					.query(
+						"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'monitor_first_attempt_bind_observations'",
+					)
+					.get(),
+			).toBeTruthy();
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a dev schema-64 database upgrades to schema 67 idempotently", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-dev-schema64-retry-budget-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "dev-schema64-retry",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["dev64.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "dev64.tick",
+				payloadJson: "{}",
+				firedAt: "2026-01-01T00:00:00.000Z",
+			});
+			initial.monitors.eventIncrementAttempts(tx, eventId);
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(tx, eventId, "gateway_shutdown", "pre-dev64-upgrade shutdown");
+		});
+		initial.close();
+		const schema64 = new Database(path);
+		try {
+			schema64.exec("DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000");
+			expect(
+				schema64.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+			).toEqual({
+				version: 64,
+			});
+			expect(tableColumnNames(schema64, "monitor_events")).toContain("retry_budget_generation");
+			expect(tableColumnNames(schema64, "monitor_failures")).toContain("retry_budget_generation");
+		} finally {
+			schema64.close();
+		}
+
+		const first = await Store.open(path);
+		try {
+			expect(first.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(first.monitors.eventGet(eventId)).toMatchObject({ retry_budget_generation: 0 });
+			expect(first.transaction((tx) => first.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		} finally {
+			first.close();
+		}
+		const replay = new Database(path);
+		try {
+			replay.exec("DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000");
+		} finally {
+			replay.close();
+		}
+		const second = await Store.open(path);
+		try {
+			expect(second.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(second.monitors.eventGet(eventId)).toMatchObject({ retry_budget_generation: 0 });
+			expect(second.transaction((tx) => second.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		} finally {
+			second.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			for (const table of ["monitor_events", "monitor_failures"]) {
+				expect(tableColumnNames(after, table).filter((name) => name === "retry_budget_generation")).toHaveLength(1);
+			}
+			expect(
+				after
+					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
+					.values(),
+			).toEqual([[64], [65], [66], [67]]);
+			const generation = after
+				.query<{ retry_budget_generation: number | null }, [string]>(
+					"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
+				)
+				.get(eventId);
+			expect(generation).toEqual({ retry_budget_generation: 0 });
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a fresh database applies schema 67 with retry-budget columns and working monitor operations", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-fresh-schema65-retry-budget-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		let eventId = "";
+		try {
+			expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			const monitor = new MonitorRegistry(fresh).add({
+				name: "fresh-schema65-retry",
+				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+				eventTypes: ["fresh65.tick"],
+			});
+			eventId = crypto.randomUUID();
+			fresh.transaction((tx) => {
+				fresh.monitors.eventCreate(tx, {
+					eventId,
+					monitorId: monitor.monitorId,
+					eventType: "fresh65.tick",
+					payloadJson: "{}",
+					firedAt: "2026-01-01T00:00:00.000Z",
+				});
+				fresh.monitors.eventIncrementAttempts(tx, eventId);
+				fresh.monitors.eventUpdate(tx, eventId, "failed");
+				fresh.monitors.failureRecord(tx, eventId, "gateway_shutdown", "fresh shutdown");
+			});
+			expect(fresh.monitors.eventGet(eventId)).toMatchObject({ retry_budget_generation: 0 });
+			expect(fresh.transaction((tx) => fresh.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		} finally {
+			fresh.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			for (const table of ["monitor_events", "monitor_failures"]) {
+				expect(tableColumnNames(after, table)).toContain("retry_budget_generation");
+			}
+			expect(
+				after
+					.query<{ retry_budget_generation: number }, [string]>(
+						"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
+					)
+					.get(eventId),
+			).toEqual({ retry_budget_generation: 0 });
+			expect(
+				after
+					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 61 AND version < 1000 ORDER BY version")
+					.values(),
+			).toEqual([[61], [62], [63], [64], [65], [66], [67]]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a schema-63 database upgrades to schema 67 with retry-budget columns and monitor operations", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v63-schema65-retry-budget-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const monitor = new MonitorRegistry(initial).add({
+			name: "schema63-retry",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["schema63.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		initial.transaction((tx) => {
+			initial.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "schema63.tick",
+				payloadJson: "{}",
+				firedAt: "2026-01-01T00:00:00.000Z",
+			});
+			initial.monitors.eventIncrementAttempts(tx, eventId);
+			initial.monitors.eventUpdate(tx, eventId, "failed");
+			initial.monitors.failureRecord(tx, eventId, "gateway_shutdown", "pre-schema63-upgrade shutdown");
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DELETE FROM schema_migrations WHERE version > 63 AND version < 1000;
+				DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
+				DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
+			`);
+			expect(
+				legacy.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+			).toEqual({
+				version: 63,
+			});
+		} finally {
+			legacy.close();
+		}
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.monitors.eventGet(eventId)).toMatchObject({
+				stage: "failed",
+				dispatch_attempts: 1,
+				retry_budget_generation: 0,
+			});
+			expect(upgraded.transaction((tx) => upgraded.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(
+				true,
+			);
+			expect(upgraded.monitors.eventDispatchAttempts(eventId)).toBe(0);
+		} finally {
+			upgraded.close();
+		}
+		const after = new Database(path, { readonly: true });
+		try {
+			for (const table of ["monitor_events", "monitor_failures"]) {
+				expect(tableColumnNames(after, table)).toContain("retry_budget_generation");
+			}
+			expect(
+				after
+					.query<{ retry_budget_generation: number }, [string]>(
+						"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
+					)
+					.get(eventId),
+			).toEqual({ retry_budget_generation: 0 });
+			expect(
+				after
+					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 63 AND version < 1000 ORDER BY version")
+					.values(),
+			).toEqual([[63], [64], [65], [66], [67]]);
 		} finally {
 			after.close();
 		}

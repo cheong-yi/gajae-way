@@ -52,6 +52,7 @@ import {
 	isPermanentBindFailure,
 	isPermanentRefusal,
 	isSessionBusy,
+	isSilentReply,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
 	modelRefusalCode,
@@ -765,6 +766,10 @@ function relayUnavailableTrackerKey(opRef: string): string {
  * First miss of a terminal operation's result text. Durable so the bounded
  * recovery window still expires after a gateway restart instead of restarting.
  */
+function heldOutputKey(opRef: string): string {
+	return `held-output:${opRef}`;
+}
+
 function terminalTextMissKey(opRef: string): string {
 	return `terminal_text_miss:${opRef}`;
 }
@@ -956,6 +961,40 @@ function stalledExitOwner(store: Store, owner: StalledExitOwner) {
 	}
 }
 
+function stalledAnswerKey(opRef: string): string {
+	return `${stalledExitProofKey(opRef)}:answer`;
+}
+
+type ExitOwner = NonNullable<ReturnType<typeof stalledExitOwner>>;
+
+function matchesExitOwner(row: ExitOwner, current: ExitOwner): boolean {
+	return (
+		row.opRef === current.opRef &&
+		row.originKey === current.originKey &&
+		row.sessionId === current.sessionId &&
+		row.epoch === current.epoch &&
+		row.repo === current.repo &&
+		row.authority?.identity === current.authority.identity &&
+		row.authority?.canonicalAgentDir === current.authority.canonicalAgentDir
+	);
+}
+
+// Transcript evidence cannot authorize closure. Only read it after independently
+// confirming producer exit for the same operation and broker.
+function stalledAnswer(store: Store, owner: StalledExitOwner): string | undefined {
+	const current = stalledExitOwner(store, owner);
+	const raw = store.core.metaGet(stalledAnswerKey(owner.opRef));
+	if (!current || !raw) return undefined;
+	try {
+		const row = JSON.parse(raw);
+		if (row?.stopReason === "stop" && typeof row.text === "string" && row.text.trim() && matchesExitOwner(row, current))
+			return row.text;
+	} catch {
+		// Unreadable evidence keeps the failure notice.
+	}
+	return undefined;
+}
+
 function confirmedStalledExit(store: Store, owner: StalledExitOwner): boolean {
 	const current = stalledExitOwner(store, owner);
 	const raw = store.core.metaGet(stalledExitProofKey(owner.opRef));
@@ -966,13 +1005,7 @@ function confirmedStalledExit(store: Store, owner: StalledExitOwner): boolean {
 			proof !== null &&
 			proof.version === 1 &&
 			(proof.outcome === "terminated" || proof.outcome === "already_gone") &&
-			proof.opRef === current.opRef &&
-			proof.originKey === current.originKey &&
-			proof.sessionId === current.sessionId &&
-			proof.epoch === current.epoch &&
-			proof.repo === current.repo &&
-			proof.authority?.identity === current.authority.identity &&
-			proof.authority?.canonicalAgentDir === current.authority.canonicalAgentDir
+			matchesExitOwner(proof, current)
 		);
 	} catch {
 		return false;
@@ -1105,6 +1138,7 @@ export function completeInboundTurn(
 	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
+	if (changed === 1) store.core.metaDelete(stalledAnswerKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
 	if (changed === 1) store.core.metaDelete(holdRequiresExitKey(opRef));
 	if (changed === 1) store.core.metaDelete(holdActivityProvenanceKey(opRef));
@@ -1125,6 +1159,7 @@ export function completeInboundTurn(
 		clearSubmissionRetryMeta(store, trigger.origin_key, trigger.message_id);
 	if (changed === 1) store.core.metaDelete(terminalTextMissKey(opRef));
 	if (changed === 1) store.core.metaDelete(toolBoundaryEndKey(opRef));
+	if (changed === 1) store.core.metaDelete(heldOutputKey(opRef));
 	return changed;
 }
 
@@ -1159,6 +1194,8 @@ export function retryInboundTurn(
 	const changed = store.inbox.turnRequeue(tx, opRef);
 	if (changed > 0 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
+	if (changed > 0) store.core.metaDelete(stalledAnswerKey(opRef));
+	if (changed > 0) store.core.metaDelete(heldOutputKey(opRef));
 	// The requeued turn gets a fresh opRef, so nothing else would clear this one's outage evidence.
 	if (changed > 0) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	return attempt;
@@ -1339,7 +1376,7 @@ export interface PersonaTurnLifecycle {
 	steerContextMessageId?(row: InboundMessageRow): string | undefined;
 	/** The steer landed in the session (durably, context consumed): release transient ownership. */
 	onSteerAccepted?(input: PersonaSteerInput): void | Promise<void>;
-	onFrame?(input: PersonaTailFrameInput): boolean | void | Promise<boolean | void>;
+	onFrame?(input: PersonaTailFrameInput): boolean | void | "held" | Promise<boolean | void | "held">;
 	onTerminal?(input: PersonaTerminalInput): unknown;
 	/**
 	 * The operation finished but its answer is still pending: the trigger settles
@@ -2706,6 +2743,16 @@ type BoundTurn = PersonaTurnIdentity & {
 	brokerGeneration: number;
 	tail?: TailHandle;
 	lifecycle: PersonaTurnLifecycle;
+	/**
+	 * Exact texts of human messages steered into this turn (#914). Only a user
+	 * row echoing one of them arms mid-work delivery; tool results, the turn's
+	 * own prompt, watch wakes and lane reports never do. Keyed by clientRef to
+	 * preserve identical occurrences without rearming a consumed transport replay.
+	 * Undefined values retain the identity of already-consumed occurrences.
+	 */
+	humanSteerTexts: Map<string, string | undefined>;
+	/** A replayed host user row cannot consume another identical pending steer. */
+	seenUserEventIds: Set<string>;
 	retired: boolean;
 	detached: boolean;
 	/** Relay handle and connection epoch confirmed closed on a status read; status skips that relay until it reconnects (#969). */
@@ -2753,12 +2800,6 @@ type BoundTurn = PersonaTurnIdentity & {
 	stallHostTerminated?: boolean;
 	/** SIGTERM was accepted, but the host process has not yet been confirmed exited. */
 	stallHostTerminating?: boolean;
-	/**
-	 * The transcript showed, before the stall cutoff stopped the host, that the
-	 * reply the owned relay delivered ended with stopReason "stop" (#768). A
-	 * stopped host answers no transcript read, so closure cannot probe it later.
-	 */
-	stallReplyConcluded?: boolean;
 	/** Original authority captured before signalling; never refreshed into a new broker's proof. */
 	stallExitOwner?: NonNullable<ReturnType<typeof stalledExitOwner>>;
 	/** A stalled retired hold already attempted its one allowed host termination. */
@@ -2775,6 +2816,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	endedAtToolBoundary?: boolean;
 	/** Uncorrelated (agent-owned) lifecycle boundaries that arrived before this turn armed its successor observer. */
 	earlyAgentRunLifecycle?: Array<"agent_start" | "agent_end" | "agent_failed">;
+	/** The latest assistant frame contained local speech withheld until settlement. */
+	lastAssistantHeld?: boolean;
 	/** A tool ran during this turn; replaying its trigger could repeat external side effects. */
 	hadToolActivity: boolean;
 	/** A permission request may already have displayed an approval panel for this turn. */
@@ -4006,7 +4049,7 @@ class OriginActor {
 			sessionId,
 			triggerMessageId: trigger.message_id,
 		};
-		let found = await this.#readLateTerminalText(turn, sessionId);
+		let found = await this.#readLateTerminalText(turn, sessionId, expired);
 		if (this.#stopped || this.#manager.stopped) return;
 		if (current.legacyNotice && found !== "lost" && isLegacyTerminalFallbackNotice(found?.text)) {
 			const receipt = database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0));
@@ -4093,6 +4136,7 @@ class OriginActor {
 	async #readLateTerminalText(
 		turn: InboundTurn,
 		sessionId: string,
+		recoverTranscript = false,
 	): Promise<{ readonly text: string; readonly report: StatusReport } | "lost" | undefined> {
 		const port = this.#manager.port;
 		const repo = this.#manager.repo;
@@ -4112,7 +4156,18 @@ class OriginActor {
 				isCurrent: () => !this.#stopped && !this.#manager.stopped,
 			});
 			if (output.status === "proven") return { text: output.text, report };
-			if (output.status === "unavailable" && output.definitiveLoss === true) return "lost";
+			const definitiveLoss = output.status === "unavailable" && output.definitiveLoss === true;
+			if (recoverTranscript || definitiveLoss) {
+				const recovered = await this.#recoverTerminalTextFromTranscript({
+					sessionId,
+					opRef: turn.opRef,
+					epoch: turn.epoch,
+					notBeforeMs,
+					notAfterMs: report.status.terminalAt,
+				});
+				if (recovered !== undefined) return { text: recovered, report };
+			}
+			if (definitiveLoss) return "lost";
 			this.#manager.log(
 				`terminal_text_late_miss origin=${this.originKey} opRef=${turn.opRef} reason=${output.code}`,
 				"info",
@@ -4372,10 +4427,15 @@ class OriginActor {
 			turn,
 			...(tail ? { tail } : {}),
 			lifecycle,
+			humanSteerTexts: new Map(),
+			seenUserEventIds: new Set(),
 			retired,
 			detached,
 			tailTerminalObserved: false,
 			replyVisible: false,
+			...(this.#manager.database.core.metaGet(heldOutputKey(turn.opRef)) === undefined
+				? {}
+				: { lastAssistantHeld: true }),
 			hadToolActivity: true,
 			permissionRequestObserved: false,
 			agentErrorRetryScheduled: false,
@@ -5033,6 +5093,8 @@ class OriginActor {
 			turn,
 			tail,
 			lifecycle,
+			humanSteerTexts: new Map(),
+			seenUserEventIds: new Set(),
 			retired: false,
 			detached: false,
 			tailTerminalObserved: false,
@@ -5803,6 +5865,10 @@ class OriginActor {
 			};
 			let outcome: "accepted" | "refused" | "ambiguous" = "accepted";
 			let failure: unknown;
+			// Registered before transport: the echo may arrive before the acceptance receipt.
+			const humanSteerText = isHumanSteer(row) ? steer.text.trim() : undefined;
+			if (humanSteerText && !current.humanSteerTexts.has(clientRef))
+				current.humanSteerTexts.set(clientRef, humanSteerText);
 			// The transport can fail AFTER the request landed (CLI killed mid-print,
 			// socket reset). The clientRef is durable on the gjc side, so replaying
 			// it returns the recorded outcome instead of delivering twice. Only an
@@ -5845,6 +5911,7 @@ class OriginActor {
 				return false;
 			}
 			if (outcome === "refused") {
+				if (humanSteerText) current.humanSteerTexts.delete(clientRef);
 				// Keep the row pending for the next turn in this session. Do not
 				// repeatedly offer a refused row on each running-turn tick.
 				this.#deferredSteerOpRef = current.turn.opRef;
@@ -7037,6 +7104,11 @@ class OriginActor {
 	 */
 	async #recoverFailedTurnAnswer(bound: BoundTurn): Promise<string | undefined> {
 		const port = this.#manager.port;
+		const heldProvenance =
+			bound.lastAssistantHeld === true ||
+			this.#manager.database.core.metaGet(heldOutputKey(bound.turn.opRef)) !== undefined;
+		if (heldProvenance && bound.lastAssistantText !== undefined)
+			return (await this.#lastAssistantIsAnswering(bound)) ? bound.lastAssistantText : undefined;
 		if (bound.replyVisible || bound.lastAssistantText !== undefined) return undefined;
 		if (!port.fetchAssistantSince || bound.dispatchedAtMs === undefined) return undefined;
 		try {
@@ -7047,7 +7119,10 @@ class OriginActor {
 				...this.#liveRelay(bound),
 			});
 			const text = found?.text?.trim();
-			if (!text) return undefined;
+			if (!text || !found) return undefined;
+			// A transcript row without a concluded stop reason is not a terminal
+			// answer: never publish held partial narration as the failed turn's reply.
+			if (found.stopReason !== "stop") return undefined;
 			this.#manager.log(
 				`failed_turn_answer_recovered origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} chars=${text.length}`,
 			);
@@ -7055,6 +7130,57 @@ class OriginActor {
 		} catch (error) {
 			this.#manager.log(
 				`failed_turn_answer_probe_failed origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} detail=${safeDiagnostic(error)}`,
+			);
+			return undefined;
+		}
+	}
+
+	/**
+	 * Reads the turn's last spoken assistant row when its operation-owned result is
+	 * no longer recoverable. Transcript rows are not operation receipts, so this is
+	 * only the last resort before posting a placeholder notice. The row must fall
+	 * inside this turn's startedAt..terminalAt interval: a settled turn can share its
+	 * session with a later turn, and that turn's answer must never be attributed to
+	 * this one. The lower bound is strict because the floor and transcript rows use
+	 * the host clock: the default skew tolerance would admit an earlier turn's answer
+	 * stamped just before startedAt, which preferSpoken prefers over a current silent row.
+	 */
+	async #recoverTerminalTextFromTranscript(input: {
+		readonly sessionId: string;
+		readonly opRef: string;
+		readonly epoch: number;
+		readonly notBeforeMs: number | undefined;
+		readonly notAfterMs: number | undefined;
+		readonly relay?: TailHandle;
+	}): Promise<string | undefined> {
+		const port = this.#manager.port;
+		if (
+			!port.fetchAssistantSince ||
+			input.notBeforeMs === undefined ||
+			typeof input.notAfterMs !== "number" ||
+			!Number.isFinite(input.notAfterMs) ||
+			input.notAfterMs <= 0
+		)
+			return undefined;
+		try {
+			const found = await port.fetchAssistantSince({
+				sessionId: input.sessionId,
+				repo: this.#manager.repo,
+				notBeforeMs: input.notBeforeMs,
+				notAfterMs: input.notAfterMs,
+				preferSpoken: true,
+				strictLowerBound: true,
+				...(input.relay ? { relay: input.relay } : {}),
+			});
+			const text = found?.text;
+			if (typeof text !== "string" || isSilentReply(text)) return undefined;
+			this.#manager.log(
+				`terminal_text_transcript_recovered origin=${this.originKey} epoch=${input.epoch} opRef=${input.opRef} chars=${text.length}`,
+			);
+			return text;
+		} catch (error) {
+			this.#manager.log(
+				`terminal_text_transcript_probe_failed origin=${this.originKey} epoch=${input.epoch} opRef=${input.opRef} detail=${safeDiagnostic(error)}`,
 			);
 			return undefined;
 		}
@@ -7152,8 +7278,7 @@ class OriginActor {
 			return false;
 		}
 		// Read the stopReason proof while the host can still serve the transcript.
-		bound.stallReplyConcluded =
-			bound.lastAssistantText !== undefined && (await this.#lastAssistantIsAnswering(bound)) === true;
+		const concluded = bound.lastAssistantText !== undefined && (await this.#lastAssistantIsAnswering(bound)) === true;
 		if (!canTerminate()) {
 			this.#clearStallReconciliation(bound);
 			return false;
@@ -7176,6 +7301,13 @@ class OriginActor {
 			repo: this.#manager.repo,
 		});
 		if (!exitOwner) return false;
+		const answerKey = stalledAnswerKey(bound.turn.opRef);
+		if (concluded)
+			this.#manager.database.core.metaSet(
+				answerKey,
+				JSON.stringify({ ...exitOwner, stopReason: "stop", text: bound.lastAssistantText }),
+			);
+		else this.#manager.database.core.metaDelete(answerKey);
 		let result: TerminateHostOutcome;
 		try {
 			result = await port.terminateHost({
@@ -7366,6 +7498,23 @@ class OriginActor {
 				);
 			return;
 		}
+		// The tail marks every user row as a steer candidate; only the echo of a
+		// human message this turn injected is one (consumed once).
+		if (frame.steerEcho) {
+			const echoed = messageText(frame.payload.content)?.trim();
+			let human = false;
+			const replay = frame.eventId !== undefined && bound.seenUserEventIds.has(frame.eventId);
+			if (frame.eventId !== undefined) bound.seenUserEventIds.add(frame.eventId);
+			if (!replay && echoed !== undefined) {
+				for (const [clientRef, text] of bound.humanSteerTexts) {
+					if (text !== echoed) continue;
+					bound.humanSteerTexts.set(clientRef, undefined);
+					human = true;
+					break;
+				}
+			}
+			if (!human) frame = { ...frame, steerEcho: false };
+		}
 		if ((bound.retired || retired) && !bound.answerWanted) {
 			if (frame.assistantText) this.#recordStaleOutput(bound);
 		} else {
@@ -7387,6 +7536,12 @@ class OriginActor {
 				};
 			else if (frame.rawKind === "tool_execution_end") bound.openTool = undefined;
 			const replyVisible = await bound.lifecycle.onFrame?.({ ...bound, frame });
+			if (frame.assistantText && !frame.steerEcho) {
+				bound.lastAssistantHeld = replyVisible === "held";
+				const heldKey = heldOutputKey(bound.turn.opRef);
+				if (replyVisible === "held") this.#manager.database.core.metaSet(heldKey, "1");
+				else if (replyVisible === true) this.#manager.database.core.metaDelete(heldKey);
+			}
 			if (replyVisible === true) bound.replyVisible = true;
 			if (!bound.lifecycle.onFrame && frame.assistantText && frame.eventId && !frame.steerEcho) {
 				const key = `${sessionId}:${frame.eventId}`;
@@ -7801,6 +7956,18 @@ class OriginActor {
 						);
 					}
 				}
+				if (text === undefined && bound.stallHostTerminated) {
+					const owner = {
+						opRef: bound.turn.opRef,
+						originKey: this.originKey,
+						sessionId: bound.sessionId,
+						epoch: bound.epoch,
+						repo: this.#manager.repo,
+					};
+					// A terminal status can arrive after exit but before settlement. Keep
+					// the durable stop answer unless stronger terminal evidence replaced it.
+					if (confirmedStalledExit(this.#manager.database, owner)) text = stalledAnswer(this.#manager.database, owner);
+				}
 				const toolBoundaryEnd = bound.tailTerminalObserved && bound.endedAtToolBoundary === true;
 				const yieldRecorded = this.#yieldRecorded(bound.sessionId, bound.epoch, bound.turn.opRef);
 				if (
@@ -7872,22 +8039,35 @@ class OriginActor {
 						};
 						await bound.lifecycle.onAnswerPending?.(bound);
 					} else {
-						const requested = this.#humanRequestInTurn(bound.turn.opRef);
-						this.#manager.log(
-							`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs} notice=${requested ? "resend" : "internal"}`,
-							"warn",
-						);
-						// The operation completed, so silence is not a valid answer: settle its
-						// trigger with one notice instead of holding the turn forever.
-						// A turn no human request took part in gets no resend advice: repeating
-						// an internal event could duplicate work (#993).
-						const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
-						text = this.#manager.renderLocalizedNotice(
-							requested ? "turn.completed.text_unrecoverable" : "turn.completed.internal_text_unrecoverable",
-							undefined,
-							triggerRow ?? undefined,
-							this.originKey,
-						);
+						const recovered = await this.#recoverTerminalTextFromTranscript({
+							sessionId: bound.sessionId,
+							opRef: bound.turn.opRef,
+							epoch: bound.epoch,
+							notBeforeMs,
+							notAfterMs: report.status.terminalAt,
+							relay: this.#liveRelay(bound).relay,
+						});
+						if (!this.#stillTracked(bound) || this.#quarantinedTurn(bound.turn.opRef)) return;
+						if (recovered !== undefined) {
+							text = recovered;
+						} else {
+							const requested = this.#humanRequestInTurn(bound.turn.opRef);
+							this.#manager.log(
+								`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs} notice=${requested ? "resend" : "internal"}`,
+								"warn",
+							);
+							// The operation completed, so silence is not a valid answer: settle its
+							// trigger with one notice instead of holding the turn forever.
+							// A turn no human request took part in gets no resend advice: repeating
+							// an internal event could duplicate work (#993).
+							const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+							text = this.#manager.renderLocalizedNotice(
+								requested ? "turn.completed.text_unrecoverable" : "turn.completed.internal_text_unrecoverable",
+								undefined,
+								triggerRow ?? undefined,
+								this.originKey,
+							);
+						}
 					}
 				}
 				if (text !== undefined && bound.lifecycle.onTerminal) {
@@ -7943,7 +8123,16 @@ class OriginActor {
 					await this.#releaseForSubmissionRetry(bound);
 					return;
 				}
-				const recoveredText = await this.#recoverFailedTurnAnswer(bound);
+				const owner = {
+					opRef: bound.turn.opRef,
+					originKey: this.originKey,
+					sessionId: bound.sessionId,
+					epoch: bound.epoch,
+					repo: this.#manager.repo,
+				};
+				const recoveredText =
+					(bound.stallHostTerminated ? stalledAnswer(this.#manager.database, owner) : undefined) ??
+					(await this.#recoverFailedTurnAnswer(bound));
 				if (!this.#stillTracked(bound)) return;
 				if (bound.lifecycle.onFailure) {
 					// A recovered answer is delivered through the terminal slot like
@@ -8348,6 +8537,8 @@ class OriginActor {
 	}
 
 	async #settleAfterTerminal(bound: BoundTurn, resetApplied = false): Promise<void> {
+		bound.humanSteerTexts.clear();
+		bound.seenUserEventIds.clear();
 		if (this.#observer && this.#observer.epoch !== this.#epoch()) await this.#closeObserver("epoch_changed");
 		if (this.#observer?.sessionId === bound.sessionId && (bound.stallHostTerminated || bound.stallHostTerminating))
 			await this.#closeObserver("host_terminated");
@@ -8588,10 +8779,13 @@ class OriginActor {
 			const message =
 				"the session running this turn produced no terminal event before the stall deadline; the request was not resent";
 			try {
-				// A delivered reply that properly concluded (stopReason "stop", probed
-				// before the host was stopped) already answered the user: no notice.
-				// An unreadable or non-"stop" transcript keeps the notice (fail safe).
-				const forceFailureNotice = bound.stallReplyConcluded !== true;
+				// A reply that properly concluded (stopReason "stop", probed before the
+				// host was stopped) is the turn's answer: it is delivered through the
+				// terminal slot (mid-work text no longer reached chat on its own, #914)
+				// and no notice follows. An unreadable or non-"stop" transcript keeps
+				// the notice (fail safe).
+				const recoveredText = stalledAnswer(database, owner);
+				const forceFailureNotice = !recoveredText;
 				if (!forceFailureNotice)
 					this.#manager.log(
 						`stall_turn_answered_properly origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} last_stop_reason=stop`,
@@ -8600,6 +8794,7 @@ class OriginActor {
 				await bound.lifecycle.onFailure?.({
 					...bound,
 					error: new GjcRuntimeError(`session_unavailable: ${message}`, { code: "session_unavailable", message }),
+					...(recoveredText ? { recoveredText } : {}),
 					forceFailureNotice,
 				});
 			} catch (error) {
@@ -8829,6 +9024,8 @@ class OriginActor {
 
 	/** Drops actor tracking for a turn that is already closed durably, then serves anything queued behind it. */
 	async #forgetClosed(bound: BoundTurn): Promise<void> {
+		bound.humanSteerTexts.clear();
+		bound.seenUserEventIds.clear();
 		this.#holdSweeps.delete(bound.turn.opRef);
 		this.#producerPresentLogged.delete(bound.turn.opRef);
 		this.#clearStallReconciliation(bound);
@@ -9280,6 +9477,9 @@ function terminalError(
 	openTool?: { readonly name: string; readonly elapsedMs: number },
 	evidence?: FailedTurnEvidence,
 ): GjcRuntimeError {
+	const outcome = status.status.outcome;
+	const providerCode = typeof outcome?.providerCode === "string" ? sanitizeDiagnostic(outcome.providerCode) : "";
+	const provider = providerCode ? { providerCode } : {};
 	if (evidence?.reason === "provider_rate_limited") {
 		// The reset instant rides the line so the owner is told when resending can work.
 		const terminalAt = status.status.terminalAt;
@@ -9288,12 +9488,17 @@ function terminalError(
 				? new Date(terminalAt + evidence.retryAfterMs).toISOString()
 				: undefined;
 		const message = `model provider rate limit reached${retryAt ? `; retry after ${retryAt}` : ""}`;
-		return new GjcRuntimeError(`provider_rate_limited: ${message}`, { code: "provider_rate_limited", message });
+		return new GjcRuntimeError(`provider_rate_limited: ${message}`, {
+			code: "provider_rate_limited",
+			...provider,
+			message,
+		});
 	}
 	if (evidence?.reason === "provider_quota_exhausted") {
 		const message = "model provider quota/billing is exhausted (HTTP 402); switch the model preset";
 		return new GjcRuntimeError(`provider_quota_exhausted: ${message}`, {
 			code: "provider_quota_exhausted",
+			...provider,
 			message,
 		});
 	}
@@ -9305,7 +9510,6 @@ function terminalError(
 		return new GjcRuntimeError(`provider_refusal: ${message}`, { code: "provider_refusal", message });
 	}
 	const failure = status.status.error;
-	const outcome = status.status.outcome;
 	const code = sanitizeDiagnostic(failure?.code ?? outcome?.code ?? "") || undefined;
 	const reported =
 		sanitizeDiagnostic(failure?.message ?? outcome?.message ?? "") ||
@@ -9320,6 +9524,7 @@ function terminalError(
 		: reported;
 	return new GjcRuntimeError(`${code ? `${code}: ` : ""}${message}`, {
 		...(code ? { code } : {}),
+		...provider,
 		message,
 	});
 }
@@ -9386,7 +9591,10 @@ function isRetryableError(status: StatusReport, openTool?: boolean): boolean {
  * the turn's single final answer: batched messages then all got one late reply
  * instead of an answer to each as it arrived. It therefore asks for the
  * steered message to be answered in its own (mid-work) reply first, and only
- * then to resume the original request. #167 still closes the steer window the
+ * then to resume the original request. When a steer is injected and the
+ * assistant responds, that response is delivered mid-turn. All other
+ * mid-work assistant text is suppressed; the final answer is delivered at
+ * turn end. #167 still closes the steer window the
  * moment that reply is consumer-visible, so the next message starts its own
  * turn instead of piling onto this one.
  *
@@ -9430,6 +9638,18 @@ function hasPersistedImages(imagesJson: string | null): boolean {
 	} catch {
 		return true;
 	}
+}
+
+function isHumanSteer(row: InboundMessageRow): boolean {
+	if (row.source !== "platform") return false;
+	// Handoffs and both kinds of wake share the platform inbox. Their requester
+	// is not a speaker in this conversation, even if the relay names one.
+	const engagement = row.engagement_json ? JSON.parse(row.engagement_json) : undefined;
+	if (engagement?.handoff !== undefined || engagement?.internalWatchWake || engagement?.authorIsBot) return false;
+	// The local operator has no platform author ID.
+	return (
+		row.origin_key.startsWith("loopback/") || (typeof engagement?.authorId === "string" && !!engagement.authorId.trim())
+	);
 }
 
 function laneSteerText(row: InboundMessageRow, lifecycle?: PersonaTurnLifecycle): string {
@@ -9554,6 +9774,17 @@ function ownedTerminalFrame(frame: TailFrame): boolean {
 		(frame.rawKind === "agent_end" || frame.rawKind === "agent_failed") &&
 		(frame.commandId !== undefined || frame.turnId !== undefined)
 	);
+}
+
+/** The text blocks of a message_end row's content, joined. */
+function messageText(content: unknown): string | undefined {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return undefined;
+	const texts = content.flatMap((block) => {
+		const record = block as { type?: unknown; text?: unknown } | null;
+		return record?.type === "text" && typeof record.text === "string" ? [record.text] : [];
+	});
+	return texts.length > 0 ? texts.join("") : undefined;
 }
 
 function positiveInteger(value: number | undefined, fallback: number, name: string): number {

@@ -83,7 +83,7 @@ import {
 	unavailableCompactionPort,
 } from "./compaction";
 import { readMonitorProcedure } from "./procedure";
-import type { MonitorRegistry } from "./registry";
+import { MONITOR_PENDING_SESSION_RESET_PREFIX, type MonitorRegistry, monitorPendingSessionResetKey } from "./registry";
 import { cronMatches, nextCronFire } from "./triggers/cron";
 
 function cronPeriodMs(monitor: MonitorRecord, firedAt: string): number | undefined {
@@ -226,7 +226,9 @@ type DispatchFailureCode =
  * does not apply: `session_busy` and the classified prior-run-busy terminal
  * failure sent nothing (and the roll moves the next attempt to a fresh session),
  * while `gateway_shutdown` was this process's own stop (#225: the next boot
- * re-dispatches at once). All still consume the dispatch budget.
+ * re-dispatches at once). `gateway_shutdown` also refunds its dispatch attempt
+ * in `#interruptClaims`, so repeated supervisor restarts cannot exhaust the
+ * retry budget for monitor work that never failed on its own (#998).
  */
 const BACKOFF_EXEMPT_FAILURES: ReadonlySet<string> = new Set<DispatchFailureCode>([
 	"session_busy",
@@ -308,6 +310,8 @@ class AuthoringResultUnavailableError extends Error {
 		this.code = code;
 	}
 }
+
+class FirstAttemptBindObservationUnconfirmedError extends Error {}
 
 export interface MonitorDispatchFailure {
 	readonly eventId: string;
@@ -445,6 +449,8 @@ export class MonitorPropagator {
 	/** Re-entrancy guard: only one reconcile sweep may run at a time in this process. */
 	#reconciling = false;
 	#retiredSweep: Promise<void> | undefined;
+	#retiredSweepPending = false;
+	#retiredSweepDrain = false;
 	/** Shared by inline and background retirement attempts in this process. */
 	#retiringKeys = new Set<string>();
 	/** In-flight dispatch promises per event, for awaitable submission. */
@@ -575,6 +581,95 @@ export class MonitorPropagator {
 	}
 
 	/**
+	 * Recreates every bound monitor session origin for this monitor. Used when a
+	 * monitor's explicit model override is cleared while no gateway default remains:
+	 * `session.setModel` can apply a new model but cannot unset one, so an existing
+	 * bound session would otherwise keep running the old model. Rotation is
+	 * serialized per origin with dispatch and retires the old host through the
+	 * existing idle-fenced cleanup path.
+	 */
+	async recreateMonitorSessions(
+		monitorId: string,
+		reason: string,
+		options: { readonly requirePending?: boolean } = {},
+	): Promise<void> {
+		const monitor = this.#registry.get(monitorId);
+		if (!monitor) {
+			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
+			return;
+		}
+		const origins = new Map<string, OriginRef>();
+		const eventTypes = new Set<string>(monitor.eventTypes);
+		eventTypes.add(CATCH_ALL_EVENT_ORIGIN.conversationId);
+		for (const eventType of eventTypes) {
+			const origin = monitorOriginForEvent(monitor, eventType);
+			origins.set(originKey(origin), origin);
+		}
+		// Also sweep persisted origins for event types removed from the monitor:
+		// re-adding a type must not resurrect a session that still holds the old model.
+		for (const origin of this.#database.bindings.monitorSessionOrigins(monitor.monitorId)) {
+			origins.set(originKey(origin), origin);
+		}
+		for (const [key, origin] of origins) {
+			await this.#sessionPort.runExclusive(key, async () => {
+				if (
+					options.requirePending &&
+					this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) === undefined
+				)
+					return;
+				this.#rotateMonitorSessionLocked(origin, monitor.monitorId, reason);
+			});
+		}
+		// Retain the durable intent until every bound origin has been rotated; a
+		// crash mid-loop replays the whole idempotent sweep next boot.
+		this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
+		this.#startRetiredSessionSweep(true);
+	}
+
+	/** Recover durable model-clear session resets before any monitor dispatch. */
+	async recoverPendingModelResets(): Promise<void> {
+		const keys = this.#database.core.metaKeysInRange(
+			MONITOR_PENDING_SESSION_RESET_PREFIX,
+			`${MONITOR_PENDING_SESSION_RESET_PREFIX}\uffff`,
+		);
+		for (const key of keys) {
+			const monitorId = key.slice(MONITOR_PENDING_SESSION_RESET_PREFIX.length);
+			await this.recreateMonitorSessions(monitorId, "model_default_changed", { requirePending: true });
+		}
+	}
+
+	#rotateMonitorSessionLocked(origin: OriginRef, monitorId: string, reason: string): void {
+		const key = originKey(origin);
+		const current = this.#database.bindings.getSessionRecord(key);
+		if (!current?.sessionId) return;
+		const retired = {
+			sessionId: current.sessionId,
+			epoch: current.epoch,
+			retiredAt: this.#now(),
+		};
+		this.#database.transaction((tx) => {
+			this.#database.core.metaSet(`monitor_retired_session:${key}:${current.sessionId}`, JSON.stringify(retired));
+			this.#database.core.metaDelete(monitorContextBudgetArmKey(key));
+			this.#database.core.metaDelete(monitorRollHandoffKey(key));
+			this.#database.bindings.rotateEpoch(tx, key, JSON.stringify(origin));
+		});
+		this.#appliedModels.delete(current.sessionId);
+		this.#appliedServiceTiers.delete(current.sessionId);
+		const state = this.#safetyState(key);
+		state.pendingRoll = undefined;
+		state.lastContextTokens = undefined;
+		state.stalledSessionId = undefined;
+		state.contextFailures = 0;
+		state.executorFailures = 0;
+		state.orphanedExecutorFailures = 0;
+		state.protocolFailures = 0;
+		state.busyFailures = 0;
+		state.priorRunBusyFailures = 0;
+		state.turns = 0;
+		console.info(`monitor session recreated for ${key} (monitor ${monitorId}): reason=${reason}`);
+	}
+
+	/**
 	 * Event payload as the authoring turn sees it. A `memory.debloat` event is
 	 * scanned at dispatch, not at fire, so the list reflects the corpus the turn
 	 * will actually edit and the cron tick never blocks on a tree walk.
@@ -627,7 +722,7 @@ export class MonitorPropagator {
 				stoppedAt,
 			});
 			this.#database.transaction((tx) => {
-				this.#database.monitors.eventFencedFail(
+				const failed = this.#database.monitors.eventFencedFail(
 					tx,
 					eventId,
 					claim.leaseId,
@@ -635,7 +730,15 @@ export class MonitorPropagator {
 					"gateway_shutdown",
 					`dispatch interrupted by gateway shutdown (gateway_shutdown): the authoring turn was still in flight when the gateway stopped at ${stoppedAt}; its session host may outlive this process ${evidence}`,
 					now,
+					false,
+					{ preserveExistingFailure: true },
 				);
+				// A controlled stop is not an authoring failure; keep the event's retry budget
+				// intact so repeated healthcheck restarts cannot push it to failed_no_retry.
+				// If a normal dispatch failure already committed while this attempt awaited
+				// failure handling, shutdown loses: preserve the original diagnostic and the
+				// attempt it consumed instead of appending a backoff-exempt row and refunding.
+				if (failed) this.#database.monitors.eventRefundShutdownAttempt(tx, eventId);
 				this.#database.monitors.eventReleaseLease(tx, eventId, claim.leaseId);
 			});
 			console.error(`monitor dispatch interrupted by shutdown: event ${eventId} session=${sessionId ?? "unbound"}`);
@@ -868,6 +971,7 @@ export class MonitorPropagator {
 		this.reconcileCoverage();
 		this.reapStale();
 		this.#startRetiredSessionSweep();
+		await this.recoverPendingModelResets();
 		if (this.#reconciling) {
 			// Yield once so a caller racing the first sweep observes its claimed work
 			// rather than an artificial pre-bind microtask gap in the shared port.
@@ -916,8 +1020,9 @@ export class MonitorPropagator {
 			for (const batch of this.#batches.values()) for (const id of batch.eventIds) resumedAuthoringEvents.add(id);
 			for (const candidate of this.#database.monitors.eventsOpen()) {
 				if (resumedAuthoringEvents.has(candidate.event_id)) continue;
-				const row = this.#database.monitors.eventGet(candidate.event_id);
-				if (!row) continue;
+				const loaded = this.#database.monitors.eventGet(candidate.event_id);
+				if (!loaded) continue;
+				let row = loaded;
 				// A closing propagator starts no new dispatch: the rows stay recoverable
 				// for the next boot's sweep instead of being claimed by a dying process.
 				if (this.#closing) break;
@@ -959,6 +1064,20 @@ export class MonitorPropagator {
 					// process must not re-author concurrently. Only unclaimed events
 					// are reclaimed here (the dispatcher acquires its own lease).
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
+					const legacyCompensated =
+						row.stage === "failed" &&
+						// Legacy (pre-#998) gateway_shutdown rows consumed dispatch attempts without
+						// refunding. Compensate unmarked shutdown rows from the current retry
+						// budget before cap terminalization so pre-pointer interruptions recover;
+						// pointer-bearing rows keep their saved-operation path.
+						this.#database.transaction((tx) =>
+							this.#database.monitors.eventCompensateLegacyShutdownAttempt(tx, row.event_id),
+						);
+					if (legacyCompensated) {
+						const refreshed = this.#database.monitors.eventGet(row.event_id);
+						if (!refreshed) continue;
+						row = refreshed;
+					}
 					const expiredPointer = this.#expiredScheduledRetry(row);
 					const exhausted = row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS;
 					const disposition =
@@ -1081,7 +1200,7 @@ export class MonitorPropagator {
 					if (
 						row.stage === "failed" &&
 						this.#now() - Date.parse(row.updated_at) < (MONITOR_EVENT_RETRY_BACKOFF_MS[row.dispatch_attempts] ?? 0) &&
-						!BACKOFF_EXEMPT_FAILURES.has(this.#database.monitors.failure(row.event_id)?.code ?? "")
+						!BACKOFF_EXEMPT_FAILURES.has(this.#database.monitors.failureBackoffCode(row.event_id) ?? "")
 					)
 						continue;
 					const eventIds = this.#savedBatch(row, resumedAuthoringEvents) ?? [row.event_id];
@@ -1521,6 +1640,10 @@ export class MonitorPropagator {
 			);
 			return;
 		}
+		// A durable model-clear reset runs before any dispatch for this monitor,
+		// even if startup reconciliation has not reached it yet.
+		if (this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) !== undefined)
+			await this.recreateMonitorSessions(monitor.monitorId, "model_default_changed", { requirePending: true });
 		// A second interruption between per-event fences must not split a
 		// recovered catch-up batch. The lease ID still identifies this attempt.
 		const priorBatch = rows[0]?.batch_id;
@@ -1674,6 +1797,7 @@ export class MonitorPropagator {
 			let dispatchPhase = "bind";
 			let dispatchOperation: string | undefined;
 			let dispatchOperationArgs: Record<string, unknown> | undefined;
+			let bindAttemptCounts: Map<string, number> | undefined;
 			// Registered before the per-origin queue: an event still waiting for its
 			// turn is just as interrupted by a shutdown as one mid-request.
 			for (const row of claimed)
@@ -1688,6 +1812,10 @@ export class MonitorPropagator {
 			// One generic port owns all same-origin authoring serialization; monitor
 			// leases remain active while a prior call is awaiting a terminal receipt.
 			await this.#sessionPort.runExclusive(sessionOriginKey, async () => {
+				// Close the race where a reset was committed while this dispatch was
+				// waiting behind the origin lock.
+				if (this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) !== undefined)
+					this.#rotateMonitorSessionLocked(sessionOrigin, monitor.monitorId, "model_default_changed");
 				// The pre-claim stage records prior dispatch. Reconcile spends retry
 				// budget even for admitted rows that have never reached a session.
 				const replayedBatch = claimed.some((row) => row.stage !== "admitted");
@@ -1881,6 +2009,19 @@ export class MonitorPropagator {
 									epoch: boundEpoch,
 									hasModel: effectiveModel !== undefined,
 								};
+								// Reserve durable attempt counts first, then commit the invocation marker
+								// at the bind call boundary. A crash between the two leaves a stale
+								// reservation that restart reconciliation discards instead of hiding the
+								// first physical bind failure behind attempt count 2.
+								bindAttemptCounts = this.#database.transaction(() => {
+									const counts = new Map<string, number>();
+									for (const row of claimed)
+										counts.set(row.event_id, this.#database.monitors.eventRecordBindAttempt(row.event_id));
+									return counts;
+								});
+								this.#database.transaction(() => {
+									for (const row of claimed) this.#database.monitors.eventMarkBindAttemptInvoked(row.event_id);
+								});
 								binding = await this.#sessionPort.bind({
 									originKey: sessionOriginKey,
 									epoch: boundEpoch,
@@ -1935,32 +2076,64 @@ export class MonitorPropagator {
 									);
 
 									if (safety.bindTimeoutFailures >= MONITOR_BIND_TIMEOUT_REBIND_THRESHOLD) {
-										const rotation = this.#database.transaction((tx) => {
-											const pendingCreateScopeCount = this.#database.bindings.pendingSessionCreateCount(
-												sessionOriginKey,
-												MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES,
-												tx,
-											);
-											if (pendingCreateScopeCount >= MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES)
-												return { rotated: false as const, pendingCreateScopeCount };
-
-											const retired = this.#database.bindings.getSessionRecord(sessionOriginKey);
-											if (retired?.sessionId) {
-												this.#database.core.metaSet(
-													`monitor_retired_session:${sessionOriginKey}:${retired.sessionId}`,
-													JSON.stringify({
-														sessionId: retired.sessionId,
-														epoch: retired.epoch,
-														retiredAt: this.#now(),
-													}),
+										// A successful inline rebind is still a retry, not a first-attempt success.
+										const firstPhysicalBindRows = claimed.filter((row) => bindAttemptCounts?.get(row.event_id) === 1);
+										const recordFirstAttemptObservation =
+											firstPhysicalBindRows.length > 0 &&
+											failureCode(bindError, classifyAuthoringFailure(bindError), "bind") === "session_bind_failed";
+										const bindDiagnostic = recordFirstAttemptObservation ? cliFailureDiagnostic(bindError) : undefined;
+										const bindOperation = bindDiagnostic?.operation ?? dispatchOperation ?? "unknown";
+										const bindSubcommand = bindDiagnostic?.cliSubcommand ?? "unknown";
+										let rotation:
+											| { readonly rotated: false; readonly pendingCreateScopeCount: number }
+											| { readonly rotated: true; readonly pendingCreateScopeCount: number; readonly epoch: number };
+										try {
+											rotation = this.#database.transaction((tx) => {
+												const transitionAt = now();
+												const pendingCreateScopeCount = this.#database.bindings.pendingSessionCreateCount(
+													sessionOriginKey,
+													MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES,
+													tx,
 												);
-											}
-											return {
-												rotated: true as const,
-												pendingCreateScopeCount,
-												epoch: this.#database.bindings.rotateEpoch(tx, sessionOriginKey),
-											};
-										});
+												if (pendingCreateScopeCount >= MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES)
+													return { rotated: false as const, pendingCreateScopeCount };
+												// Confirm the first-attempt observation before rotating, using one
+												// timestamp for the lease fence and insert. A fenced insert that
+												// cannot confirm durable evidence must defer the transition.
+												if (recordFirstAttemptObservation) {
+													for (const row of firstPhysicalBindRows) {
+														const recorded = this.#database.monitors.eventFencedFirstAttemptBindObservation(
+															tx,
+															row.event_id,
+															leaseId,
+															bindOperation,
+															bindSubcommand,
+															transitionAt,
+														);
+														if (!recorded) throw new FirstAttemptBindObservationUnconfirmedError();
+													}
+												}
+												const retired = this.#database.bindings.getSessionRecord(sessionOriginKey);
+												if (retired?.sessionId) {
+													this.#database.core.metaSet(
+														`monitor_retired_session:${sessionOriginKey}:${retired.sessionId}`,
+														JSON.stringify({
+															sessionId: retired.sessionId,
+															epoch: retired.epoch,
+															retiredAt: transitionAt,
+														}),
+													);
+												}
+												const epoch = this.#database.bindings.rotateEpoch(tx, sessionOriginKey);
+												return { rotated: true as const, pendingCreateScopeCount, epoch };
+											});
+										} catch (error) {
+											if (!(error instanceof FirstAttemptBindObservationUnconfirmedError)) throw error;
+											console.error(
+												`monitor bind recovery deferred for ${sessionOriginKey}: first-attempt observation could not be confirmed under the live lease`,
+											);
+											throw bindError;
+										}
 										if (!rotation.rotated) {
 											console.error(
 												`monitor bind recovery held for ${sessionOriginKey}: pending session.create scopes=${rotation.pendingCreateScopeCount}/${MAX_PENDING_MONITOR_SESSION_CREATE_SCOPES}; retrying the current epoch`,
@@ -1982,17 +2155,7 @@ export class MonitorPropagator {
 										// cross-epoch escalation duplicates. Each new epoch starts with a fresh streak.
 										safety.escalatedForCurrentStreak = false;
 										this.#safety.set(sessionOriginKey, safety);
-										// A successful inline rebind is still a retry, not a first-attempt success.
-										if (
-											rebindAttempts === 0 &&
-											failureCode(bindError, classifyAuthoringFailure(bindError), "bind") === "session_bind_failed" &&
-											claimed.some(
-												(row) =>
-													row.dispatch_attempts === 0 &&
-													this.#database.monitors.eventLiveLeaseOwner(row.event_id, now()) === leaseId,
-											)
-										)
-											recordFirstAttemptBindFailure();
+										if (recordFirstAttemptObservation) recordFirstAttemptBindFailure();
 										continue;
 									}
 								}
@@ -2709,6 +2872,9 @@ export class MonitorPropagator {
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
 							if (recovered.has(row.event_id)) continue;
+							const bindAttempt = dispatchPhase === "bind" ? bindAttemptCounts?.get(row.event_id) : undefined;
+							const dispatchAttempt = row.dispatch_attempts + 1;
+							const attempt = bindAttempt ?? dispatchAttempt;
 							const failed = this.#database.monitors.eventFencedFail(
 								tx,
 								row.event_id,
@@ -2725,7 +2891,8 @@ export class MonitorPropagator {
 									...(Object.keys(cliDiagnostic).length === 0 ? { operation_args: dispatchOperationArgs } : {}),
 									sessionId: boundSessionId ?? null,
 									origin: sessionOriginKey,
-									attempt: row.dispatch_attempts + 1,
+									attempt,
+									...(dispatchPhase === "bind" ? { dispatch_attempt: dispatchAttempt } : {}),
 								})}`,
 								now(),
 								false,
@@ -2745,7 +2912,7 @@ export class MonitorPropagator {
 					if (
 						transitionedFailure &&
 						code === "session_bind_failed" &&
-						claimed.some((row) => row.stage === "admitted") &&
+						claimed.some((row) => bindAttemptCounts?.get(row.event_id) === 1) &&
 						!firstAttemptBindFailureRecorded
 					)
 						recordFirstAttemptBindFailure();
@@ -3542,20 +3709,46 @@ export class MonitorPropagator {
 	retiredSessionSweepSettled(): Promise<void> {
 		return this.#retiredSweep ?? Promise.resolve();
 	}
-	#startRetiredSessionSweep(): void {
-		if (this.#closing || this.#retiredSweep) return;
+	#startRetiredSessionSweep(drain = false): void {
+		if (this.#closing) return;
+		if (drain) {
+			this.#retiredSweepDrain = true;
+			this.#retiredSweepPending = true;
+		} else if (this.#retiredSweep) {
+			return;
+		} else {
+			this.#retiredSweepPending = true;
+		}
+		if (this.#retiredSweep) return;
 		this.#retiredSweep = this.#sweepRetiredSessions()
 			.catch(() => console.error("monitor retired session sweep failed"))
 			.finally(() => {
 				this.#retiredSweep = undefined;
+				if (this.#retiredSweepPending) this.#startRetiredSessionSweep();
 			});
 	}
 	/** Removed monitors have no future dispatch, but their retired hosts still need cleanup. */
 	async #sweepRetiredSessions(): Promise<void> {
-		await this.#retireRolledSessions();
+		let followingPass = false;
+		while (!this.#closing) {
+			const drain = this.#retiredSweepDrain;
+			this.#retiredSweepPending = false;
+			const more = await this.#retireRolledSessions(undefined, drain && followingPass);
+			if (this.#closing) return;
+			if (this.#retiredSweepPending || (drain && more)) {
+				followingPass = true;
+				continue;
+			}
+			this.#retiredSweepDrain = false;
+			return;
+		}
 	}
-	/** Bound both sweep paths to two attempts, with shared fair ordering and counter repair. */
-	async #retireRolledSessions(sessionOriginKey?: string): Promise<void> {
+	/**
+	 * Bound each sweep path to two attempts, with shared fair ordering and counter repair.
+	 * Returns whether another pass should try still-unattempted retired records; follow-up
+	 * passes only take unattempted records so held hosts do not spin inside one sweep.
+	 */
+	async #retireRolledSessions(sessionOriginKey?: string, unattemptedOnly = false): Promise<boolean> {
 		try {
 			const prefix = sessionOriginKey ? `monitor_retired_session:${sessionOriginKey}:` : "monitor_retired_session:";
 			const records = this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`).flatMap((key) => {
@@ -3602,14 +3795,20 @@ export class MonitorPropagator {
 				});
 				lastAttemptAt = records.length;
 			}
-			for (const pending of records.filter(({ key }) => !this.#retiringKeys.has(key)).slice(0, 2)) {
+			const eligible = records.filter(
+				({ key, record }) => !this.#retiringKeys.has(key) && (!unattemptedOnly || record.lastAttemptAt === undefined),
+			);
+			for (const pending of eligible.slice(0, 2)) {
 				if (this.#closing) break;
 				lastAttemptAt = Math.min(Number.MAX_SAFE_INTEGER, Math.max(this.#now(), lastAttemptAt + 1));
 				await this.#attemptRetiredSession(pending, lastAttemptAt);
 			}
+			if (this.#closing) return false;
+			return eligible.slice(2).some(({ record }) => record.lastAttemptAt === undefined);
 		} catch {
 			// Retirement availability must never prevent authoring or monitor recovery.
 			console.error(`monitor retired session sweep for ${sessionOriginKey ?? "all origins"}: outcome=error`);
+			return false;
 		}
 	}
 	/** Final synchronous authorization protects close without taking a dispatch lock. */

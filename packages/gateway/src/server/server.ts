@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { type GatewayStoppingMarker, writeGatewayStoppingMarker } from "@gajae-gateway/home";
 import { validatePromptImages } from "@gajae-gateway/images";
 import {
 	type AdapterOwnersParams,
@@ -14,6 +15,7 @@ import {
 	encodeFrame,
 	type Frame,
 	FrameDecoder,
+	GATEWAY_STARTING_GRACE_MS,
 	type HelloPayload,
 	isChatPlatform,
 	isPlatformMessageId,
@@ -158,6 +160,7 @@ import {
 } from "../orchestrator/session-principal";
 import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
+	deterministicHeldLocalDeliveryId,
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
 	deterministicPostDeliveryId,
@@ -166,6 +169,7 @@ import {
 import { getServiceDirectory, laneLastCommits, utf8Prefix, WorkLaneManager } from "../orchestrator/work-lane";
 import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
+import { readGatewayRestartHistory } from "../restart-history";
 import type { Store } from "../store";
 import {
 	type ConversationContextRow,
@@ -217,6 +221,11 @@ import {
 	modelChangeRefusedText,
 	ProviderModelCatalog,
 } from "./model-command";
+import {
+	applyMonitorModelCommand,
+	monitorModelCommandReceiptKey,
+	parseMonitorModelCommandReceipt,
+} from "./monitor-model-command";
 import { checkOutboundFile, deterministicFileDeliveryId } from "./outbound-files";
 import { type PanelResponseKind, PermissionPanels } from "./permission-panels";
 import { RestartNotices, restartNoticeText } from "./restart-notice";
@@ -372,7 +381,7 @@ export interface GatewayServerOptions {
 	/** Canonical persona workspace (symlinks resolved); defaults to `<home>/workspace`. */
 	readonly workspace?: string;
 	readonly startedAt?: string;
-	readonly onStop?: () => void | Promise<void>;
+	readonly onStop?: (reason?: string) => void | Promise<void>;
 	readonly persona?: PersonaLoader;
 	/** Durable SLO recorder started only after the Unix socket is listening. */
 	readonly slo?: SloRecorder;
@@ -402,8 +411,16 @@ export interface GatewayServerOptions {
 	readonly reconcileIntervalMs?: number;
 	/** Mid-work speech gating configuration (issue #71). */
 	readonly interimSpeech?: { readonly maxPerTurn?: number; readonly minGapMs?: number };
+	/** Gateway lease token owned by the booted process, for the cross-process stopping marker. */
+	readonly leaseToken?: string;
+	/** Test seam for the async stopping-marker write; production writes through the home layout. */
+	readonly writeStoppingMarker?: (home: string, marker: GatewayStoppingMarker) => Promise<void>;
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
 	readonly secretGuard?: SecretGuard;
+	/** Test seam: pre-listener monitor startup operation; production starts the monitor runtime. */
+	readonly monitorStartup?: () => Promise<void>;
+	/** Test seam: pre-listener monitor startup deadline; production uses GATEWAY_STARTING_GRACE_MS. */
+	readonly monitorStartupDeadlineMs?: number;
 }
 interface InboundContext {
 	readonly turnId: string;
@@ -620,7 +637,7 @@ interface Runtime {
 	readonly requesterAnswerDestinations: Map<string, Connection>;
 	/** Terminal reply deliveries remain a restart barrier after their actor settles. */
 	readonly restartTerminalDeliveryIds: Set<string>;
-	/** Read-only runtime-cycle projection (ops.cycle); owns no writes. */
+	/** Runtime-cycle projection (ops.cycle); persists only bounded gate episode timestamps. */
 	readonly cycle: RuntimeCycleProjector;
 	/** Admission cap and retirement for `work.run` lanes. */
 	readonly lanes: LaneGovernor;
@@ -859,6 +876,49 @@ function assertFirstmateCorrectionWire(value: unknown): asserts value is WorkFir
 	assertFirstmateThreadWire(value.thread, "firstmateCorrection.thread");
 }
 
+async function markGatewayStopping(options: GatewayServerOptions): Promise<void> {
+	try {
+		const writeMarker = options.writeStoppingMarker ?? writeGatewayStoppingMarker;
+		await writeMarker(options.config.home, {
+			pid: process.pid,
+			sinceMs: Date.now(),
+			...(options.leaseToken === undefined ? {} : { token: options.leaseToken }),
+		});
+	} catch (error) {
+		console.warn(`gateway stopping marker could not be written: ${diagnostic(error)}`);
+	}
+}
+
+function disposeFailedStartup(runtime: Runtime): void {
+	clearInterval(runtime.reconcileTimer);
+	clearInterval(runtime.deliverySweepTimer);
+	clearInterval(runtime.panelExpirySweepTimer);
+	clearInterval(runtime.stallTimer);
+	clearInterval(runtime.contextMaintenanceTimer);
+	clearInterval(runtime.memoryOpsCleanupTimer);
+	runtime.stopRetention();
+	runtime.monitorRuntime.cancel();
+}
+
+async function awaitMonitorStartup(runtime: Runtime, options: GatewayServerOptions): Promise<void> {
+	const deadlineMs = options.monitorStartupDeadlineMs ?? GATEWAY_STARTING_GRACE_MS;
+	const startup = (options.monitorStartup ?? (() => runtime.monitorRuntime.start()))();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			startup,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					runtime.monitorRuntime.cancel();
+					reject(new Error(`gateway monitor startup deadline exceeded after ${deadlineMs}ms`));
+				}, deadlineMs);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
 export async function startUnixServer(options: GatewayServerOptions): Promise<GatewayServer> {
 	try {
 		await unlink(options.config.socketPath);
@@ -866,8 +926,13 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
 	const runtime = createRuntime(options);
-	void runtime.memory.initialize();
-	await runtime.monitorRuntime.start();
+	try {
+		void runtime.memory.initialize();
+		await awaitMonitorStartup(runtime, options);
+	} catch (error) {
+		disposeFailedStartup(runtime);
+		throw error;
+	}
 	// Catch-up admissions must supersede stale unattempted slots before recovery dispatches them.
 	void runtime.monitors.reconcile();
 	let stopping = false;
@@ -897,16 +962,22 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			clearInterval(runtime.contextMaintenanceTimer);
 			clearInterval(runtime.memoryOpsCleanupTimer);
 			runtime.stopRetention();
-			// Stop accepting new sockets first, but keep existing sockets alive. Then
-			// quiesce every admitted producer before taking the final writer snapshot.
+			// Stop accepting new sockets first, but keep existing sockets alive. Close
+			// monitor admission and stop trigger sources before the async stopping-marker
+			// write, so no webhook or trigger can admit new work during that await.
 			listener.stop(false);
 			runtime.stopBrokerGenerationListener?.();
-			runtime.monitorRuntime.cancel();
+			// Suspend monitor dispatch at the start of shutdown, not after unrelated
+			// requests finish draining, so no new authoring turn starts under teardown.
+			runtime.monitors.dispose();
 			runtime.personaSessions.beginDrain();
+			// Publish the stopping marker before awaiting potentially slow monitor
+			// teardown so liveness probes never mistake this lease for a stalled boot.
+			await markGatewayStopping(options);
+			await runtime.monitorRuntime.stop();
 			await runtime.work.stop();
 			await Promise.all([...runtime.requests]);
 			await Promise.all([...runtime.memoryOperationTasks]);
-			await runtime.monitorRuntime.stop();
 			// Stop persona admission before draining both producers; monitor results
 			// can still persist inbound rows, but they remain queued for the next boot.
 			await Promise.all([runtime.personaSessions.drain(), runtime.monitors.drain()]);
@@ -921,7 +992,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			);
 			listener.stop(true);
 			await settleMemory(runtime);
-			await options.onStop?.();
+			await options.onStop?.(reason);
 		})();
 		return stopPromise;
 	};
@@ -1073,17 +1144,25 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			clearInterval(runtime.contextMaintenanceTimer);
 			clearInterval(runtime.memoryOpsCleanupTimer);
 			runtime.stopRetention();
+			// Close monitor admission and stop trigger sources before the async
+			// stopping-marker write, so no webhook or trigger can admit new work during
+			// that await.
+			runtime.monitors.dispose();
+			runtime.stopBrokerGenerationListener?.();
+			// Suspend monitor dispatch at the start of shutdown, not after unrelated
+			// requests finish draining, so no new authoring turn starts under teardown.
+			runtime.personaSessions.beginDrain();
+			// Publish the stopping marker before awaiting potentially slow monitor
+			// teardown so liveness probes never mistake this lease for a stalled boot.
+			await markGatewayStopping(options);
+			await runtime.monitorRuntime.stop();
 			// Announce the start of stdio shutdown; the stream remains open during teardown.
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
-			runtime.stopBrokerGenerationListener?.();
-			runtime.monitorRuntime.cancel();
-			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			// Same producer quiescence as the Unix server: in-flight stdio requests are
 			// tracked and awaited before persona/tail/broker teardown.
 			await Promise.all([...runtime.requests]);
 			await Promise.all([...runtime.memoryOperationTasks]);
-			await runtime.monitorRuntime.stop();
 			// Stop persona admission before draining both producers; monitor results
 			// can still persist inbound rows, but they remain queued for the next boot.
 			await Promise.all([runtime.personaSessions.drain(), runtime.monitors.drain()]);
@@ -1091,7 +1170,7 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			await options.broker?.stop();
 			connection.close();
 			await settleMemory(runtime);
-			await options.onStop?.();
+			await options.onStop?.(reason);
 			await connection.settle();
 		})();
 		return stopPromise;
@@ -1542,6 +1621,13 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
 	);
 	const reconcileTimer = setInterval(() => {
+		try {
+			const persistenceError = runtime.cycle.observeGateEpisodes();
+			if (persistenceError !== undefined)
+				console.error(`cycle gate observation persistence failed: ${persistenceError}`);
+		} catch (error) {
+			console.error(`cycle gate observation failed: ${diagnostic(error)}`);
+		}
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
 		void personaReconcile().catch((error: unknown) =>
@@ -1710,6 +1796,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			gjcVersion: () => options.broker?.gjcVersion,
 			brokerRespawnChurn: () =>
 				typeof options.broker?.respawnChurn === "function" ? options.broker.respawnChurn() : false,
+			maxObservationGapMs: Math.max(2 * (options.reconcileIntervalMs ?? 60_000), 1_000),
 		}),
 		lanes,
 		work,
@@ -2016,6 +2103,12 @@ async function handleFrame(
 				connectedAt: new Date().toISOString(),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "negotiated", payload: result.negotiated });
+			// Liveness probes only need gateway.status. Skipping the delivery sweep keeps
+			// the probe cheap and free of ledger side effects during incidents (#998).
+			// The client name is diagnostic and free-form, so never let it suppress
+			// replay for a connection that declared an adapter platform: a custom or
+			// configured adapter may legitimately share the probe's name.
+			if (connection.client?.name === "gajaeway-cli-status" && !connection.adapterDeclared) return;
 			const sweepStartedAt = performance.now();
 			const sweep = (() => {
 				try {
@@ -2115,6 +2208,7 @@ async function handleRequest(
 					startedAt: gatewayStartedAt,
 					schemaVersion: options.database.schemaVersion,
 					forkSchemaVersion: options.database.forkSchemaVersion,
+					restartHistory: readGatewayRestartHistory(options.config.home),
 					readiness: (() => {
 						const drainId = runtime.personaSessions.restartDrainId;
 						if (drainId !== undefined) {
@@ -3348,7 +3442,7 @@ async function handleRequest(
 						targetMessageId?: unknown;
 						emoji?: unknown;
 						action?: unknown;
-						engagement?: { authorId?: unknown; authorName?: unknown };
+						engagement?: { authorId?: unknown; authorName?: unknown; authorIsBot?: unknown };
 				  }
 				| undefined;
 			let origin: ReturnType<typeof validateOriginRef>;
@@ -3379,6 +3473,24 @@ async function handleRequest(
 			const targetMessageId = params.targetMessageId.trim();
 			const authorId = params.engagement.authorId;
 			const actor = typeof params.engagement.authorName === "string" ? params.engagement.authorName : undefined;
+			// Adapters must state whether the reactor is a bot. A legacy adapter that
+			// omits classification is rejected rather than treating an unclassified bot
+			// as a person after the schema migration has already run.
+			if (typeof params.engagement?.authorIsBot !== "boolean")
+				throw new ProtocolError("invalid_params", "engagement.reaction requires engagement.authorIsBot classification");
+			// Bot reactions (our own progress markers and other bots' automation) are not
+			// conversation input: recording them buries human messages under reaction
+			// add/remove noise in the next turn's unread block.
+			const reactorIsBot = params.engagement.authorIsBot;
+			if (reactorIsBot) {
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { recorded: false, engaged: false },
+				});
+				return;
+			}
 			// A REMOVAL means the reactor took the signal back. It is recorded as its own
 			// entry instead of erasing the add, because the persona may already have read
 			// the add: the honest record is "reacted, then un-reacted", not "never reacted".
@@ -3707,7 +3819,12 @@ function claimInboundWatches(
 					`${origin.platform} ${origin.kind} ${origin.conversationId}`,
 				sender: watchSender ?? "unknown sender",
 			}),
-			engagementJson: JSON.stringify({ mentioned: false, group: watcherOrigin.kind !== "dm", handoff: provenance }),
+			engagementJson: JSON.stringify({
+				mentioned: false,
+				group: watcherOrigin.kind !== "dm",
+				handoff: provenance,
+				internalWatchWake: true,
+			}),
 			receivedAt: matchedAt,
 		});
 		if (!accepted) throw new Error(`watch wake ${wakeId} already exists before watch ${watch.watch_id} fired`);
@@ -4018,7 +4135,9 @@ async function sendChat(
 			userText === "/reset" ||
 			userText === "/restart" ||
 			userText === "/model" ||
-			userText.startsWith("/model "))
+			userText.startsWith("/model ") ||
+			userText === "/monitor" ||
+			userText.startsWith("/monitor "))
 	)
 		throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 	let origin: ReturnType<typeof validateOriginRef>;
@@ -4051,6 +4170,18 @@ async function sendChat(
 		});
 		return;
 	}
+	const sweptDuplicate = (id: string): boolean => {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
+		if (sweptOrigin === undefined) return false;
+		if (sweptOrigin === key) return true;
+		if (
+			origin.kind === "channel" &&
+			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
+				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
+		)
+			return true;
+		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	};
 	const threadFollowUp = paneOrFollowUpThread(origin, key, options.database);
 	const replyToMessageId =
 		typeof params.engagement?.replyTo?.messageId === "string" && params.engagement.replyTo.messageId
@@ -4116,7 +4247,147 @@ async function sendChat(
 		}
 		return;
 	}
-	if (params.text === "/restart") {
+	if (userText === "/monitor" || userText.startsWith("/monitor ")) {
+		// `/monitor model` changes a scheduled monitor's model, the same authority
+		// as `/model`: engagement authorization first, then the owner gate.
+		if (
+			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
+			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: false },
+			});
+			return;
+		}
+		const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+		const receiptKey =
+			origin.platform !== "loopback" && inboundMessageId
+				? monitorModelCommandReceiptKey(key, inboundMessageId)
+				: undefined;
+		const replayReceipt = (): boolean => {
+			const receipt = receiptKey
+				? parseMonitorModelCommandReceipt(options.database.core.metaGet(receiptKey))
+				: undefined;
+			if (!receipt) return false;
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: receipt.turnId, engaged: true },
+			});
+			const delivery = runtime.delivery.prepare(
+				receipt.turnId,
+				origin,
+				receipt.text,
+				receipt.replyToMessageId,
+				receipt.deliveryId,
+			);
+			if (delivery) broadcastDelivery(runtime, delivery);
+			return true;
+		};
+		if (replayReceipt()) return;
+		// Before `/monitor` was extracted as a command, an addressed message was
+		// persisted as ordinary chat under its mention-thread origin. A recovered
+		// Slack message from that version must be acknowledged as already accepted,
+		// not reinterpreted as a fresh monitor mutation, even after inbox retention
+		// pruned its row and left only the sweep's durable identity marker.
+		if (
+			receiptKey &&
+			inboundMessageId &&
+			(options.database.inbox.messageExists(inboundMessageId) ||
+				options.database.inbox.slackSweptOrigin(inboundMessageId) !== undefined ||
+				(origin.platform === "discord" && sweptDuplicate(inboundMessageId)))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
+		// A pre-/monitor Slack binary handled such a message as ordinary chat and its
+		// older sweep deleted the inbox row without a durable marker. Messages older
+		// than the upgrade cutover are legacy history, not a fresh command.
+		if (receiptKey && inboundMessageId && origin.platform === "slack") {
+			const legacyCutoffMs = options.database.inbox.slackMonitorCommandLegacyCutoffMs();
+			const messageTimestampMs = slackMessageTimestampMs(inboundMessageId);
+			if (legacyCutoffMs !== undefined && messageTimestampMs !== undefined && messageTimestampMs < legacyCutoffMs) {
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { turnId: null, engaged: true },
+				});
+				return;
+			}
+		}
+		const sharedOrigin = origin.platform !== "loopback" && origin.kind !== "dm";
+		const providerModels = sharedOrigin ? [] : await (runtime.providerModels?.list() ?? []);
+		// A concurrent replay of this message can finish while the catalog loads;
+		// recheck its durable receipt before mutating or minting another delivery.
+		if (replayReceipt()) return;
+		const turnId = crypto.randomUUID();
+		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
+		const outcome = await applyMonitorModelCommand(userText, {
+			registry: runtime.registry,
+			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
+			configModel: runtime.config.model,
+			providerModels,
+			sharedOrigin,
+			...(receiptKey && deliveryId
+				? {
+						persistReceipt: (outcome) => {
+							const stored = {
+								text: outcome.text,
+								turnId,
+								deliveryId,
+								...(replyToMessageId ? { replyToMessageId } : {}),
+								...(outcome.changed
+									? {
+											effect: {
+												monitorId: outcome.changed.monitorId,
+												model: outcome.changed.model ?? null,
+												effectiveModelChanged: outcome.effectiveModelChanged === true,
+												recreatedSessions: Boolean(outcome.recreateSessions),
+											},
+										}
+									: {}),
+							};
+							options.database.core.metaSet(receiptKey, JSON.stringify(stored));
+						},
+					}
+				: {}),
+		});
+		if (outcome.recreateSessions)
+			await runtime.monitors.recreateMonitorSessions(outcome.recreateSessions.monitorId, "model_default_changed");
+		if (outcome.changed && outcome.effectiveModelChanged) void runtime.monitorRuntime.refresh();
+		const payload = {
+			turnId,
+			origin,
+			role: "assistant" as const,
+			text: outcome.text,
+			final: true,
+			...(replyToMessageId ? { replyToMessageId } : {}),
+		};
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: payload.turnId, engaged: true },
+		});
+		if (origin.platform === "loopback")
+			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
+		else if (deliveryId) {
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId, deliveryId);
+			if (delivery) broadcastDelivery(runtime, delivery);
+		}
+		return;
+	}
+	if (userText === "/restart") {
 		// Owner-only: restarts the gateway process. The supervisor (launchd
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
@@ -4232,7 +4503,7 @@ async function sendChat(
 			});
 		return;
 	}
-	if (params.text === "/new" || params.text === "/reset") {
+	if (userText === "/new" || userText === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
 		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {
@@ -4322,18 +4593,6 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
-	const sweptDuplicate = (id: string): boolean => {
-		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
-		if (sweptOrigin === undefined) return false;
-		if (sweptOrigin === key) return true;
-		if (
-			origin.kind === "channel" &&
-			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
-				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
-		)
-			return true;
-		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
-	};
 	// Discord history returns the original ID even when only an edit triggered a turn.
 	// Both adapter paths render the same text, so match that revision, not every future edit.
 	// Older Discord adapters omit `recovery` during cursor replay; derive the
@@ -4972,9 +5231,9 @@ async function createInboundTurnLifecycle(
 	let assistantDeliveryStarted = false;
 	let reactionTokensSeen = false;
 	const maxTurnParts = 10;
-	// Mid-work speech gate (issue #71/#351): holds back pure procedural narration and
-	// near-repeats; count/pacing limits apply only when configured.
-	const interimSpeech = new InterimSpeechGate(options.interimSpeech);
+	// Mid-work speech gate (issue #71/#914): delivers mid-work assistant text only
+	// when it responds to a human steer echoed in frame.steerEcho.
+	const interimSpeech = new InterimSpeechGate();
 	/**
 	 * Raw messages whose reaction tokens have already been claimed this turn. The
 	 * terminal path re-runs over text the tail already shipped as interim (to
@@ -5296,14 +5555,89 @@ async function createInboundTurnLifecycle(
 			deliveredParts.length,
 		);
 	};
-	/** [POST:] parts seen in mid-work speech, keyed `<target key>\n<body>`, posted at the turn's end. */
-	const heldPosts = new Map<string, { body: string; post: NonNullable<PlannedPart["post"]> }>();
 	/** [POST:] parts the final answer itself carried; a held copy of one is not posted twice. */
 	const terminalPosts = new Set<string>();
 	/** A refused [POST:] part is logged once, not on every pass over the same text. */
 	const postRefusalsLogged = new Set<string>();
 	/** Requested paths this turn already handled, so the terminal pass and the cap see each file once. */
 	const filesHandled = new Set<string>();
+	/** Held attachment requests are validated and delivered through the normal terminal file path. */
+	const heldFilesMetaKey = `held-files:${input.turn.opRef}`;
+	const heldMediaMetaKey = `held-media:${input.turn.opRef}`;
+	const heldPostsMetaKey = `held-posts:${input.turn.opRef}`;
+	const heldLocalMetaKey = `held-local:${input.turn.opRef}`;
+	const readMetaList = (metaKey: string): string[] => {
+		const raw = options.database.core.metaGet(metaKey);
+		if (!raw) return [];
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
+		} catch {
+			return [];
+		}
+	};
+	const writeMetaList = (metaKey: string, values: Iterable<string>) => {
+		const list = [...values];
+		if (list.length === 0) options.database.core.metaDelete(metaKey);
+		else options.database.core.metaSet(metaKey, JSON.stringify(list));
+	};
+	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
+	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
+	const readHeldPosts = (): Map<string, HeldPostRecord> => {
+		const records = new Map<string, HeldPostRecord>();
+		const raw = options.database.core.metaGet(heldPostsMetaKey);
+		if (!raw) return records;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return records;
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { body, post } = entry as { body?: unknown; post?: unknown };
+				if (typeof body !== "string" || !body || !post || typeof post !== "object") continue;
+				const { origin, key: targetKey } = post as { origin?: unknown; key?: unknown };
+				if (!origin || typeof origin !== "object" || typeof targetKey !== "string" || !targetKey) continue;
+				records.set(`${targetKey}\n${body}`, {
+					body,
+					post: { origin: origin as NonNullable<PlannedPart["post"]>["origin"], key: targetKey },
+				});
+			}
+		} catch {
+			return records;
+		}
+		return records;
+	};
+	const heldPosts = readHeldPosts();
+	const writeHeldPosts = () => {
+		if (heldPosts.size === 0) options.database.core.metaDelete(heldPostsMetaKey);
+		else options.database.core.metaSet(heldPostsMetaKey, JSON.stringify([...heldPosts.values()]));
+	};
+	const readHeldLocal = (): Map<string, HeldLocalRecord> => {
+		const records = new Map<string, HeldLocalRecord>();
+		const raw = options.database.core.metaGet(heldLocalMetaKey);
+		if (!raw) return records;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return records;
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { body, replyTo } = entry as { body?: unknown; replyTo?: unknown };
+				if (typeof body !== "string" || !body) continue;
+				const record: HeldLocalRecord = {
+					body,
+					...(typeof replyTo === "string" && replyTo ? { replyTo } : {}),
+				};
+				records.set(`${record.replyTo ?? ""}\n${body}`, record);
+			}
+		} catch {
+			return records;
+		}
+		return records;
+	};
+	const heldLocal = readHeldLocal();
+	const writeHeldLocal = () => {
+		if (heldLocal.size === 0) options.database.core.metaDelete(heldLocalMetaKey);
+		else options.database.core.metaSet(heldLocalMetaKey, JSON.stringify([...heldLocal.values()]));
+	};
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
 	 * went. Each file is its own ledger delivery under a deterministic id; a file
@@ -5347,15 +5681,42 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, payload);
 		}
 	};
-	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
+	/**
+	 * `held` is mid-work text the speech gate suppressed: its reactions still
+	 * apply and its [POST:] parts and files are held for the turn's end, but none
+	 * of its text or files reach this conversation before then.
+	 */
+	const deliverTurnText = async (
+		rawMessage: string,
+		source: "interim" | "terminal" | "held",
+	): Promise<boolean | "held"> => {
 		if (!nonLoopback) return true;
+		const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
+		// A terminal reply with no visible text (reaction-only, directive-only) must
+		// still flush files held during the turn.
+		const flushHeldFilesAtTurnEnd = async () => {
+			if (source !== "terminal") return;
+			await deliverFiles([...heldFiles], inboundThreadRoot);
+			heldFiles.clear();
+			writeMetaList(heldFilesMetaKey, []);
+		};
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
 		const routed = extractRoutingBlocks(rawMessage);
 		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
 		let message = routed.text;
+		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
+			const parsed = parseFileReply(message);
+			const already = new Set(parsed?.paths ?? []);
+			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
+			const body = parsed?.body ?? message;
+			const allPaths = [...new Set([...already, ...missing])];
+			if (isSilentOutput(body) || isShutupToken(body)) message = allPaths.map((path) => `MEDIA:${path}`).join("\n");
+			else if (missing.length > 0) message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
+		}
 		if (!message) {
+			await flushHeldFilesAtTurnEnd();
 			await handOffAll(handoffsAfterDelivery);
 			return true;
 		}
@@ -5363,6 +5724,7 @@ async function createInboundTurnLifecycle(
 		if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
 			message = reactionReply.body;
 			if (!message) {
+				await flushHeldFilesAtTurnEnd();
 				await handOffAll(handoffsAfterDelivery);
 				return true;
 			}
@@ -5438,6 +5800,7 @@ async function createInboundTurnLifecycle(
 			}
 			message = reactionReply.body;
 			if (!message) {
+				await flushHeldFilesAtTurnEnd();
 				await handOffAll(handoffsAfterDelivery);
 				return true;
 			}
@@ -5447,6 +5810,14 @@ async function createInboundTurnLifecycle(
 		// the text for an adapter that attaches them natively.
 		const fileReply = platformSupportsFiles(origin.platform) ? parseFileReply(message) : undefined;
 		if (fileReply) message = fileReply.body;
+		if (source === "held") {
+			for (const path of fileReply?.paths ?? []) heldFiles.add(path);
+			if (heldFiles.size > 0) writeMetaList(heldFilesMetaKey, heldFiles);
+			if (!platformSupportsFiles(origin.platform)) {
+				for (const path of parseFileReply(message)?.paths ?? []) heldNativeMedia.add(path);
+				if (heldNativeMedia.size > 0) writeMetaList(heldMediaMetaKey, heldNativeMedia);
+			}
+		}
 		// Control tokens are internal protocol, never user-visible. Models routinely
 		// wrap them in a "reasoning" preamble ("...nothing to add.\n\n[SILENT]"), so a
 		// part is judged by whether it CLOSES with the token, not whether it equals
@@ -5468,8 +5839,7 @@ async function createInboundTurnLifecycle(
 						(part): part is string => part !== undefined,
 					)
 				: spokenParts;
-		// Explicit [REPLY:…] always wins over the trigger's default thread.
-		const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
+
 		const planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
 			if (planned.length >= maxTurnParts) break;
@@ -5479,6 +5849,7 @@ async function createInboundTurnLifecycle(
 			// (token stripped) so its content is never lost.
 			let part = rawPart;
 			let post: PlannedPart["post"];
+			let refusedPost = false;
 			const refused = (target: string, reason: string) => {
 				if (reason === "current_conversation" || postRefusalsLogged.has(rawPart)) return;
 				postRefusalsLogged.add(rawPart);
@@ -5491,7 +5862,10 @@ async function createInboundTurnLifecycle(
 				part = rawPart.slice(postMatch[0].length);
 				const resolved = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config, options.database);
 				if (resolved.ok) post = { origin: resolved.target, key: resolved.key };
-				else refused(postMatch[1] ?? "", resolved.reason);
+				else {
+					refusedPost = true;
+					refused(postMatch[1] ?? "", resolved.reason);
+				}
 			}
 			// Reply-threading: a part may open with [REPLY:<platform message id>] to
 			// answer a specific message; mentions are plain <@author id> in the text.
@@ -5524,7 +5898,7 @@ async function createInboundTurnLifecycle(
 				replyTarget = undefined;
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
-			planned.push({ body, ...(replyTo ? { replyTo } : {}) });
+			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
 		}
 		const local = planned.filter((step) => step.post === undefined);
 		const spoken = spokenReply(
@@ -5551,8 +5925,9 @@ async function createInboundTurnLifecycle(
 				// A post leaves this conversation, so it is sent once, from the
 				// finished answer: mid-work speech only holds it for the turn's end.
 				const postKey = `${step.post.key}\n${step.body}`;
-				if (source === "interim") {
+				if (source !== "terminal") {
 					heldPosts.set(postKey, { body: step.body, post: step.post });
+					writeHeldPosts();
 					continue;
 				}
 				terminalPosts.add(postKey);
@@ -5570,6 +5945,17 @@ async function createInboundTurnLifecycle(
 					continue;
 				}
 				postElsewhere(step.body, step.post, postId);
+				continue;
+			}
+			if (source === "held") {
+				if (step.refusedPost) {
+					const localKey = `${step.replyTo ?? ""}\n${step.body}`;
+					heldLocal.set(localKey, {
+						body: step.body,
+						...(step.replyTo ? { replyTo: step.replyTo } : {}),
+					});
+					writeHeldLocal();
+				}
 				continue;
 			}
 			// Interim parts are keyed on (trigger, text, part): distinct findings get
@@ -5624,8 +6010,15 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply) await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (fileReply && source !== "held")
+			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (source === "terminal") {
+			await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
+			heldFiles.clear();
+			writeMetaList(heldFilesMetaKey, []);
+		}
 		await handOffAll(handoffsAfterDelivery);
+		if (source === "held") return local.length > 0 || (fileReply?.paths.length ?? 0) > 0 ? "held" : false;
 		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
 	};
 	/**
@@ -5661,7 +6054,10 @@ async function createInboundTurnLifecycle(
 	 * terminal pass posts its own and then any held one the final answer did not
 	 * repeat (text-keyed id, so a second terminal pass cannot post it again).
 	 */
-	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
+	const deliverAssistantText = async (
+		rawMessage: string,
+		source: "interim" | "terminal" | "held",
+	): Promise<boolean | "held"> => {
 		// Cross-session directives never reach this conversation; only final replies
 		// register watches or enqueue wakes.
 		const wakeOutput = extractWakeLines(rawMessage);
@@ -5677,6 +6073,34 @@ async function createInboundTurnLifecycle(
 				held.post,
 				deterministicHeldPostDeliveryId(key, held.post.key, input.turn.triggerMessageId, held.body),
 			);
+		}
+		if (heldPosts.size > 0) {
+			heldPosts.clear();
+			writeHeldPosts();
+		}
+		for (const held of heldLocal.values()) {
+			if (deliveredParts.includes(held.body)) continue;
+			const payload = runtime.delivery.prepare(
+				turnId,
+				origin,
+				held.body,
+				held.replyTo,
+				deterministicHeldLocalDeliveryId(key, input.turn.triggerMessageId, held.body),
+				false,
+			);
+			if (!payload) continue;
+			deliveredParts.push(held.body);
+			deliveredIds.push(payload.deliveryId as string);
+			assistantDeliveryStarted = true;
+			broadcastDelivery(runtime, payload);
+		}
+		if (heldLocal.size > 0) {
+			heldLocal.clear();
+			writeHeldLocal();
+		}
+		if (!platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
+			heldNativeMedia.clear();
+			writeMetaList(heldMediaMetaKey, []);
 		}
 		return delivered;
 	};
@@ -5745,22 +6169,50 @@ async function createInboundTurnLifecycle(
 		emitProgress(lastKnown, true);
 	};
 
+	// Classify only the local text of a streamed frame: routing blocks ([POST:],
+	// [SEND:], [HANDOFF:], wake/watch directives) are processed separately and
+	// must not turn work narration into a steer reply or consume its credit.
+	const localReplyText = (raw: string): string => {
+		const withoutWake = extractWakeLines(raw).text;
+		const withoutWatch = extractWatchLines(withoutWake).text;
+		return extractRoutingBlocks(withoutWatch)
+			.text.split(/\n\s*\[BREAK\]\s*\n?/)
+			.map((part) => part.trim())
+			.filter((part) => part.length > 0 && !/^\[POST:[^\]]*\]\s*/.test(part))
+			.join("\n");
+	};
 	// biome-ignore lint/correctness/noUnusedFunctionParameters: sessionId provided by caller
 	const onFrame = async ({ frame, sessionId }: PersonaTailFrameInput) => {
 		if (ended) return false;
-		// Every assistant message the owned relay delivers before the final answer
-		// is mid-work speech. The persona's own instructions decide what it says
-		// mid-turn; the gateway delivers it. The stream delivers each message
-		// once, so there is nothing to de-duplicate here.
+		let disposition: "held" | undefined;
+		// Mid-work speech gate (issue #71/#914): deliver assistant text only when it
+		// answers a human steer injected mid-turn. Steers are signaled by frame.steerEcho:
+		// true, and procedural work steps leave the reply available.
+		if (frame.steerEcho) {
+			interimSpeech.notifySteered();
+		}
 		if (frame.assistantText?.trim() && !frame.steerEcho) {
 			lastKnown = {
 				toolCalls: lastKnown.toolCalls,
 				outputTokens: lastKnown.outputTokens + Math.ceil(frame.assistantText.length / 4),
 			};
 			try {
-				const decision = interimSpeech.admit(frame.assistantText, Date.now());
-				if (decision.deliver) await deliverAssistantText(frame.assistantText, "interim");
-				else console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+				const localText = localReplyText(frame.assistantText);
+				const decision = interimSpeech.admit(localText, frame.payload.content);
+				if (decision.deliver) {
+					const before = deliveredParts.length;
+					try {
+						await deliverAssistantText(frame.assistantText, "interim");
+					} finally {
+						// Reactions, held posts and duplicate frames aren't replies.
+						// A closing SILENT marker after prose also declines the steer.
+						if (deliveredParts.length === before && !isSilentOutput(localText)) interimSpeech.restoreAdmission();
+					}
+				} else {
+					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+					const heldDisposition = await deliverAssistantText(frame.assistantText, "held");
+					if (heldDisposition === "held") disposition = heldDisposition;
+				}
 			} catch (error) {
 				console.error(`gateway intermediate delivery failed (${turnId}): ${diagnostic(error)}`);
 			}
@@ -5788,7 +6240,7 @@ async function createInboundTurnLifecycle(
 					: lastKnown.outputTokens,
 		};
 		emitProgress(lastKnown, false, activityChanged);
-		return assistantDeliveryStarted;
+		return disposition ?? assistantDeliveryStarted;
 	};
 
 	const renderSteer = (steered: InboundMessageRow): string => {
@@ -5880,13 +6332,26 @@ async function createInboundTurnLifecycle(
 				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
 			}
 			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
-			commitFinishedTurn(replyText);
 			applyShutup(text);
-			if (deliveredParts.length === 0 && isSilentOutput(text)) return true;
+			if (
+				deliveredParts.length === 0 &&
+				heldPosts.size === 0 &&
+				heldFiles.size === 0 &&
+				heldLocal.size === 0 &&
+				heldNativeMedia.size === 0 &&
+				isSilentOutput(text)
+			) {
+				commitFinishedTurn(replyText);
+				return true;
+			}
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
-			if (alreadyPosted) return true;
+			if (alreadyPosted) {
+				commitFinishedTurn(replyText);
+				return true;
+			}
 			if (!nonLoopback) {
+				commitFinishedTurn(replyText);
 				if (connection)
 					connection.write({
 						v: PROFILE_VERSION,
@@ -5912,6 +6377,11 @@ async function createInboundTurnLifecycle(
 			// former "same text → skip" shortcut left that hole whenever the
 			// finalized frame arrived on the tail before onTerminal.
 			const delivered = await deliverAssistantText(text, "terminal");
+			// Terminal delivery records the final answer in deliveredParts after a
+			// steer reply already did; commit and remember the combined reply so
+			// recall and daily memory do not keep only the steer exchange.
+			const finalReplyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
+			commitFinishedTurn(finalReplyText);
 			if (deliveredParts.length === 0) {
 				if (reactionTokensSeen)
 					runtime.memory.enqueue({
@@ -5920,15 +6390,15 @@ async function createInboundTurnLifecycle(
 						userText: capturedUser,
 						replyText: text,
 					});
-				return delivered;
+				return delivered === true;
 			}
 			runtime.memory.enqueue({
 				kind: "daily_capture",
 				originRefJson: JSON.stringify(origin),
 				userText: capturedUser,
-				replyText,
+				replyText: finalReplyText,
 			});
-			return delivered;
+			return delivered === true;
 		} catch (error) {
 			threw = true;
 			throw error;
@@ -5990,8 +6460,7 @@ async function createInboundTurnLifecycle(
 			// the ordinary terminal slot. It then counts as a visible reply, and the
 			// failure stays in the operator log instead of replacing the answer.
 			if (recoveredText) applyShutup(recoveredText);
-			if (nonLoopback && recoveredText && !assistantDeliveryStarted)
-				await deliverAssistantText(recoveredText, "terminal");
+			if (nonLoopback && recoveredText) await deliverAssistantText(recoveredText, "terminal");
 			if (nonLoopback && assistantDeliveryStarted)
 				options.database.transaction((tx) =>
 					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision),
@@ -6490,6 +6959,17 @@ interface PlannedPart {
 	readonly body: string;
 	readonly replyTo?: string;
 	readonly post?: { readonly origin: OriginRef; readonly key: string };
+	readonly refusedPost?: boolean;
+}
+
+interface HeldPostRecord {
+	readonly body: string;
+	readonly post: NonNullable<PlannedPart["post"]>;
+}
+
+interface HeldLocalRecord {
+	readonly body: string;
+	readonly replyTo?: string;
 }
 
 /** A part that opens with `[POST:<origin key>]` is meant for that conversation. */
@@ -6700,6 +7180,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 					'When delegating an explicit human request that requires a final answer, use `gajaeway work start <name> --request <msg:id from this conversation> ...`. Do not use --request for routine background work. The gateway retains that answer obligation independently of worker completion and inbox steers. Inspect `gajaeway work answers list --json`. Recover the existing result or a concise blocker; never paste raw worker output. Send the final response with `gajaeway work answers resolve --text "<concise answer or blocker>" <request-id>...`: it atomically links the delivery and can explicitly answer multiple requests in this conversation. Then do not repeat the same answer in your terminal reply. For an answer already sent, use `resolve --delivery <verified delivery-id> <request-id>...` instead. Delivery confirmation, not a steering acknowledgement or unrelated reply, closes the obligation. Ambiguous delivery must be reconciled, not resent.',
 				]
 			: []),
+		"Only answers to user messages injected as steers into the running turn are delivered mid-turn. Other mid-work assistant text is not shown; put the result in your final answer instead of relying on progress narration reaching the user.",
 		"FirstMate panes are gateway-created child threads with durable task and owning-persona provenance, not ordinary session bindings. Only that owning persona may POST, WAKE or WATCH its recorded pane. Each pane is that task's secondmate: its own ordinary persona session, scoped to that one task and worktree. The secondmate starts the lane with one ordinary `gajaeway work start NAME --cwd WORKTREE \"<mandate text>\"`, then steers an open attempt, inspects and reports on it, sends same-task corrections into it, and relays a changed ask to you as a wake. FirstMate routes work to the secondmate and never reaches past it into the lane. A pane message never approves an outcome or silently resumes a dead lane. Approval, `work approve`, `work start --firstmate` and `work retire --firstmate` stay with FirstMate, under their existing exact task/session/epoch requirements; the secondmate never approves. Running transcript stays in the pane; the lane's parent is the secondmate, which receives one gateway-authored state-and-pointers outcome per terminal event, and preserving release waits for that specific outcome's confirmed delivery. You get a copy of each of those outcomes in your own thread, so a finished lane reaches you without a wake. You open the next gate yourself: review, then install, then production. A secondmate may run a checklist of steps inside one gate but never crosses into the next gate. When you are FirstMate and a follow-up arrives on the same task, relay the review finding or owner addition to the secondmate with [WAKE:lane:<name>], where <name> is the lane name; the gateway resolves the pane, so never copy a thread id. Do not submit the correction yourself. The secondmate sends `gajaeway work start --firstmate-correction` into the same lane once that lane is settled. It resumes the lane's session in place, or binds a fresh session for the same lane when that session is gone. Corrections always go to the same lane; only unrelated work starts a new lane name, and it goes to a new secondmate.",
 		"Explicit trusted-local outcome decisions use `gajaeway work approve --firstmate APPROVAL_JSON_FILE`: provide the exact WorkApproveParams identity, owner/message/thread/mandate, scope, decision and inspected evidence including reasons. Complete or partial evidence can be accepted with its exact limits; unavailable evidence permits acknowledgement only, never outcome approval. Native success alone is not approval. A recorded receipt neither releases the session nor grants publication or deletion authority. Scoped FirstMate release is not available through this approval command.",
 		"Trusted local FirstMate submission: `gajaeway work start --firstmate ASSIGNMENT_JSON_FILE` transports an explicit immutable owner/message/thread/mandate and registered worktree assignment; it does not infer authority or map chat automatically. It records the assignment and opens that task's secondmate pane; it creates no lane and no session. The secondmate's ordinary `gajaeway work start NAME --cwd WORKTREE \"<mandate text>\"` creates the lane, with the secondmate as its parent, and only then does the name/taskId/opRef association exist. Use `gajaeway work inspect NAME --task TASK_ID --op OP_REF [--native]` for exact evidence, not latest status. Preserve complete/partial/unavailable labels, provenance and reasons; lifecycle is separate and execution is not evaluated. Native reads are opt-in and best-effort, with no original-output guarantee above 16KiB or after release. Ordinary `work status` is a lane observation, not exact result inspection; `work steer` does not correct mapped tasks. The secondmate's trusted-local correction uses `gajaeway work start --firstmate-correction CORRECTION_JSON_FILE` with name, taskId, ownerId, a new messageId, the same thread, mandateId, the exact latest completed priorOpRef, and text within the unchanged mandate. It preserves the task/worktree/session and appends an independent attempt; a result or native done state is not owner approval. Exact duplicates return the original accepted correction or hold unproven acceptance without replay. Never bypass a hold with a new message, invent correction authority, or treat correction as approval, publication or closeout.",
@@ -6718,6 +7199,14 @@ function isDiscordSnowflake(value: string): boolean {
 /** A Slack platform message id is `channel:ts`; synthetic trigger ids (`slash-…`, `edit:…`) never thread. */
 function isSlackMessageId(value: string): boolean {
 	return /^[A-Z][A-Z0-9]+:\d+\.\d+$/.test(value);
+}
+
+/** Slack message ids carry the message's Unix-seconds timestamp after the channel id. */
+function slackMessageTimestampMs(messageId: string): number | undefined {
+	const match = /^[^:]+:(\d+\.\d+)$/.exec(messageId);
+	if (!match?.[1]) return undefined;
+	const seconds = Number(match[1]);
+	return Number.isFinite(seconds) ? seconds * 1000 : undefined;
 }
 
 /**

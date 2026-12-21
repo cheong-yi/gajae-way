@@ -147,9 +147,9 @@ The durable propagation path is:
 4. **Authored** — ask Gajae for exactly one note per event, persist each authored output, and atomically enqueue it as an internal report to `reportTo` when configured.
 5. **Memory queued** — create a durable `monitor-event` memory intent for the authored note.
 6. **Delivered** — when publication resolves to a destination, prepare and mark an outbound ledger delivery.
-7. **Reconciled** — startup and periodic reconciliation replays unfinished admitted, dispatched, or failed events, and repairs authored events missing their memory intent. A `failed` event is reclaimed on a backoff measured from its last failure — immediately, then after 10 minutes, 1 hour, 4 hours and 12 hours — so the five-attempt budget spans ~17 hours and a slot survives a multi-hour dispatch outage. Only after that does it land on the terminal `failed_no_retry`. A `session_busy`, `session_host_unavailable`, or `gateway_shutdown` failure is not evidence of a dispatch outage, so it is reclaimed on the next sweep without waiting out the backoff; it still counts against the budget.
+7. **Reconciled** — startup and periodic reconciliation replays unfinished admitted, dispatched, or failed events, and repairs authored events missing their memory intent. A `failed` event is reclaimed on a backoff measured from its last failure — immediately, then after 10 minutes, 1 hour, 4 hours and 12 hours — so the five-attempt budget spans ~17 hours and a slot survives a multi-hour dispatch outage. Only after that does it land on the terminal `failed_no_retry`. A `session_busy`, `session_host_unavailable`, or `gateway_shutdown` failure is not evidence of a dispatch outage, so it is reclaimed on the next sweep without waiting out the backoff. `session_busy` and `session_host_unavailable` still count against the budget; a `gateway_shutdown` failure caused by this gateway's own stop refunds its dispatch attempt so repeated supervisor restarts cannot push uninterrupted monitor work to `failed_no_retry` (#998).
 
-A gateway stop waits a bounded 10 seconds for in-flight authoring turns. A turn still running past that is failed as `gateway_shutdown` with the bound session id and stop time in `monitor_failures.detail`, its lease is released, and the event is re-dispatched by the next boot's reconcile rather than retried against a session whose host the stop orphaned.
+A gateway stop suspends new monitor dispatch at the start of shutdown and waits a bounded 10 seconds for in-flight authoring turns. A turn still running past that is failed as `gateway_shutdown` with the bound session id and stop time in `monitor_failures.detail`, its lease is released, and its dispatch attempt is refunded. The event is re-dispatched by the next boot's reconcile rather than retried against a session whose host the stop orphaned, without consuming the retry budget.
 
 The admission log occurs before propagation. Systematic state is held in the gateway database (`monitor_event` stages such as `admitted`, `batched`, `dispatched`, `authored`, `failed`, and the terminal `skipped`); the authored note is separately persisted and fed to the Markdown-memory closure queue. This dual logging preserves both operational history and human-readable memory.
 
@@ -305,6 +305,20 @@ Bearer authentication is unchanged. For keyed HMAC requests the signed bytes are
 
 Receipts persist in the existing SQLite `meta` table in the event admission transaction. There is no schema migration, time-based expiry or automatic pruning, including after event-history retention. Records therefore grow with admitted keys. Explicit audited pruning with a producer retention agreement is a follow-up; deleting keys prematurely would permit duplicate admission. Monitor removal revokes its route and does not transfer receipts to a replacement monitor.
 
+## Model command
+
+A monitor's `model` field can be changed from chat without editing its spec by hand:
+
+```
+/monitor model <name-or-id>                       # show the current model and available choices
+/monitor model <name-or-id> <preset-or-selector>  # set a model override
+/monitor model <name-or-id> default               # clear the override (inherit the gateway default)
+```
+
+Bare `default` clears the override. To select a profile literally named `default`, use `preset:default`; the show reply advertises that escape as `preset:default`.
+
+The command uses the same owner gate as `/model` and the same `MonitorRegistry.update` path as `monitor.update` / `gajaeway monitors update --json`. An ambiguous name is not applied and the reply lists the matching monitor ids.
+
 ## CLI
 
 ### Continuous coverage accounting
@@ -401,9 +415,15 @@ failure references, remaining ranges and recovery claims in `monitor.inspect.cov
 On startup and each reconciliation sweep, a terminal successful event for the
 same monitor and event type subtracts only its explicitly declared range. Partial
 coverage splits the remainder. A successful unrelated poll, elapsed time and
-`[SILENT]` alone do not resolve a gap. A bounded poll without a delivery target
-must persist a nonempty, non-silent note to count as success. Otherwise its
-interval remains an unverified gap eligible for escalation and backfill.
+`[SILENT]` alone do not resolve a gap. A routine `[SILENT]` or blank success is
+not a failure and creates no gap; a bounded poll without a delivery target must
+persist a nonempty, non-silent note to count as coverage evidence. Reconciling
+a terminal silent or blank `authored_no_delivery` result waives its own pending
+interval as routine success without evidence: it removes that entry from
+pending (including entries persisted before upgrade), so `monitor.inspect`
+shows no obligation for it and `monitor.remove` is not blocked by it. A silent
+or blank result never closes an existing gap, and a gap already materialized
+before upgrade remains an obligation until resolved with evidence.
 No recovery action or external side effect is replayed by coverage accounting.
 
 Previously reconciled successes also count against later gaps of the same type.
@@ -418,14 +438,19 @@ does not erase already admitted obligations; disabled and non-continuous monitor
 do not acquire new obligations. History and claims remain after resolution.
 
 Removal is blocked until pending work succeeds or its gaps are resolved with
-evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
+evidence, except pending intervals waived by routine silent or blank success as
+described above. Disable intake first. For large ledgers pass `coverage.nextOffset`
 as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
 claims, and concatenate remaining ranges and claims by gap event ID across pages.
 Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
 admissions, schema 51 fences older binaries that predate native coverage
 checkpoints, schema 54 fences older binaries that cannot honor
-`operator_cancelled` receipts, and schema 57 fences older binaries that do not record
-operator-retry provenance; rollback requires restoring the corresponding pre-upgrade database.
+`operator_cancelled` receipts, schema 57 fences older binaries that do not record
+operator-retry provenance, schema 65 fences older binaries that predate the
+`/monitor` command cutover and reaction classification, schema 66 adds durable
+event-linked first-attempt bind failure observations, and schema 67 repairs
+retry-budget columns on base-stamped schema-65 databases; rollback requires restoring
+the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
 `from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects

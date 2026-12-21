@@ -195,8 +195,6 @@ export interface GatewayConfigFile {
 	readonly sessions?: SessionHostConfig;
 	/** Global default bot-audience budget; channel entries override it field by field. */
 	readonly botAudience?: BotAudienceConfig;
-	/** Mid-work speech limits (issue #71); unset means every non-narration mid-work message ships. */
-	readonly interimSpeech?: InterimSpeechConfig;
 	/** Named `[HANDOFF:<alias>]` targets (issue #72): alias -> the chat origin whose session takes the work. */
 	readonly handoffTargets?: Readonly<Record<string, OriginRef>>;
 	/** Memory-maintenance settings. */
@@ -253,19 +251,6 @@ export interface MonitorCatchUpConfig {
 /** Bounds for monitorCatchUp: 1–1000 slots and 1 minute–7 days of age. */
 export const MONITOR_CATCH_UP_MAX_SLOTS = 1000;
 export const MONITOR_CATCH_UP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-export interface InterimSpeechConfig {
-	/**
-	 * Hard cap on delivered mid-work messages within one turn; unset means no cap
-	 * beyond the turn's part budget. 0 delivers no mid-work messages at all.
-	 */
-	readonly maxPerTurn?: number;
-	/**
-	 * Minimum spacing between delivered mid-work messages in milliseconds.
-	 * The first message is never delayed.
-	 */
-	readonly minGapMs?: number;
-}
 
 export interface MemoryConfig {
 	/** Seed built-in memory monitors at boot; unset defaults to true. Does not change existing monitors. */
@@ -510,32 +495,11 @@ function parseBotAudience(value: unknown): BotAudienceConfig | undefined {
 	};
 }
 
-function parseNonNegativeInteger(value: unknown, field: string): number | undefined {
-	if (value === undefined) return undefined;
-	if (!Number.isSafeInteger(value) || (value as number) < 0)
-		throw new ConfigError("config_invalid", `${field} must be a non-negative integer`);
-	return value as number;
-}
-
 function parsePositiveInteger(value: unknown, field: string): number | undefined {
 	if (value === undefined) return undefined;
 	if (!Number.isSafeInteger(value) || (value as number) <= 0)
 		throw new ConfigError("config_invalid", `${field} must be a positive integer`);
 	return value as number;
-}
-
-function parseInterimSpeech(value: unknown): InterimSpeechConfig | undefined {
-	if (value === undefined) return undefined;
-	const input = requireObject(value, "interimSpeech");
-	for (const key of Object.keys(input))
-		if (key !== "maxPerTurn" && key !== "minGapMs")
-			throw new ConfigError("config_invalid", "interimSpeech contains an unknown field");
-	const maxPerTurn = parseNonNegativeInteger(input.maxPerTurn, "interimSpeech.maxPerTurn");
-	const minGapMs = parseNonNegativeInteger(input.minGapMs, "interimSpeech.minGapMs");
-	return {
-		...(maxPerTurn === undefined ? {} : { maxPerTurn }),
-		...(minGapMs === undefined ? {} : { minGapMs }),
-	};
 }
 
 function parseMemory(value: unknown): MemoryConfig {
@@ -992,8 +956,20 @@ function parseSqliteConfig(value: unknown): { readonly journalMode?: SqliteJourn
 	return { journalMode: normalized };
 }
 
+/**
+ * Schema-v1 configs accepted a relative socketPath and the daemon bound it from
+ * its own working directory. Resolve that legacy form with the same semantics
+ * before enforcing the absolute-path invariant.
+ */
+function migrateSocketPath(value: string): string {
+	return isAbsolute(value) ? value : resolve(process.cwd(), value);
+}
+
 export function parseConfigFile(value: unknown): GatewayConfigFile {
 	const input = requireObject(value, "config");
+	if (Object.hasOwn(input, "interimSpeech")) {
+		throw new ConfigError("config_invalid", "interimSpeech was removed; delete it from the configuration");
+	}
 	if (input.schemaVersion !== CONFIG_SCHEMA_VERSION) {
 		throw new ConfigError("config_invalid", `schemaVersion must be ${CONFIG_SCHEMA_VERSION}`);
 	}
@@ -1017,12 +993,14 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 	const serviceTier = parseServiceTier(input.serviceTier);
 	const runtime = parseRuntimeConfig(input.runtime);
 	const sqlite = parseSqliteConfig(input.sqlite);
+	const rawSocketPath = optionalString(input.socketPath, "socketPath");
+	const socketPath = rawSocketPath === undefined ? undefined : migrateSocketPath(rawSocketPath);
+	if (socketPath !== undefined && !isAbsolute(socketPath))
+		throw new ConfigError("config_invalid", "socketPath must be an absolute path");
 	return {
 		schemaVersion: CONFIG_SCHEMA_VERSION,
 		...(logVerbosity ? { logVerbosity: logVerbosity as GatewayConfigFile["logVerbosity"] } : {}),
-		...(optionalString(input.socketPath, "socketPath")
-			? { socketPath: optionalString(input.socketPath, "socketPath") }
-			: {}),
+		...(socketPath ? { socketPath } : {}),
 		...(optionalString(input.dbPath, "dbPath") ? { dbPath: optionalString(input.dbPath, "dbPath") } : {}),
 		...(parseCredentials(input.credentials) ? { credentials: parseCredentials(input.credentials) } : {}),
 		...(parseChannels(input.channels) ? { channels: parseChannels(input.channels) } : {}),
@@ -1055,7 +1033,6 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 					),
 				}),
 		...(input.monitorCatchUp === undefined ? {} : { monitorCatchUp: parseMonitorCatchUp(input.monitorCatchUp) }),
-		...(parseInterimSpeech(input.interimSpeech) ? { interimSpeech: parseInterimSpeech(input.interimSpeech) } : {}),
 		...(input.memory === undefined ? {} : { memory: parseMemory(input.memory) }),
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
 		...(input.locale === undefined ? {} : { locale: parseLocale(input.locale) }),
@@ -1115,12 +1092,15 @@ export async function loadConfig(
 		}
 	}
 	const overrides = options.overrides ?? {};
+	const overrideSocketPath = overrides.socketPath === undefined ? undefined : migrateSocketPath(overrides.socketPath);
+	const socketPath = overrideSocketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock");
+	if (!isAbsolute(socketPath)) throw new ConfigError("config_invalid", "socketPath must be an absolute path");
 	return {
 		...fileConfig,
 		gjc: { ...fileConfig.gjc, agentDir: fileConfig.gjc?.agentDir ?? homeLayout(home).brokerAgentDir },
 		home,
 		configPath,
-		socketPath: overrides.socketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock"),
+		socketPath,
 		dbPath: overrides.dbPath ?? fileConfig.dbPath ?? join(home, "gateway.db"),
 		logVerbosity: overrides.logVerbosity ?? fileConfig.logVerbosity ?? "info",
 		stallTimeoutMs: fileConfig.stallTimeoutMs ?? 120_000,
@@ -1203,7 +1183,6 @@ export const RESTART_REQUIRED_FIELDS = [
 	"monitorCatchUp",
 	"memory",
 	"work",
-	"interimSpeech",
 	"gjc",
 	"sqlite",
 ] as const;

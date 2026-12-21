@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
 	CONFIG_SCHEMA_VERSION,
 	ENGAGEMENT_GATES,
@@ -172,6 +172,21 @@ test("a removed per-channel settle window is rejected with a migration hint", as
 	expect(result.code).toBe("config_invalid");
 });
 
+test("any present interimSpeech is rejected with a removal diagnostic", async () => {
+	const message = "interimSpeech was removed; delete it from the configuration";
+	for (const interimSpeech of [{ maxPerTurn: 0 }, { maxPerTurn: 1 }, {}, null, false, 0, "", [], undefined]) {
+		const body = { schemaVersion: CONFIG_SCHEMA_VERSION, interimSpeech };
+		expect(() => parseConfigFile(body)).toThrow(message);
+		if (interimSpeech === undefined) continue;
+		const result = await checkConfigFile(await configFile(JSON.stringify(body)));
+		expect(result.ok).toBe(false);
+		if (result.ok) continue;
+		expect(result.code).toBe("config_invalid");
+		expect(result.message).toBe(message);
+	}
+	expect(() => parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION })).not.toThrow();
+});
+
 test("runtime PATH settings are validated and classified as restart-required", () => {
 	const config = parseConfigFile({
 		schemaVersion: CONFIG_SCHEMA_VERSION,
@@ -179,6 +194,31 @@ test("runtime PATH settings are validated and classified as restart-required", (
 	});
 	expect(config.runtime).toEqual({ path: ["~/bin", "/opt/bin"], inheritLoginPath: false });
 	expect(RESTART_REQUIRED_FIELDS).toContain("runtime");
+});
+
+test("legacy relative socketPath migrates using the old daemon working-directory semantics", async () => {
+	const migrated = resolve(process.cwd(), "relative/gateway.sock");
+	expect(
+		parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "relative/gateway.sock" }).socketPath,
+	).toBe(migrated);
+	expect(parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "/tmp/gateway.sock" }).socketPath).toBe(
+		"/tmp/gateway.sock",
+	);
+	const path = await configFile(
+		JSON.stringify({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "relative/gateway.sock" }),
+	);
+	const result = await checkConfigFile(path);
+	expect(result.ok).toBe(true);
+	const dir = await mkdtemp(join(tmpdir(), "gajaeway-config-socket-legacy-"));
+	await writeFile(
+		join(dir, "config.json"),
+		JSON.stringify({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "relative/gateway.sock" }),
+	);
+	const loaded = await loadConfig({ home: dir, requireFile: true });
+	expect(loaded.socketPath).toBe(migrated);
+	const overrideDir = await mkdtemp(join(tmpdir(), "gajaeway-config-socket-override-"));
+	const overridden = await loadConfig({ home: overrideDir, overrides: { socketPath: "relative/gateway.sock" } });
+	expect(overridden.socketPath).toBe(migrated);
 });
 
 test("outboundFileRoots takes absolute directories and is restart-required", () => {
