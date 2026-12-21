@@ -1710,7 +1710,7 @@ describe("monitor crash-boundary state machine", () => {
 			legacy.exec(`
 				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
 				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
-				DELETE FROM schema_migrations WHERE version > 57;
+				DELETE FROM schema_migrations WHERE version > 57 AND version < 1000;
 			`);
 		} finally {
 			legacy.close();
@@ -1758,7 +1758,7 @@ describe("monitor crash-boundary state machine", () => {
 			legacy.exec(`
 				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
 				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
-				DELETE FROM schema_migrations WHERE version > 57;
+				DELETE FROM schema_migrations WHERE version > 57 AND version < 1000;
 			`);
 			legacy
 				.query("UPDATE monitor_failures SET failed_at = ? WHERE event_id = ?")
@@ -1814,7 +1814,7 @@ describe("monitor crash-boundary state machine", () => {
 			legacy.exec(`
 				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
 				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
-				DELETE FROM schema_migrations WHERE version > 57;
+				DELETE FROM schema_migrations WHERE version > 57 AND version < 1000;
 			`);
 			legacy
 				.query("UPDATE monitor_failures SET failed_at = ? WHERE event_id = ? AND detail = ?")

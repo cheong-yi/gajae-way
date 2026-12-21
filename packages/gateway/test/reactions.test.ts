@@ -985,7 +985,7 @@ test("upgrade retires pending legacy bot reaction rows before the next unread pr
 		base.close();
 		const raw = new Database(dbPath);
 		try {
-			raw.exec("DELETE FROM schema_migrations WHERE version >= 64");
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 64 AND version < 1000");
 			raw
 				.query(
 					"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at) VALUES (?, ?, ?, ?, ?, ?)",
