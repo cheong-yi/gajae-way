@@ -273,7 +273,9 @@ test("a fresh database records first-attempt bind observation coverage at schema
 		const after = new Database(path, { readonly: true });
 		try {
 			expect(
-				after.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version").values(),
+				after
+					.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
+					.values(),
 			).toEqual([[64], [65], [66], [67]]);
 			expect(
 				after
@@ -2207,7 +2209,10 @@ test("a schema-62 database applies retry budget generation columns and legacy sh
 				DROP TABLE monitor_first_attempt_bind_observations;
 				DELETE FROM schema_migrations WHERE version > 62 AND version < 1000;
 			`);
-			expect(legacy.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations WHERE version < 1000").get()?.v).toBe(62);
+			expect(
+				legacy.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations WHERE version < 1000").get()
+					?.v,
+			).toBe(62);
 		} finally {
 			legacy.close();
 		}
@@ -2240,7 +2245,9 @@ test("a schema-62 database applies retry budget generation columns and legacy sh
 					.get(),
 			).toBeTruthy();
 			expect(
-				after.query("SELECT version FROM schema_migrations WHERE version >= 62 AND version < 1000 ORDER BY version").values(),
+				after
+					.query("SELECT version FROM schema_migrations WHERE version >= 62 AND version < 1000 ORDER BY version")
+					.values(),
 			).toEqual([[62], [63], [64], [65], [66], [67]]);
 		} finally {
 			after.close();
@@ -2293,7 +2300,10 @@ test("a schema-63 database keeps a base-shaped shutdown duplicate consumed and u
 				DROP TABLE monitor_first_attempt_bind_observations;
 				DELETE FROM schema_migrations WHERE version > 63 AND version < 1000;
 			`);
-			expect(legacy.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations WHERE version < 1000").get()?.v).toBe(63);
+			expect(
+				legacy.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations WHERE version < 1000").get()
+					?.v,
+			).toBe(63);
 		} finally {
 			legacy.close();
 		}
@@ -2317,7 +2327,9 @@ test("a schema-63 database keeps a base-shaped shutdown duplicate consumed and u
 				.all(eventId);
 			expect(generations.map((row) => row.retry_budget_generation)).toEqual([null, 0]);
 			expect(
-				after.query("SELECT version FROM schema_migrations WHERE version >= 63 AND version < 1000 ORDER BY version").values(),
+				after
+					.query("SELECT version FROM schema_migrations WHERE version >= 63 AND version < 1000 ORDER BY version")
+					.values(),
 			).toEqual([[63], [64], [65], [66], [67]]);
 		} finally {
 			after.close();
@@ -2358,7 +2370,9 @@ test("a schema-63 database applies retry budget provenance at schema 64 before f
 				DROP TABLE monitor_first_attempt_bind_observations;
 				DELETE FROM schema_migrations WHERE version > 63 AND version < 1000;
 			`);
-			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 63 });
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
+				version: 63,
+			});
 		} finally {
 			legacy.close();
 		}
@@ -2386,7 +2400,9 @@ test("a schema-63 database applies retry budget provenance at schema 64 before f
 					.get(),
 			).toBeTruthy();
 			expect(
-				after.query("SELECT version FROM schema_migrations WHERE version >= 62 AND version < 1000 ORDER BY version").values(),
+				after
+					.query("SELECT version FROM schema_migrations WHERE version >= 62 AND version < 1000 ORDER BY version")
+					.values(),
 			).toEqual([[62], [63], [64], [65], [66], [67]]);
 		} finally {
 			after.close();
@@ -2429,7 +2445,9 @@ test("a dev schema-65 database applies first-attempt bind observations at schema
 				DELETE FROM schema_migrations WHERE version IN (64, 66, 67);
 			`);
 			legacy.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 65").run(appliedAt65);
-			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 65 });
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
+				version: 65,
+			});
 		} finally {
 			legacy.close();
 		}
@@ -2519,7 +2537,9 @@ test("a 0.5.6 schema-64 database repairs the skipped retry-budget migration whil
 				DROP TABLE monitor_first_attempt_bind_observations;
 				DELETE FROM schema_migrations WHERE version > 64 AND version < 1000;
 			`);
-			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({ version: 64 });
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
+				version: 64,
+			});
 		} finally {
 			legacy.close();
 		}
@@ -2544,7 +2564,9 @@ test("a 0.5.6 schema-64 database repairs the skipped retry-budget migration whil
 				after.query("SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?").get(eventId),
 			).toEqual({ retry_budget_generation: 0 });
 			expect(
-				after.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version").values(),
+				after
+					.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
+					.values(),
 			).toEqual([[64], [65], [66], [67]]);
 			expect(
 				after
@@ -2570,7 +2592,9 @@ test("an existing schema-64 database records fresh migration-65 /monitor cutover
 		const legacyAppliedAt = "2020-01-01T00:00:00.000Z";
 		const raw = new Database(path);
 		try {
-			raw.exec("DROP TABLE monitor_first_attempt_bind_observations; DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000");
+			raw.exec(
+				"DROP TABLE monitor_first_attempt_bind_observations; DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000",
+			);
 			raw.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 64").run(legacyAppliedAt);
 		} finally {
 			raw.close();
@@ -2643,11 +2667,15 @@ test("a released v0.5.6 schema-64 database upgrades to schema 67 with retry-budg
 			expect(tableColumnNames(legacy, "monitor_failures")).not.toContain("retry_budget_generation");
 			expect(
 				legacy
-					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version")
+					.query<{ version: number }, []>(
+						"SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version",
+					)
 					.values(),
 			).toEqual([[56], [57], [59], [60], [62], [63], [64]]);
 			expect(
-				legacy.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+				legacy
+					.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000")
+					.get(),
 			).toEqual({
 				version: 64,
 			});
@@ -2707,7 +2735,9 @@ test("a released v0.5.6 schema-64 database upgrades to schema 67 with retry-budg
 			).toEqual({ retry_budget_generation: 0 });
 			expect(
 				after
-					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
+					.query<{ version: number }, []>(
+						"SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version",
+					)
 					.values(),
 			).toEqual([[64], [65], [66], [67]]);
 		} finally {
@@ -2771,11 +2801,15 @@ test("a base-stamped schema-65 database repairs retry-budget columns before moni
 			expect(tableColumnNames(legacy, "monitor_failures")).not.toContain("retry_budget_generation");
 			expect(
 				legacy
-					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version")
+					.query<{ version: number }, []>(
+						"SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version",
+					)
 					.values(),
 			).toEqual([[56], [57], [59], [60], [62], [63], [64], [65]]);
 			expect(
-				legacy.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+				legacy
+					.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000")
+					.get(),
 			).toEqual({ version: 65 });
 		} finally {
 			legacy.close();
@@ -2812,7 +2846,9 @@ test("a base-stamped schema-65 database repairs retry-budget columns before moni
 			).toEqual({ retry_budget_generation: 0 });
 			expect(
 				after
-					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
+					.query<{ version: number }, []>(
+						"SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version",
+					)
 					.values(),
 			).toEqual([[64], [65], [66], [67]]);
 			expect(
@@ -2858,7 +2894,9 @@ test("a dev schema-64 database upgrades to schema 67 idempotently", async () => 
 		try {
 			schema64.exec("DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000");
 			expect(
-				schema64.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+				schema64
+					.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000")
+					.get(),
 			).toEqual({
 				version: 64,
 			});
@@ -2897,7 +2935,9 @@ test("a dev schema-64 database upgrades to schema 67 idempotently", async () => 
 			}
 			expect(
 				after
-					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
+					.query<{ version: number }, []>(
+						"SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version",
+					)
 					.values(),
 			).toEqual([[64], [65], [66], [67]]);
 			const generation = after
@@ -2960,7 +3000,9 @@ test("a fresh database applies schema 67 with retry-budget columns and working m
 			).toEqual({ retry_budget_generation: 0 });
 			expect(
 				after
-					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 61 AND version < 1000 ORDER BY version")
+					.query<{ version: number }, []>(
+						"SELECT version FROM schema_migrations WHERE version >= 61 AND version < 1000 ORDER BY version",
+					)
 					.values(),
 			).toEqual([[61], [62], [63], [64], [65], [66], [67]]);
 		} finally {
@@ -3005,7 +3047,9 @@ test("a schema-63 database upgrades to schema 67 with retry-budget columns and m
 				DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
 			`);
 			expect(
-				legacy.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get(),
+				legacy
+					.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000")
+					.get(),
 			).toEqual({
 				version: 63,
 			});
@@ -3042,7 +3086,9 @@ test("a schema-63 database upgrades to schema 67 with retry-budget columns and m
 			).toEqual({ retry_budget_generation: 0 });
 			expect(
 				after
-					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 63 AND version < 1000 ORDER BY version")
+					.query<{ version: number }, []>(
+						"SELECT version FROM schema_migrations WHERE version >= 63 AND version < 1000 ORDER BY version",
+					)
 					.values(),
 			).toEqual([[63], [64], [65], [66], [67]]);
 		} finally {
