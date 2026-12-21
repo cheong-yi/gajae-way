@@ -14,7 +14,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { acquireLease, homeLayout } from "@gajae-gateway/home";
+import { homeLayout } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
 import laneSwitchPatch0233 from "./patches/gajae-code/0.23.3-lane-switch.patch" with { type: "text" };
 import noSoulPatch0233 from "./patches/gajae-code/0.23.3-no-soul.patch" with { type: "text" };
@@ -371,12 +371,7 @@ export async function installPinnedGjc(options: {
 	readonly runner?: GjcInstallRunner;
 }): Promise<string> {
 	const { home, version } = options;
-	const lease = await acquireLease(home, "update");
-	try {
-		await installPinnedGjcWithoutFlip(options);
-		await flipGjcPin({ home, version });
-	} finally {
-		await lease.release();
-	}
+	await installPinnedGjcWithoutFlip(options);
+	await flipGjcPin({ home, version });
 	return homeLayout(home).gjcExecutable();
 }
