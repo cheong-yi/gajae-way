@@ -89,7 +89,7 @@ With `--no-restart`, stale service definitions for missing binaries are left alo
 
 A source checkout upgrades through `git`, `bun run build`, and `gajaeway services repair --bin-dir "$PWD/dist"` (the build writes `dist/package.json` beside the binaries); when running under Bun, pass `--bin-dir DIR` to update. The release update requires Bun to install the pinned GJC package.
 
-Installing GJC 0.23.3 also requires GNU `patch`. The installer applies `packages/cli/src/patches/gajae-code/0.23.3-lane-switch.patch` and then `packages/cli/src/patches/gajae-code/0.23.3-no-soul.patch` to the staged npm tree before version verification, without changing the version string. The no-soul patch deletes GJC's built-in `<soul>` section from `coding-agent/src/prompts/system/system-prompt.md`, guard included. It refuses an existing 0.23.0 prefix without the current patch receipt rather than modifying the prefix in place. Such an installation requires a fresh private prefix.
+Installing GJC 0.23.3 also requires GNU `patch`. The installer applies `packages/cli/src/patches/gajae-code/0.23.3-lane-switch.patch` and then `packages/cli/src/patches/gajae-code/0.23.3-no-soul.patch` to the staged npm tree before version verification, without changing the version string. The no-soul patch deletes GJC's built-in `<soul>` section from `coding-agent/src/prompts/system/system-prompt.md`, guard included. It refuses an existing prefix for that version without the current patch receipt rather than modifying the prefix in place. Such an installation requires a fresh private prefix.
 
 ### Gateway and adapter rollout for `chat.images`
 
