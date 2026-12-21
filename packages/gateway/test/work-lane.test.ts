@@ -4856,6 +4856,20 @@ test("FirstMate follow-up of an abandoned task refuses before a new session bind
 	expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe("");
 });
 
+test("FirstMate follow-up prefers a release refusal over an abandoned record", async () => {
+	const f = await releaseFixture();
+	const released = await f.manager.retireFirstmate(f.request);
+	if (!released.retired) throw new Error(released.reason);
+	f.db.transaction((tx) => f.owner.recordAbandonment(tx, f.assignment.name, "no_outcome", new Date().toISOString()));
+	expect(f.owner.released(f.assignment.name)).toBe(true);
+	expect(f.owner.abandoned(f.assignment.name)).toBe(true);
+	const binds = f.port.binds.length;
+	await expect(f.manager.startFirstmateCorrection(correctionInput(f, f.start.opRef))).rejects.toMatchObject({
+		detail: { reason: "task_released" },
+	});
+	expect(f.port.binds).toHaveLength(binds);
+});
+
 test("FirstMate confirmed release frees its clean checkout and thread for a new assignment; a live task still conflicts", async () => {
 	const f = await releaseFixture();
 	// Same worktree path, git dir and thread; a new task, lane and assignment message.

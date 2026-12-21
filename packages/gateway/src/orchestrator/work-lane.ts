@@ -2691,11 +2691,7 @@ export class WorkLaneManager {
 	#assertFollowUpOpen(name: string): void {
 		const owner = this.#db.work.firstmate;
 		const reason = owner.released(name) ? "task_released" : owner.abandoned(name) ? "task_abandoned" : undefined;
-		if (reason)
-			throw new ProtocolError("invalid_params", "FirstMate admission refused", {
-				reasonCode: "firstmate_admission_refused",
-				reason,
-			});
+		if (reason) firstmateAssert(false, reason);
 	}
 	/**
 	 * `callerSessionId` is the submitting gjc session. A caller bound to this task's pane must
