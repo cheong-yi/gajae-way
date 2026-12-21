@@ -9,10 +9,10 @@ import { type GjcInstallRunner, installPinnedGjc } from "../src/gjc-install";
 
 async function combinedDigest(): Promise<string> {
 	const laneSwitch = await readFile(
-		join(import.meta.dir, "../src/patches/gajae-code/0.23.0-lane-switch.patch"),
+		join(import.meta.dir, "../src/patches/gajae-code/0.23.3-lane-switch.patch"),
 		"utf8",
 	);
-	const noSoul = await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.23.0-no-soul.patch"), "utf8");
+	const noSoul = await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.23.3-no-soul.patch"), "utf8");
 	const policy = await readFile(join(import.meta.dir, "../src/patches/gajae-code/gajaeway-lane.ts"), "utf8");
 	return createHash("sha256").update(`${laneSwitch}\0${noSoul}\0${policy}`).digest("hex");
 }
@@ -66,11 +66,11 @@ test("installPinnedGjc installs in a versioned prefix, verifies it, and flips cu
 	}
 });
 
-test("installPinnedGjc applies the 0.23.0 patches after bun install and before verification", async () => {
+test("installPinnedGjc applies the 0.23.3 patches after bun install and before verification", async () => {
 	const directory = await home();
 	const { runner, commands, cwds } = installRunner();
 	try {
-		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		await installPinnedGjc({ home: directory, version: "0.23.3", runner });
 		const installIndex = commands.findIndex((command) => command[0] === "bun");
 		const patchIndexes = commands.flatMap((command, index) => (command[0] === "patch" ? [index] : []));
 		const verifyIndex = commands.findIndex((command) => command[1] === "--version");
@@ -94,14 +94,14 @@ test("installPinnedGjc applies the 0.23.0 patches after bun install and before v
 			expect(cwds[patchIndex]).toMatch(/\/\.staging-[^/]+$/);
 		}
 		const layout = homeLayout(directory);
-		const installedRoot = await readdir(join(layout.gjcPrefix, "0.23.0"));
+		const installedRoot = await readdir(join(layout.gjcPrefix, "0.23.3"));
 		expect(installedRoot).not.toContain(".gjc-lane-switch.patch");
 		expect(installedRoot).not.toContain(".gjc-no-soul.patch");
 		// The policy module the patched host loads sits beside the session host it was
 		// installed for, and the receipt covers every patch and the module together.
 		const policyPath = join(
 			layout.gjcPrefix,
-			"0.23.0",
+			"0.23.3",
 			"node_modules",
 			"@gajae-code",
 			"coding-agent",
@@ -117,7 +117,7 @@ test("installPinnedGjc applies the 0.23.0 patches after bun install and before v
 		);
 		expect(installedPolicy).not.toContain(layout.gjcPrefix);
 		expect(installedPolicy).not.toContain("__GAJAEWAY_RUNTIME_ADAPTERS__");
-		const receipt = await readFile(join(layout.gjcPrefix, "0.23.0", ".lane-switch-patch.sha256"), "utf8");
+		const receipt = await readFile(join(layout.gjcPrefix, "0.23.3", ".lane-switch-patch.sha256"), "utf8");
 		expect(receipt).toBe(await combinedDigest());
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -133,11 +133,11 @@ test("installing into one home and moving it still loads the executor guidance",
 		switch: process.env.GAJAEWAY_LANE_SWITCH,
 	};
 	try {
-		await installPinnedGjc({ home: first, version: "0.23.0", runner });
+		await installPinnedGjc({ home: first, version: "0.23.3", runner });
 		const firstLayout = homeLayout(first);
 		const firstAdapters = join(
 			firstLayout.gjcPrefix,
-			"0.23.0",
+			"0.23.3",
 			"node_modules",
 			"@gajae-code",
 			"coding-agent",
@@ -155,7 +155,7 @@ test("installing into one home and moving it still loads the executor guidance",
 		const layout = homeLayout(moved);
 		const policyPath = join(
 			layout.gjcPrefix,
-			"0.23.0",
+			"0.23.3",
 			"node_modules",
 			"@gajae-code",
 			"coding-agent",
@@ -165,7 +165,7 @@ test("installing into one home and moving it still loads the executor guidance",
 		);
 		const hostPath = join(
 			layout.gjcPrefix,
-			"0.23.0",
+			"0.23.3",
 			"node_modules",
 			"@gajae-code",
 			"coding-agent",
@@ -260,11 +260,11 @@ test("installing into one home and moving it still loads the executor guidance",
 	}
 });
 
-test("the embedded 0.23.0 patches apply to pristine sources with GNU patch --fuzz=0", async () => {
+test("the embedded 0.23.3 patches apply to pristine sources with GNU patch --fuzz=0", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-lane-switch-"));
 	const source =
-		process.env.GAJAEWAY_GJC_0_23_0_PRISTINE ??
-		"/home/cheongnet/gajaeway/verify-scratch/gjc-lane-switch-0.23.0-pristine";
+		process.env.GAJAEWAY_GJC_0_23_3_PRISTINE ??
+		"/home/cheongnet/gajaeway/verify-scratch/gjc-lane-switch-0.23.3-pristine";
 	try {
 		const version = Bun.spawnSync(["patch", "--version"], { stdout: "pipe", stderr: "pipe" });
 		expect(version.stdout.toString()).toContain("GNU patch");
@@ -283,10 +283,10 @@ test("the embedded 0.23.0 patches apply to pristine sources with GNU patch --fuz
 			await writeFile(destination, await readFile(join(source, relative)));
 		}
 		for (const name of ["lane-switch", "no-soul"]) {
-			const patchPath = join(directory, `0.23.0-${name}.patch`);
+			const patchPath = join(directory, `0.23.3-${name}.patch`);
 			await writeFile(
 				patchPath,
-				await readFile(join(import.meta.dir, `../src/patches/gajae-code/0.23.0-${name}.patch`), "utf8"),
+				await readFile(join(import.meta.dir, `../src/patches/gajae-code/0.23.3-${name}.patch`), "utf8"),
 			);
 			const child = Bun.spawn(
 				[
@@ -363,10 +363,10 @@ test("a lane-switch patch that does not apply cleanly fails", async () => {
 		const destination = join(directory, "node_modules", "@gajae-code", installed);
 		await mkdir(dirname(destination), { recursive: true });
 		await writeFile(destination, "// tampered source\n");
-		const patchPath = join(directory, "0.23.0-lane-switch.patch");
+		const patchPath = join(directory, "0.23.3-lane-switch.patch");
 		await writeFile(
 			patchPath,
-			await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.23.0-lane-switch.patch")),
+			await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.23.3-lane-switch.patch")),
 		);
 		const child = Bun.spawn(
 			[
@@ -404,7 +404,7 @@ test("a failed lane-switch patch fails the install before verification and leave
 			const result = await failing.runner(command, cwd);
 			return command[0] === "patch" ? { exitCode: 1, stdout: "", stderr: "error: patch does not apply" } : result;
 		};
-		await expect(installPinnedGjc({ home: directory, version: "0.23.0", runner: patchFails })).rejects.toThrow(
+		await expect(installPinnedGjc({ home: directory, version: "0.23.3", runner: patchFails })).rejects.toThrow(
 			"error: patch does not apply",
 		);
 		expect(failing.commands.map((command) => command[0])).toEqual(["bun", "patch"]);
@@ -429,7 +429,7 @@ test("a failed second install patch leaves current unchanged and removes staging
 				return { exitCode: 1, stdout: "", stderr: "error: patch does not apply" };
 			return result;
 		};
-		await expect(installPinnedGjc({ home: directory, version: "0.23.0", runner: patchFails })).rejects.toThrow(
+		await expect(installPinnedGjc({ home: directory, version: "0.23.3", runner: patchFails })).rejects.toThrow(
 			"error: patch does not apply",
 		);
 		expect(failing.commands.map((command) => command[0])).toEqual(["bun", "patch", "patch"]);
@@ -462,14 +462,14 @@ test("an existing pin with a stale receipt is replaced, not reused", async () =>
 	const { runner, commands } = installRunner();
 	try {
 		const layout = homeLayout(directory);
-		await mkdir(join(layout.gjcPrefix, "0.23.0"), { recursive: true });
-		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		await mkdir(join(layout.gjcPrefix, "0.23.3"), { recursive: true });
+		await installPinnedGjc({ home: directory, version: "0.23.3", runner });
 		// The prefix is rebuilt from the current patch and policy bytes.
 		expect(commands.map((command) => command[0])).toEqual(["bun", "patch", "patch", expect.stringMatching(/gjc$/)]);
-		expect(await readFile(join(layout.gjcPrefix, "0.23.0", ".lane-switch-patch.sha256"), "utf8")).toBe(
+		expect(await readFile(join(layout.gjcPrefix, "0.23.3", ".lane-switch-patch.sha256"), "utf8")).toBe(
 			await combinedDigest(),
 		);
-		expect(await readdir(join(layout.gjcPrefix, "0.23.0"))).toContain(".lane-switch-patch.sha256");
+		expect(await readdir(join(layout.gjcPrefix, "0.23.3"))).toContain(".lane-switch-patch.sha256");
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -527,31 +527,31 @@ test("a versioned aside survives installs of other versions and is restored by i
 		await mkdir(join(existing, "bin"), { recursive: true });
 		await writeFile(join(existing, "bin", "gjc"), "existing");
 		await writeFile(join(existing, "package.json"), '{"dependencies":{"gajae-code":"0.18.8"}}\n');
-		const asideName = ".replacing-0.23.0-22222222-2222-2222-2222-222222222222";
+		const asideName = ".replacing-0.23.3-22222222-2222-2222-2222-222222222222";
 		const aside = join(layout.gjcPrefix, asideName);
 		await mkdir(join(aside, "bin"), { recursive: true });
 		await writeFile(join(aside, "marker"), "old-copy");
 		await writeFile(join(aside, "bin", "gjc"), "old");
 		await writeFile(join(aside, ".lane-switch-patch.sha256"), await combinedDigest());
-		await writeFile(join(aside, "package.json"), '{"dependencies":{"gajae-code":"0.23.0"}}\n');
+		await writeFile(join(aside, "package.json"), '{"dependencies":{"gajae-code":"0.23.3"}}\n');
 
 		await installPinnedGjc({ home: directory, version: "0.18.8", runner });
 		expect(await readFile(join(aside, "marker"), "utf8")).toBe("old-copy");
-		expect((await readdir(layout.gjcPrefix)).includes("0.23.0")).toBe(false);
+		expect((await readdir(layout.gjcPrefix)).includes("0.23.3")).toBe(false);
 
 		await installPinnedGjc({ home: directory, version: "0.19.0", runner });
 		expect(await readFile(join(aside, "marker"), "utf8")).toBe("old-copy");
-		expect((await readdir(layout.gjcPrefix)).includes("0.23.0")).toBe(false);
+		expect((await readdir(layout.gjcPrefix)).includes("0.23.3")).toBe(false);
 
 		// Pruning old versions leaves the foreign aside alone.
 		await installPinnedGjc({ home: directory, version: "0.20.0", runner });
 		expect(await readFile(join(aside, "marker"), "utf8")).toBe("old-copy");
 		expect((await readdir(layout.gjcPrefix)).includes("0.18.8")).toBe(false);
 
-		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
-		expect(await readFile(join(layout.gjcPrefix, "0.23.0", "marker"), "utf8")).toBe("old-copy");
+		await installPinnedGjc({ home: directory, version: "0.23.3", runner });
+		expect(await readFile(join(layout.gjcPrefix, "0.23.3", "marker"), "utf8")).toBe("old-copy");
 		expect((await readdir(layout.gjcPrefix)).includes(asideName)).toBe(false);
-		expect(await readlink(layout.gjcCurrent)).toBe("0.23.0");
+		expect(await readlink(layout.gjcCurrent)).toBe("0.23.3");
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -562,17 +562,17 @@ test("a failed place restores the replaced version dir", async () => {
 	const { runner: baseRunner } = installRunner();
 	try {
 		const layout = homeLayout(directory);
-		await mkdir(join(layout.gjcPrefix, "0.23.0"), { recursive: true });
-		await writeFile(join(layout.gjcPrefix, "0.23.0", "marker"), "old-copy");
+		await mkdir(join(layout.gjcPrefix, "0.23.3"), { recursive: true });
+		await writeFile(join(layout.gjcPrefix, "0.23.3", "marker"), "old-copy");
 		const runner: GjcInstallRunner = async (command, cwd) => {
 			if (command[1] === "--version") {
 				await rm(cwd, { recursive: true, force: true });
-				return { exitCode: 0, stdout: "gjc/0.23.0", stderr: "" };
+				return { exitCode: 0, stdout: "gjc/0.23.3", stderr: "" };
 			}
 			return await baseRunner(command, cwd);
 		};
-		await expect(installPinnedGjc({ home: directory, version: "0.23.0", runner })).rejects.toThrow();
-		expect(await readFile(join(layout.gjcPrefix, "0.23.0", "marker"), "utf8")).toBe("old-copy");
+		await expect(installPinnedGjc({ home: directory, version: "0.23.3", runner })).rejects.toThrow();
+		expect(await readFile(join(layout.gjcPrefix, "0.23.3", "marker"), "utf8")).toBe("old-copy");
 		const entries = await readdir(layout.gjcPrefix);
 		expect(entries.filter((name) => name.startsWith(".replacing-"))).toEqual([]);
 	} finally {
@@ -584,23 +584,23 @@ test("reclaim removes an aside only when the version dir carries the current rec
 	const directory = await home();
 	try {
 		const layout = homeLayout(directory);
-		const versionDir = join(layout.gjcPrefix, "0.23.0");
+		const versionDir = join(layout.gjcPrefix, "0.23.3");
 		await mkdir(join(versionDir, "bin"), { recursive: true });
 		await writeFile(join(versionDir, ".lane-switch-patch.sha256"), await combinedDigest());
 		await writeFile(join(versionDir, "bin", "gjc"), "good");
-		const asideName = ".replacing-0.23.0-33333333-3333-3333-3333-333333333333";
+		const asideName = ".replacing-0.23.3-33333333-3333-3333-3333-333333333333";
 		const aside = join(layout.gjcPrefix, asideName);
 		await mkdir(aside, { recursive: true });
 		await writeFile(join(aside, "marker"), "old");
 		const runner: GjcInstallRunner = async (command) => ({
 			exitCode: 0,
-			stdout: command[1] === "--version" ? "gjc/0.23.0" : "",
+			stdout: command[1] === "--version" ? "gjc/0.23.3" : "",
 			stderr: "",
 		});
-		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		await installPinnedGjc({ home: directory, version: "0.23.3", runner });
 		const entries = await readdir(layout.gjcPrefix);
 		expect(entries).not.toContain(asideName);
-		expect(entries).toContain("0.23.0");
+		expect(entries).toContain("0.23.3");
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -610,16 +610,16 @@ test("reclaim keeps an aside when the version dir lacks the current receipt", as
 	const directory = await home();
 	try {
 		const layout = homeLayout(directory);
-		const versionDir = join(layout.gjcPrefix, "0.23.0");
+		const versionDir = join(layout.gjcPrefix, "0.23.3");
 		await mkdir(versionDir, { recursive: true });
 		await writeFile(join(versionDir, "marker"), "stale");
-		const aside = join(layout.gjcPrefix, ".replacing-0.23.0-44444444-4444-4444-4444-444444444444");
+		const aside = join(layout.gjcPrefix, ".replacing-0.23.3-44444444-4444-4444-4444-444444444444");
 		await mkdir(aside, { recursive: true });
 		await writeFile(join(aside, "marker"), "aside");
 		const failing: GjcInstallRunner = async () => ({ exitCode: 1, stdout: "", stderr: "registry unavailable" });
-		await expect(installPinnedGjc({ home: directory, version: "0.23.0", runner: failing })).rejects.toThrow();
+		await expect(installPinnedGjc({ home: directory, version: "0.23.3", runner: failing })).rejects.toThrow();
 		expect(await readFile(join(aside, "marker"), "utf8")).toBe("aside");
-		expect(await readFile(join(layout.gjcPrefix, "0.23.0", "marker"), "utf8")).toBe("stale");
+		expect(await readFile(join(layout.gjcPrefix, "0.23.3", "marker"), "utf8")).toBe("stale");
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -658,20 +658,20 @@ test("reclaim leaves a legacy unversioned aside untouched", async () => {
 	}
 });
 
-test("reclaim does not claim the aside of a version that 0.23.0 prefixes", async () => {
+test("reclaim does not claim the aside of a version that 0.23.3 prefixes", async () => {
 	const directory = await home();
 	const { runner } = installRunner();
 	try {
 		const layout = homeLayout(directory);
-		const rcAside = join(layout.gjcPrefix, ".replacing-0.23.0-rc.1-55555555-5555-5555-5555-555555555555");
+		const rcAside = join(layout.gjcPrefix, ".replacing-0.23.3-rc.1-55555555-5555-5555-5555-555555555555");
 		await mkdir(rcAside, { recursive: true });
 		await writeFile(join(rcAside, "marker"), "rc");
-		// gjc/0.23.0 is missing: the rc aside must not be renamed onto it.
-		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		// gjc/0.23.3 is missing: the rc aside must not be renamed onto it.
+		await installPinnedGjc({ home: directory, version: "0.23.3", runner });
 		expect(await readFile(join(rcAside, "marker"), "utf8")).toBe("rc");
-		await expect(access(join(layout.gjcPrefix, "0.23.0", "marker"))).rejects.toThrow();
-		// gjc/0.23.0 now carries the current receipt: the rc aside must not be deleted.
-		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		await expect(access(join(layout.gjcPrefix, "0.23.3", "marker"))).rejects.toThrow();
+		// gjc/0.23.3 now carries the current receipt: the rc aside must not be deleted.
+		await installPinnedGjc({ home: directory, version: "0.23.3", runner });
 		expect(await readFile(join(rcAside, "marker"), "utf8")).toBe("rc");
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -682,13 +682,13 @@ test("a failed reinstall of a stale pin keeps the old prefix in place", async ()
 	const directory = await home();
 	try {
 		const layout = homeLayout(directory);
-		await mkdir(join(layout.gjcPrefix, "0.23.0"), { recursive: true });
-		await writeFile(join(layout.gjcPrefix, "0.23.0", "marker"), "old");
+		await mkdir(join(layout.gjcPrefix, "0.23.3"), { recursive: true });
+		await writeFile(join(layout.gjcPrefix, "0.23.3", "marker"), "old");
 		const failing: GjcInstallRunner = async () => ({ exitCode: 1, stdout: "", stderr: "registry unavailable" });
-		await expect(installPinnedGjc({ home: directory, version: "0.23.0", runner: failing })).rejects.toThrow(
+		await expect(installPinnedGjc({ home: directory, version: "0.23.3", runner: failing })).rejects.toThrow(
 			"registry unavailable",
 		);
-		expect(await readFile(join(layout.gjcPrefix, "0.23.0", "marker"), "utf8")).toBe("old");
+		expect(await readFile(join(layout.gjcPrefix, "0.23.3", "marker"), "utf8")).toBe("old");
 		expect((await readdir(layout.gjcPrefix)).filter((name) => name.startsWith(".staging-"))).toEqual([]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -699,9 +699,9 @@ test("an existing patched pin verifies without applying the patch twice", async 
 	const directory = await home();
 	const { runner, commands } = installRunner();
 	try {
-		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		await installPinnedGjc({ home: directory, version: "0.23.3", runner });
 		commands.length = 0;
-		await installPinnedGjc({ home: directory, version: "0.23.0", runner });
+		await installPinnedGjc({ home: directory, version: "0.23.3", runner });
 		expect(commands).toHaveLength(1);
 		expect(commands[0]?.[1]).toBe("--version");
 	} finally {
@@ -713,10 +713,10 @@ test("installPinnedGjc prunes old versions while retaining current and its prede
 	const directory = await home();
 	const { runner } = installRunner();
 	try {
-		for (const version of ["0.18.8", "0.19.0", "0.23.0"]) await installPinnedGjc({ home: directory, version, runner });
+		for (const version of ["0.18.8", "0.19.0", "0.23.3"]) await installPinnedGjc({ home: directory, version, runner });
 		const layout = homeLayout(directory);
-		expect(await readlink(layout.gjcCurrent)).toBe("0.23.0");
-		expect((await readdir(layout.gjcPrefix)).sort()).toEqual(["0.19.0", "0.23.0", "current"]);
+		expect(await readlink(layout.gjcCurrent)).toBe("0.23.3");
+		expect((await readdir(layout.gjcPrefix)).sort()).toEqual(["0.19.0", "0.23.3", "current"]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

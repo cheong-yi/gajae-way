@@ -16,8 +16,8 @@ import {
 import { dirname, join } from "node:path";
 import { acquireLease, homeLayout } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
-import laneSwitchPatch023 from "./patches/gajae-code/0.23.0-lane-switch.patch" with { type: "text" };
-import noSoulPatch023 from "./patches/gajae-code/0.23.0-no-soul.patch" with { type: "text" };
+import laneSwitchPatch0233 from "./patches/gajae-code/0.23.3-lane-switch.patch" with { type: "text" };
+import noSoulPatch0233 from "./patches/gajae-code/0.23.3-no-soul.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
 // file is imported directly by lane-extension.test.ts.
 import lanePolicyModule from "./patches/gajae-code/gajaeway-lane.ts" with { type: "text" };
@@ -42,9 +42,9 @@ interface InstallPatch {
 // Applied in this order. The no-soul patch deletes GJC's built-in <soul> block
 // from the top-level system prompt.
 const INSTALL_PATCHES: Readonly<Record<string, readonly InstallPatch[]>> = {
-	"0.23.0": [
-		{ name: "lane-switch", text: laneSwitchPatch023 },
-		{ name: "no-soul", text: noSoulPatch023 },
+	"0.23.3": [
+		{ name: "lane-switch", text: laneSwitchPatch0233 },
+		{ name: "no-soul", text: noSoulPatch0233 },
 	],
 };
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";
@@ -170,8 +170,8 @@ function errorMessage(error: unknown): string {
 
 const ASIDE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-// The suffix must be exactly the UUID the replacement wrote, so 0.23.0 never
-// claims the aside of a dashed version such as 0.23.0-rc.1.
+// The suffix must be exactly the UUID the replacement wrote, so 0.23.3 never
+// claims the aside of a dashed version such as 0.23.3-rc.1.
 function isOwnReplacingAside(name: string, version: string): boolean {
 	const prefix = `.replacing-${version}-`;
 	return name.startsWith(prefix) && ASIDE_UUID.test(name.slice(prefix.length));

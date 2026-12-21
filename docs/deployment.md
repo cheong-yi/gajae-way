@@ -89,7 +89,7 @@ With `--no-restart`, stale service definitions for missing binaries are left alo
 
 A source checkout upgrades through `git`, `bun run build`, and `gajaeway services repair --bin-dir "$PWD/dist"` (the build writes `dist/package.json` beside the binaries); when running under Bun, pass `--bin-dir DIR` to update. The release update requires Bun to install the pinned GJC package.
 
-Installing GJC 0.23.0 also requires GNU `patch`. The installer applies `packages/cli/src/patches/gajae-code/0.23.0-lane-switch.patch` and then `packages/cli/src/patches/gajae-code/0.23.0-no-soul.patch` to the staged npm tree before version verification, without changing the version string. The no-soul patch deletes GJC's built-in `<soul>` section from `coding-agent/src/prompts/system/system-prompt.md`, guard included. It refuses an existing 0.23.0 prefix without the current patch receipt rather than modifying the prefix in place. Such an installation requires a fresh private prefix.
+Installing GJC 0.23.3 also requires GNU `patch`. The installer applies `packages/cli/src/patches/gajae-code/0.23.3-lane-switch.patch` and then `packages/cli/src/patches/gajae-code/0.23.3-no-soul.patch` to the staged npm tree before version verification, without changing the version string. The no-soul patch deletes GJC's built-in `<soul>` section from `coding-agent/src/prompts/system/system-prompt.md`, guard included. It refuses an existing 0.23.0 prefix without the current patch receipt rather than modifying the prefix in place. Such an installation requires a fresh private prefix.
 
 ### Gateway and adapter rollout for `chat.images`
 
@@ -245,7 +245,7 @@ Inspect the provision result with `gajaeway-gateway broker-agent status` (or `--
 
 ### GitHub access for work lanes
 
-With the pinned GJC 0.23.0 broker, new and resumed work hosts receive a private
+With the pinned GJC 0.23.3 broker, new and resumed work hosts receive a private
 `GH_CONFIG_DIR` under `$GAJAEWAY_HOME/lane-gh/` keyed by the SHA-256 of the lane
 name. They do not inherit `GH_TOKEN` or `GITHUB_TOKEN`. Provision a separate bot
 identity there for authenticated PR operations. The owning conversation keeps
