@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { access, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -276,6 +277,11 @@ test("the embedded 0.23.3 patches apply to pristine sources with GNU patch --fuz
 			"coding-agent/src/sdk/session.ts",
 			"coding-agent/src/prompts/system/system-prompt.md",
 		];
+		if (!existsSync(join(source, installed[0]!))) {
+			throw new Error(
+				`missing pristine GJC 0.23.3 sources at ${source}; create them with .gjc/skills/verify-firstmate/scripts/gjc-pristine.sh 0.23.3 ${source} or set GAJAEWAY_GJC_0_23_3_PRISTINE`,
+			);
+		}
 		for (const relative of installed) {
 			const destination = join(directory, "node_modules", "@gajae-code", relative);
 			await mkdir(dirname(destination), { recursive: true });

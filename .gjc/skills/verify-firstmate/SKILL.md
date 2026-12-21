@@ -138,6 +138,7 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 - `fake-green-checks-gh.sh` is a test-only `gh` for the correction drive. Installed as the test home's `bin/gh` (path from `test-home-guard.sh --path bin/gh`), it answers check lookups green only in a repository marked `verify-gajaeway-fake-green-checks`, so a lane reaches `done`. Remove it after that drive.
 - `fake-red-checks-gh.sh` is a test-only `gh` for the red-report drive. Installed as the test home's `bin/gh` (path from `test-home-guard.sh --path bin/gh`), it answers the first head it sees red in a repository marked `verify-gajaeway-fake-red-checks`, with a log that names the marker's line, and every later head green, so the pane's correction can settle `done`. Remove it after that drive.
 - `operator-post.py thread <name> <file>|reply <thread-id> <file>|read <thread-id> [after-id]|channel <thread-id>` is the operator-bot stand-in for a human mention. It reads the text from a file, so the shell never expands the mandate, and it never prints the bot credential. Drive files hold the text without a mention: the script adds `<@TEST_BOT>` only when the text does not already start with it. `thread` handles the test gateway opening the mention's thread first. `channel` prints a thread's `parent_id`. The operator identity is the production bot; it may post only in the test channel.
+- `gjc-pristine.sh <version> [dest]` installs the unpatched `@gajae-code/coding-agent` and `@gajae-code/agent-core` at that version in a temporary directory and copies the files the embedded lane-switch and no-soul patches touch to `dest`, default `/home/cheongnet/gajaeway/verify-scratch/gjc-lane-switch-<version>-pristine`. `packages/cli/test/gjc-install.test.ts` applies the patches to that copy.
 - `pane-order-check.sh` runs the local pane-order, pane-claim and pane-parent unit tests. Exit 0 is those tests. It does not prove a live Discord `parent_id`.
 - `uncertain-receipt-check.sh` runs the local unit tests for a FirstMate attempt with an uncertain receipt: it stays open, is re-read slowly, is never resent, and opens no approval hold until a late receipt settles it. Exit 0 is those tests. It does not prove a live uncertain receipt.
 
@@ -146,6 +147,14 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 ## Upstream renewal
 
 GJC pin on an upstream merge: the rule is stated once, in `AGENTS.md` under `GJC pin on an upstream merge`; this skill does not repeat it. The patches and the lane policy this skill verifies live in `packages/cli/src/patches/gajae-code/`, and each patch must apply to the pin with `patch --fuzz=0`.
+
+Before running `bun test packages/cli/test/gjc-install.test.ts` on a renewal, create the pristine source fixture from the unpatched package:
+
+```sh
+.gjc/skills/verify-firstmate/scripts/gjc-pristine.sh <version>
+```
+
+It writes `/home/cheongnet/gajaeway/verify-scratch/gjc-lane-switch-<version>-pristine`; the test names that path (or `GAJAEWAY_GJC_0_23_3_PRISTINE`) in its missing-fixture error.
 
 ## Maintenance
 
