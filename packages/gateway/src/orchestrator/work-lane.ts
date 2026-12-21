@@ -152,10 +152,10 @@ interface CorrectionFreshIdentity {
 	readonly cause: { readonly priorOpRef: string };
 }
 
-/** Internal trusted-local observation only. Select an immutable task and exact operation, never latest. */
 /** Gateway-only inspection params; the wire never accepts allowClosed. */
 type InternalWorkInspectParams = WorkInspectParams & { readonly allowClosed?: boolean };
 
+/** Internal trusted-local observation only. Select an immutable task and exact operation, never latest. */
 export type FirstmateInspection = Pick<WorkInspectResult, "execution" | "reasons" | "receipts"> & {
 	readonly identity: (FirstmateResultIdentity & { readonly sessionKey: string }) | null;
 	readonly lifecycle: {

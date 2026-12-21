@@ -58,6 +58,9 @@ def mention(path: str) -> str:
 
 
 def require_test_thread(thread_id: str, allowed: tuple[str, ...] = (CHANNEL,)) -> dict:
+    if not thread_id.isdigit():
+        print(f"operator-post: refusing thread {thread_id!r}: not a numeric Discord id", file=sys.stderr)
+        sys.exit(2)
     thread = api("GET", f"/channels/{thread_id}")
     if thread.get("parent_id") not in allowed:
         print(
