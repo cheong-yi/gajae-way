@@ -6,6 +6,7 @@ import {
 	type PromptImage,
 	WORK_REFUSAL_CODES,
 	WORK_REFUSAL_NEVER_ADMITTED,
+	type WorkInspectionNativeProvenance,
 } from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
@@ -461,19 +462,7 @@ export interface WorkerOutputEvidence {
 	readonly observedAtMs: number;
 	/** Correlated turn.result terminal facts, not an inferred success verdict. */
 	readonly terminal: PromptStatusBody;
-	readonly provenance: {
-		readonly source: "turn.result";
-		readonly fullness: "original";
-		readonly sessionId: string;
-		readonly repo: string;
-		readonly opRef: string;
-		readonly clientRef: string;
-		readonly commandId?: string;
-		readonly turnId?: string;
-		readonly terminalAt: number;
-		readonly contentVersion: 1;
-		readonly byteLength: number;
-	};
+	readonly provenance: WorkInspectionNativeProvenance & { readonly fullness: "original" };
 }
 
 export type WorkerOutputPartial = Omit<WorkerOutputEvidence, "provenance" | "terminal"> & {

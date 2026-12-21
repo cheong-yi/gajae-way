@@ -13,6 +13,7 @@ import {
 	parseOriginKey,
 	validateOriginRef,
 	WORK_REFUSAL_NEVER_ADMITTED,
+	type WorkInspectionRetainedProvenance,
 } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
@@ -1045,22 +1046,7 @@ export type WorkAuthorizationOwner =
 	| { readonly kind: "persona"; readonly originKey: string }
 	| { readonly kind: "lane"; readonly name: string; readonly rootOriginKey: string | null };
 
-export interface WorkAttemptOutputProof {
-	readonly opRef: string;
-	readonly sessionId: string;
-	readonly epoch: number;
-	readonly observedAtMs: number;
-	readonly source: "turn.result";
-	readonly attribution: "operation_ref";
-	readonly fullness: "original";
-	readonly clientRef: string;
-	readonly repo: string;
-	readonly terminalAt: number;
-	readonly contentVersion: 1;
-	readonly byteLength: number;
-	readonly turnId?: string;
-	readonly commandId?: string;
-}
+export type WorkAttemptOutputProof = WorkInspectionRetainedProvenance;
 
 export interface WorkAttemptOutput {
 	readonly disposition: "pending" | "available" | "unavailable" | "silent";

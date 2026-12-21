@@ -1194,36 +1194,29 @@ export interface WorkInspectParams {
 }
 
 /** Public structural projection of native and retained output provenance. */
+export interface WorkInspectionNativeProvenance {
+	readonly source: "turn.result";
+	readonly sessionId: string;
+	readonly repo: string;
+	readonly opRef: string;
+	readonly clientRef: string;
+	readonly commandId?: string;
+	readonly turnId?: string;
+	readonly terminalAt: number;
+	readonly contentVersion: 1;
+	readonly byteLength: number;
+}
+
+export type WorkInspectionRetainedProvenance = WorkInspectionNativeProvenance & {
+	readonly fullness: "original";
+	readonly epoch: number;
+	readonly observedAtMs: number;
+	readonly attribution: "operation_ref";
+};
+
 export type WorkInspectionProvenance =
-	| {
-			readonly source: "turn.result";
-			readonly fullness: "original" | "partial";
-			readonly sessionId: string;
-			readonly repo: string;
-			readonly opRef: string;
-			readonly clientRef: string;
-			readonly commandId?: string;
-			readonly turnId?: string;
-			readonly terminalAt: number;
-			readonly contentVersion: 1;
-			readonly byteLength: number;
-	  }
-	| {
-			readonly source: "turn.result";
-			readonly fullness: "original";
-			readonly sessionId: string;
-			readonly repo: string;
-			readonly opRef: string;
-			readonly clientRef: string;
-			readonly commandId?: string;
-			readonly turnId?: string;
-			readonly terminalAt: number;
-			readonly contentVersion: 1;
-			readonly byteLength: number;
-			readonly epoch: number;
-			readonly observedAtMs: number;
-			readonly attribution: "operation_ref";
-	  };
+	| (WorkInspectionNativeProvenance & { readonly fullness: "original" | "partial" })
+	| WorkInspectionRetainedProvenance;
 
 /** Exact prepared attempt identity; newer prepared attempts supersede currentness, not history. */
 export interface FirstmateResultIdentity {
