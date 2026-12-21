@@ -540,10 +540,7 @@ function successorRequestMatches(stored: string | undefined, input: WorkInput): 
 	const base: unknown[] = [input.text, input.model ?? null];
 	// Pre-requestId upstream receipts hashed [text, model] or [text, model, requestId].
 	if (stored === hash(input.requestId ? [...base, input.requestId] : base)) return true;
-	// Pre-merge fork receipts hashed [text, model] or [text, model, prewalk] without requestId.
 	if (input.requestId === undefined) {
-		if (stored === hash(base)) return true;
-		if (input.prewalk !== undefined && stored === hash([...base, input.prewalk])) return true;
 		// The pre-fix build hashed an unflagged request as [text, model, null].
 		if (input.prewalk === undefined && stored === hash([...base, null])) return true;
 	}

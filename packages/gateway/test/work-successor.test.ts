@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { originKey } from "@gajae-gateway/protocol";
 import { appendAttempt, createLaneJobRecord, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import {
 	LaneGovernor,
@@ -1161,6 +1162,75 @@ test("an unflagged replay matches a successor receipt written before the prewalk
 			alreadyStarted: true,
 			opRef: successor.opRef,
 		});
+	}
+});
+
+test("successor request matching covers absent, false and true prewalk with and without requestId", async () => {
+	const variants: Array<{ readonly prewalk?: boolean; readonly requestId?: string }> = [
+		{},
+		{ prewalk: false },
+		{ prewalk: true },
+		{ requestId: "request-1" },
+		{ requestId: "request-1", prewalk: false },
+		{ requestId: "request-1", prewalk: true },
+	];
+	for (const variant of variants) {
+		const f = await fixture();
+		const request0 = f.request();
+		let request: ReturnType<typeof f.request> & {
+			readonly prewalk?: boolean;
+			readonly requestId?: string;
+			readonly callerSessionId?: string;
+		} = { ...request0, ...variant };
+		let principal: { readonly originKey: string; readonly epoch: number; readonly sessionId: string } | undefined;
+		if (variant.requestId !== undefined) {
+			const source = f.db.work.workAttemptGet(f.first.opRef)!;
+			const requester =
+				source.parent?.kind === "persona"
+					? source.parent.origin
+					: { platform: "discord" as const, kind: "channel" as const, conversationId: "recovery-owner" };
+			const requesterKey = originKey(requester);
+			const bound = f.db.bindings.getSessionRecord(requesterKey)?.sessionId;
+			const sessionId = bound && bound.length > 0 ? bound : crypto.randomUUID();
+			f.db.transaction((tx) => {
+				if (sessionId !== bound) f.db.bindings.bind(tx, requesterKey, sessionId);
+				for (const requestId of [variant.requestId!, "request-2"]) {
+					f.db.inbox.enqueue(tx, {
+						messageId: requestId,
+						originKey: requesterKey,
+						originRefJson: JSON.stringify(requester),
+						body: "Please review",
+					});
+					f.db.inbox.bindTurn(tx, {
+						messageId: requestId,
+						originKey: requesterKey,
+						epoch: 0,
+						opRef: `turn-${requestId}`,
+						sessionId,
+					});
+					f.db.inbox.turnAccept(tx, `turn-${requestId}`);
+					f.db.inbox.turnComplete(tx, `turn-${requestId}`);
+				}
+			});
+			request = { ...request, callerSessionId: sessionId, requestId: variant.requestId };
+			principal = { originKey: requesterKey, epoch: 0, sessionId };
+		}
+		const successor = await f.manager.start(request, principal);
+		if (!successor.started) throw new Error("unexpected hold");
+		await expect(f.manager.start(request, principal)).resolves.toMatchObject({
+			started: true,
+			alreadyStarted: true,
+			opRef: successor.opRef,
+		});
+		for (const changed of [
+			{ ...request, text: `${request.text} changed` },
+			...(variant.prewalk === undefined ? [] : [{ ...request, prewalk: !variant.prewalk }]),
+			...(variant.requestId === undefined ? [] : [{ ...request, requestId: "request-2" }]),
+		])
+			await expect(f.manager.start(changed, principal)).rejects.toMatchObject({
+				code: "invalid_params",
+				detail: { reasonCode: "successor_request_mismatch" },
+			});
 	}
 });
 
