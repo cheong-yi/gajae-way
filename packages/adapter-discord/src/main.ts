@@ -1216,8 +1216,6 @@ function isSyntheticDiscordThreadId(conversationId: string): boolean {
 	return /^handoff:[0-9a-f]{32}$/.test(conversationId) || /^lane-report-[0-9a-f]{64}$/.test(conversationId);
 }
 
-/** Fallback lane pane channel when no repo channel matches or the slug is missing. */
-const PANE_FALLBACK_CHANNEL_ID = "1511673764574793798";
 const PANE_ACTIVE_CATEGORY = "ACTIVE REPOS";
 const PANE_INACTIVE_CATEGORY = "INACTIVE-REPOS";
 
@@ -1267,9 +1265,28 @@ function listedPaneChannels(discord: DiscordClientLike): readonly PaneChannel[] 
 	}));
 }
 
-/** ACTIVE REPOS `repo-<slug>` first, then INACTIVE-REPOS, then the fallback channel. */
-function paneParentChannelId(discord: DiscordClientLike, repoSlug: string | undefined): string {
-	if (!repoSlug) return PANE_FALLBACK_CHANNEL_ID;
+/**
+ * The channel the FirstMate conversation lives in: a thread's parent channel, or the
+ * channel itself. Undefined when a thread origin does not name its parent.
+ */
+function ownerPaneChannelId(owner: OriginRef): string | undefined {
+	if (owner.kind === "channel") return owner.conversationId;
+	return owner.parentId || undefined;
+}
+
+/**
+ * ACTIVE REPOS `repo-<slug>` first, then INACTIVE-REPOS, then the channel of the
+ * FirstMate conversation that owns the assignment. Never a guessed channel.
+ */
+function paneParentChannelId(discord: DiscordClientLike, repoSlug: string | undefined, owner: OriginRef): string {
+	const repoChannel = repoSlug ? repoPaneChannelId(discord, repoSlug) : undefined;
+	if (repoChannel !== undefined) return repoChannel;
+	const ownerChannel = ownerPaneChannelId(owner);
+	if (ownerChannel !== undefined) return ownerChannel;
+	throw new Error("pane open refused: no repo channel matches and the owner thread names no parent channel");
+}
+
+function repoPaneChannelId(discord: DiscordClientLike, repoSlug: string): string | undefined {
 	const wanted = `repo-${repoSlug}`.toLowerCase();
 	const channels = listedPaneChannels(discord);
 	for (const category of [PANE_ACTIVE_CATEGORY, PANE_INACTIVE_CATEGORY]) {
@@ -1278,7 +1295,7 @@ function paneParentChannelId(discord: DiscordClientLike, repoSlug: string | unde
 		);
 		if (matches.length > 0) return matches.map((channel) => channel.id).sort()[0]!;
 	}
-	return PANE_FALLBACK_CHANNEL_ID;
+	return undefined;
 }
 
 /** Explicit gateway request; never the inbound mention path and never gateway meta. */
@@ -1289,7 +1306,7 @@ export async function openDiscordPane(
 	const parent = request.parent;
 	if (parent.platform !== "discord" || (parent.kind !== "channel" && parent.kind !== "thread"))
 		throw new Error("invalid pane parent");
-	const parentChannelId = paneParentChannelId(discord, request.repoSlug);
+	const parentChannelId = paneParentChannelId(discord, request.repoSlug, parent);
 	const channel = await fetchTextChannel(discord, parentChannelId);
 	// Discord cannot nest threads. A fresh channel anchor also avoids reusing a
 	// source message that already owns a mention-created thread.
