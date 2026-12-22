@@ -570,9 +570,9 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		expect(await retiring).toMatchObject({ retired: true });
 		expect(port.closes.filter((close) => close.sessionId === childSessionId)).toHaveLength(1);
 		expect(paneClosed(db, child)).toBe(true);
-		// Closing the pane disables the monitors reporting to it and leaves others enabled.
+		// Closing the pane removes the monitors reporting to it and leaves others enabled.
 		const reopened = new MonitorRegistry(db);
-		expect(reopened.get(watched.monitorId)?.enabled).toBe(false);
+		expect(reopened.get(watched.monitorId)).toBeUndefined();
 		expect(reopened.get(unrelated.monitorId)?.enabled).toBe(true);
 		expect((await send("after-retire")).engaged).toBe(false);
 		expect(db.bindings.getSessionRecord(originKey(child))?.sessionId).toBeFalsy();

@@ -156,7 +156,6 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly inspections: Array<{ sessionId: string; repo: string }> = [];
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
-	readonly activeTools: Array<{ sessionId: string; repo: string; names: readonly string[] }> = [];
 	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
 	readonly principalChecks: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
 	/** Injects a principal readiness failure for the next check. */
@@ -436,20 +435,6 @@ export class ScriptedSessionPort implements SessionPort {
 	}): Promise<{ readonly changed: boolean }> {
 		if (relay) this.relayedRequests.push("setServiceTier");
 		this.serviceTiers.push(input);
-		return { changed: true };
-	}
-
-	async setActiveTools({
-		relay,
-		...input
-	}: {
-		sessionId: string;
-		repo: string;
-		names: readonly string[];
-		relay?: TailHandle;
-	}): Promise<{ readonly changed: boolean }> {
-		if (relay) this.relayedRequests.push("setActiveTools");
-		this.activeTools.push(input);
 		return { changed: true };
 	}
 

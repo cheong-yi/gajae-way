@@ -430,7 +430,6 @@ test("BrokerSessionPort control methods leave the sweep scope; host termination 
 		"steer",
 		"setModel",
 		"setServiceTier",
-		"setActiveTools",
 		"close",
 		"attachTail",
 		"runCompaction",

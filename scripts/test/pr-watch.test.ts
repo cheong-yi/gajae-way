@@ -95,7 +95,7 @@ test("a merged PR prints its final line once, then nothing and no GitHub call", 
 		w.tick();
 		w.view("MERGED");
 		expect(w.tick()).toBe(
-			"PR https://github.com/o/r/pull/7 is merged. The watch stops here; this is its final message.\n",
+			"PR https://github.com/o/r/pull/7 is merged. The watch stops here; remove the watch with `gajaeway monitors remove <id>`.\n",
 		);
 		const calls = w.calls();
 		expect(w.tick()).toBe("");

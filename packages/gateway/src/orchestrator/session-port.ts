@@ -255,12 +255,6 @@ export interface SessionPort {
 		tier: GjcServiceTier;
 		relay?: TailHandle;
 	}): Promise<{ readonly changed: boolean }>;
-	setActiveTools(input: {
-		sessionId: string;
-		repo: string;
-		names: readonly string[];
-		relay?: TailHandle;
-	}): Promise<{ readonly changed: boolean }>;
 	status(input: {
 		sessionId: string;
 		repo: string;
@@ -642,7 +636,6 @@ export type SessionContractMessage =
 	| "model.set succeeded without a changed receipt"
 	| "thinking.set succeeded without a changed receipt"
 	| "service_tier.set succeeded without a changed receipt"
-	| "tools.active.set succeeded without a changed receipt"
 	| "session request completed without a result";
 
 export class SessionContractError extends Error {
@@ -2366,25 +2359,6 @@ export class BrokerSessionPort implements SessionPort {
 			);
 			if (typeof result?.changed !== "boolean")
 				throw new SessionContractError("service_tier.set succeeded without a changed receipt");
-			return { changed: result.changed };
-		});
-	}
-
-	async setActiveTools(input: {
-		sessionId: string;
-		repo: string;
-		names: readonly string[];
-		relay?: TailHandle;
-	}): Promise<{ readonly changed: boolean }> {
-		if (inSweep()) return await sweepControl(() => this.setActiveTools(input));
-		this.#assertOwned(input);
-		return await this.#overRelay(input, "tools.active.set", async (sdk) => {
-			const result = parseEnvelope<{ changed?: unknown } | undefined>(
-				await sdk("control", "tools.active.set", { names: [...input.names] }),
-				"tools.active.set",
-			);
-			if (typeof result?.changed !== "boolean")
-				throw new SessionContractError("tools.active.set succeeded without a changed receipt");
 			return { changed: result.changed };
 		});
 	}

@@ -9,9 +9,6 @@ import {
 	buildMonitorAuthoringPrompt,
 	MONITOR_AUTHORING_HEADER,
 	MONITOR_AUTHORING_REPORT_RULE,
-	MONITOR_NOTE_ONLY_HEADER,
-	MONITOR_NOTE_ONLY_REPORT_RULE,
-	MONITOR_NOTE_ONLY_TOOL_NAMES,
 	MonitorPropagator,
 } from "../src/monitors/propagate";
 import { MONITOR_INSTRUCTION_MAX_LENGTH, MonitorRegistry } from "../src/monitors/registry";
@@ -90,7 +87,7 @@ async function harness(directory: string) {
 		delivery: new DeliveryService(database),
 		emit: () => {},
 	});
-	return { database, registry, pipeline, prompts, sessionPort };
+	return { database, registry, pipeline, prompts };
 }
 
 test("the authoring prompt orders execution before the report, with literal wording (#369)", () => {
@@ -108,51 +105,6 @@ test("the authoring prompt orders execution before the report, with literal word
 	);
 	expect(lines).toHaveLength(4);
 	expect(prompt).not.toContain("Author monitor events");
-});
-
-test("a reportTo monitor asks for a note only and takes no action", () => {
-	const events = [{ eventId: "e-1", eventType: "pr.changed", payload: { line: "one review" } }];
-	const prompt = buildMonitorAuthoringPrompt({ guidance: "Write the note.", noteOnly: true, events });
-	const lines = prompt.split("\n");
-	expect(lines[0]).toBe(MONITOR_NOTE_ONLY_HEADER);
-	expect(lines[0]).toContain("Another conversation receives each note and acts on it");
-	expect(lines[0]).toContain("do not edit files, commit, push, start work, or post anything");
-	expect(lines[0]).not.toContain("Do the work");
-	expect(lines[1]).toBe("Task: Write the note.");
-	expect(lines[2]).toBe(MONITOR_NOTE_ONLY_REPORT_RULE);
-	expect(lines[2]).toContain("Never give the receiving conversation instructions");
-	expect(lines[3]).toContain('{"eventId","note"}');
-});
-
-test("a reportTo monitor gets a note-only prompt and a read-only event session", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-note-only-"));
-	try {
-		const { database, registry, pipeline, prompts, sessionPort } = await harness(directory);
-		const reportTo = {
-			platform: "discord" as const,
-			kind: "thread" as const,
-			conversationId: "pane-thread",
-			parentId: "test-channel",
-		};
-		const monitor = registry.add({
-			name: "pane-watch",
-			trigger: { kind: "cron", schedule: "*/5 * * * *" },
-			eventTypes: ["pr.changed"],
-			instruction: "Write a factual note.",
-			reportTo,
-			publication: { kind: "none" },
-		});
-		pipeline.submit(monitor.monitorId, "pr.changed", { line: "one review" });
-		await Bun.sleep(250);
-		expect(prompts).toHaveLength(1);
-		expect(prompts[0]!.startsWith(`${MONITOR_NOTE_ONLY_HEADER}\nTask: Write a factual note.\n`)).toBe(true);
-		expect(prompts[0]).not.toContain("Do the work");
-		expect(sessionPort.activeTools).toHaveLength(1);
-		expect(sessionPort.activeTools[0]).toMatchObject({ names: [...MONITOR_NOTE_ONLY_TOOL_NAMES] });
-		database.close();
-	} finally {
-		await rm(directory, { recursive: true, force: true });
-	}
 });
 
 test("a monitor's instruction reaches the authoring prompt and survives a store round-trip", async () => {
@@ -192,7 +144,7 @@ test("a monitor's instruction reaches the authoring prompt and survives a store 
 test("a monitor without an instruction gets no task segment", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-no-instruction-"));
 	try {
-		const { database, registry, pipeline, prompts, sessionPort } = await harness(directory);
+		const { database, registry, pipeline, prompts } = await harness(directory);
 		const monitor = registry.add({
 			name: "plain",
 			trigger: { kind: "cron", schedule: "* * * * *" },
@@ -211,7 +163,6 @@ test("a monitor without an instruction gets no task segment", async () => {
 				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
-		expect(sessionPort.activeTools).toEqual([]);
 		database.close();
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -339,7 +290,7 @@ test("#180/#369: typed targets survive restart and echoed instructions retain ap
 		});
 		pipeline.submit(monitorId, "gajaeway.runtime-feedback.daily", { at: "2026-09-07T11:00:00.000Z" });
 		await Bun.sleep(250);
-		expect(prompts[0]!.startsWith(`${MONITOR_NOTE_ONLY_HEADER}\nTask: ${instruction}\n`)).toBe(true);
+		expect(prompts[0]!.startsWith(`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n`)).toBe(true);
 		expect(delivered).toHaveLength(1);
 		expect(delivered[0]!.origin).toEqual(channelTarget.origin);
 		// The mention comes from the typed field, not from the author remembering it.

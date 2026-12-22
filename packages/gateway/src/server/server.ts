@@ -3920,7 +3920,7 @@ async function closeFirstmatePane(runtime: Runtime, store: Store, name: string):
 		markPaneClosed(store, pane),
 	);
 	// A closed pane takes its watching monitors with it, so no report leaks into a closed pane.
-	if (closed && runtime.registry.disableReportingTo(originKey(pane.childOrigin)).length) {
+	if (closed && runtime.registry.removeReportingTo(originKey(pane.childOrigin)).length) {
 		runtime.monitors.refreshBindReadiness();
 		void runtime.monitorRuntime.refresh();
 	}

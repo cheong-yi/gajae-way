@@ -141,25 +141,12 @@ const MAINTENANCE_GUIDANCE: Record<string, string | undefined> = {
 		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); an entry with limitBytes must end up under that lower limit, because new sessions load that file only below it; when oversized is empty the note is [SILENT]. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
 };
 
-/** Opening words shared by every monitor authoring prompt. */
-export const MONITOR_AUTHORING_PREFIX = "Monitor events fired.";
-/** First line of a monitor authoring prompt without `reportTo`: execute before reporting. */
-export const MONITOR_AUTHORING_HEADER = `${MONITOR_AUTHORING_PREFIX} Do the work they call for now, using your tools, before you reply.`;
+/** First line of every monitor authoring prompt: execute before reporting. */
+export const MONITOR_AUTHORING_HEADER =
+	"Monitor events fired. Do the work they call for now, using your tools, before you reply.";
 /** The report rule that precedes the JSON response contract. */
 export const MONITOR_AUTHORING_REPORT_RULE =
 	"Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered. Keep the entire JSON response under 16 KiB (UTF-8), including all events. Summarize long results and link to details.";
-/**
- * First line for a monitor with `reportTo`: the receiving conversation acts on
- * the note, so the event session only writes it. Live 2026-12-22: a PR watch
- * event session told to "do the work" edited, committed and pushed the lane's
- * fix itself instead of leaving the round to the pane it reports to.
- */
-export const MONITOR_NOTE_ONLY_HEADER = `${MONITOR_AUTHORING_PREFIX} Another conversation receives each note and acts on it. Write only the note and take no action: do not edit files, commit, push, start work, or post anything. Read only what you need to describe the event.`;
-/** Read-only tools allowed in a note-only (`reportTo`) monitor event session. Excludes write, edit, shell/exec and tool discovery so no hidden tool can be activated. */
-export const MONITOR_NOTE_ONLY_TOOL_NAMES = ["read", "find", "search"] as const;
-/** The report rule for a note-only (`reportTo`) monitor. */
-export const MONITOR_NOTE_ONLY_REPORT_RULE =
-	"Each note states, in your own words, what the event shows changed, with one concrete detail. Never give the receiving conversation instructions. A note that restates the task instead of the facts is rejected and not delivered. Keep the entire JSON response under 16 KiB (UTF-8), including all events.";
 
 /**
  * The authoring turn prompt. Execution comes first and the JSON report last:
@@ -174,14 +161,12 @@ export function buildMonitorAuthoringPrompt(input: {
 	readonly digest?: string;
 	readonly events: readonly { readonly eventId: string; readonly eventType: string; readonly payload: unknown }[];
 	readonly changeOnlyPolicy?: boolean;
-	/** The monitor has `reportTo`: another conversation acts on the note. */
-	readonly noteOnly?: boolean;
 }): string {
-	const lines = [input.noteOnly ? MONITOR_NOTE_ONLY_HEADER : MONITOR_AUTHORING_HEADER];
+	const lines = [MONITOR_AUTHORING_HEADER];
 	if (input.guidance) lines.push(`Task: ${input.guidance}`);
 	if (input.procedure) lines.push(input.procedure);
 	if (input.digest) lines.push(input.digest);
-	lines.push(input.noteOnly ? MONITOR_NOTE_ONLY_REPORT_RULE : MONITOR_AUTHORING_REPORT_RULE);
+	lines.push(MONITOR_AUTHORING_REPORT_RULE);
 	if (input.changeOnlyPolicy) {
 		const msg1 = "Include optional `factKey` and `revision` fields for stable facts. ";
 		const msg2 = "Use consistent keys (e.g., 'repo-A/pr/42/merge') and distinct revisions ";
@@ -428,6 +413,26 @@ function resolvePublicationTarget(
 		case "target":
 			return publication.target;
 	}
+}
+
+/**
+ * A script monitor with publication none and a set reportTo has no channel to
+ * follow, so that reportTo was stored explicitly. Its stdout is the report.
+ */
+function isDirectScriptReport(monitor: MonitorRecord): boolean {
+	return monitor.trigger.kind === "script" && monitor.publication?.kind === "none" && monitor.reportTo != null;
+}
+
+function scriptStdout(payloadJson: string): string | undefined {
+	let payload: unknown;
+	try {
+		payload = JSON.parse(payloadJson);
+	} catch {
+		return undefined;
+	}
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+	const stdout = (payload as { stdout?: unknown }).stdout;
+	return typeof stdout === "string" ? stdout : undefined;
 }
 
 export class MonitorPropagator {
@@ -1659,6 +1664,8 @@ export class MonitorPropagator {
 		// even if startup reconciliation has not reached it yet.
 		if (this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) !== undefined)
 			await this.recreateMonitorSessions(monitor.monitorId, "model_default_changed", { requirePending: true });
+		// A script line for an explicit reportTo is the report. No authoring session.
+		if (this.#deliverDirectScriptReport(monitor, rows, resumeTurn)) return;
 		// A second interruption between per-event fences must not split a
 		// recovered catch-up batch. The lease ID still identifies this attempt.
 		const priorBatch = rows[0]?.batch_id;
@@ -2234,7 +2241,6 @@ export class MonitorPropagator {
 						procedure: procedure.prompt,
 						digest,
 						changeOnlyPolicy: monitor.changeOnlyPolicy,
-						noteOnly: Boolean(monitor.reportTo),
 						events: await Promise.all(
 							claimed.map(async (row) => ({
 								eventId: row.event_id,
@@ -2408,19 +2414,6 @@ export class MonitorPropagator {
 								}
 							}
 						}
-					}
-					// A monitor with reportTo hands its note to another conversation that acts on it.
-					// Restrict its dedicated event session to read-only tools before a fresh prompt so
-					// the event session cannot edit, commit, push or run shell commands itself.
-					if (reusedOpRef === undefined && monitor.reportTo) {
-						dispatchPhase = "configure";
-						dispatchOperation = "setActiveTools";
-						dispatchOperationArgs = { names: [...MONITOR_NOTE_ONLY_TOOL_NAMES] };
-						await this.#sessionPort.setActiveTools({
-							sessionId,
-							repo: this.#repo,
-							names: MONITOR_NOTE_ONLY_TOOL_NAMES,
-						});
 					}
 					// Build turn with sizeRolled tracking from #738
 					const savedRaw = this.#database.core.metaGet(authoringTurnKey(authoringEventIds[0] ?? ""));
@@ -4171,6 +4164,36 @@ export class MonitorPropagator {
 		);
 		timer.unref?.();
 		return () => clearInterval(timer);
+	}
+	/**
+	 * Enqueue each script line as the report body and settle the event. A saved
+	 * authoring turn, or a payload without stdout, stays on the session path.
+	 */
+	#deliverDirectScriptReport(
+		monitor: MonitorRecord,
+		rows: readonly MonitorEventDbRow[],
+		resumeTurn: AuthoringTurnPointer | undefined,
+	): boolean {
+		if (resumeTurn || !isDirectScriptReport(monitor)) return false;
+		const open = rows.filter((row) => !(TERMINAL_STAGES as readonly string[]).includes(row.stage));
+		if (!open.length) return true;
+		if (open.some((row) => this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined)) return false;
+		const lines = open.map((row) => scriptStdout(row.payload_json));
+		if (lines.some((line) => line === undefined)) return false;
+		const settled: string[] = [];
+		for (const [index, row] of open.entries()) {
+			const line = lines[index] ?? "";
+			const silent = isSilentNote(line);
+			this.#author(row.event_id, line, silent, row);
+			this.#database.transaction((tx) => {
+				const current = this.#database.monitors.eventGet(row.event_id);
+				if (current?.stage === "authored")
+					this.#database.monitors.eventUpdate(tx, row.event_id, "authored_no_delivery");
+			});
+			settled.push(row.event_id);
+		}
+		this.deliveryExpired(settled);
+		return true;
 	}
 	#author(
 		eventId: string,
