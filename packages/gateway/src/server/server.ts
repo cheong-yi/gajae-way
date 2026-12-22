@@ -1581,6 +1581,11 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
 		closePane: (name) => closeFirstmatePane(runtime, options.database, name),
+		monitorsReportingTo: (targetKey) => registry.reportingTo(targetKey).map((monitor) => monitor.monitorId),
+		monitorReportTo: (monitorId) => {
+			const reportTo = registry.get(monitorId)?.reportTo;
+			return reportTo ? originKey(reportTo) : undefined;
+		},
 		awaitPaneIdle: async (name) => {
 			const pane = readLanePane(options.database, name);
 			if (pane) await runtime.personaSessions.waitIdle(originKey(pane.childOrigin));
@@ -3911,7 +3916,15 @@ async function closeFirstmatePane(runtime: Runtime, store: Store, name: string):
 	if (!pane) return true;
 	// Record the close before unbinding, once the pane is idle, so a message that arrives
 	// during close is already refused and a busy pane is never fenced.
-	return await runtime.personaSessions.closeIfIdle(originKey(pane.childOrigin), () => markPaneClosed(store, pane));
+	const closed = await runtime.personaSessions.closeIfIdle(originKey(pane.childOrigin), () =>
+		markPaneClosed(store, pane),
+	);
+	// A closed pane takes its watching monitors with it, so no report leaks into a closed pane.
+	if (closed && runtime.registry.disableReportingTo(originKey(pane.childOrigin)).length) {
+		runtime.monitors.refreshBindReadiness();
+		void runtime.monitorRuntime.refresh();
+	}
+	return closed;
 }
 
 /**

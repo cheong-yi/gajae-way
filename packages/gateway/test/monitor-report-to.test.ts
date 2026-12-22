@@ -788,3 +788,32 @@ test("publication:none prohibits external delivery even with configured owner ta
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+test("reportingTo lists enabled monitors by reportTo and disableReportingTo disables only them", async () => {
+	const { home, database } = await openTestStore();
+	try {
+		const registry = new MonitorRegistry(database);
+		const add = (name: string, reportTo: OriginRef | null) =>
+			registry.add({
+				name,
+				trigger: { kind: "cron", schedule: "*/5 * * * *" },
+				eventTypes: ["changed"],
+				reportTo,
+			});
+		const watched = add("watched", target);
+		const other = add("other", { platform: "discord", kind: "channel", conversationId: "other-room" });
+		const silent = add("silent", null);
+		const disabled = add("disabled", target);
+		registry.update({ monitorId: disabled.monitorId, enabled: false });
+		expect(registry.reportingTo(originKey(target)).map((monitor) => monitor.monitorId)).toEqual([watched.monitorId]);
+		expect(registry.disableReportingTo(originKey(target))).toEqual([watched.monitorId]);
+		expect(registry.get(watched.monitorId)?.enabled).toBe(false);
+		expect(registry.get(other.monitorId)?.enabled).toBe(true);
+		expect(registry.get(silent.monitorId)?.enabled).toBe(true);
+		expect(registry.reportingTo(originKey(target))).toEqual([]);
+		expect(registry.disableReportingTo(originKey(target))).toEqual([]);
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});

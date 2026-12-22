@@ -11,6 +11,7 @@ import {
 } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "../../sdk/src/client";
 import type { GatewayConfig } from "../src/config";
+import { MonitorRegistry } from "../src/monitors/registry";
 import { paneClosed, readChildPane, readLanePane } from "../src/orchestrator/firstmate-pane";
 import * as ghChecks from "../src/orchestrator/gh-checks";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
@@ -532,6 +533,19 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		expect(approved.recorded).toBe(true);
 		if (!approved.recorded) throw new Error(approved.reason);
 		// Active-turn safety: retiring waits for the child's running turn instead of killing it.
+		const monitorRegistry = new MonitorRegistry(db);
+		const watched = monitorRegistry.add({
+			name: "pane-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["pr.review"],
+			reportTo: child,
+		});
+		const unrelated = monitorRegistry.add({
+			name: "other-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["pr.review"],
+			reportTo: assignment.thread,
+		});
 		holdChildTurn = true;
 		expect((await send("hold-the-turn-open")).engaged).toBe(true);
 		await until(() => heldChildOpRef !== undefined);
@@ -556,6 +570,10 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		expect(await retiring).toMatchObject({ retired: true });
 		expect(port.closes.filter((close) => close.sessionId === childSessionId)).toHaveLength(1);
 		expect(paneClosed(db, child)).toBe(true);
+		// Closing the pane disables the monitors reporting to it and leaves others enabled.
+		const reopened = new MonitorRegistry(db);
+		expect(reopened.get(watched.monitorId)?.enabled).toBe(false);
+		expect(reopened.get(unrelated.monitorId)?.enabled).toBe(true);
 		expect((await send("after-retire")).engaged).toBe(false);
 		expect(db.bindings.getSessionRecord(originKey(child))?.sessionId).toBeFalsy();
 		// One more pane turn than before: the correction's report.

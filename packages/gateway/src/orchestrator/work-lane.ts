@@ -70,6 +70,7 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
+import { MONITOR_REPORT_MESSAGE_ID_PREFIX } from "../monitors/propagate";
 import {
 	BrokerAuthorityError,
 	type FirstmateAssignment,
@@ -247,6 +248,8 @@ function privatePersonaDeliveryOrigin(originRefJson: string, expectedKey: string
 }
 /** Re-steers on red PR checks before the lane settles failed (#481). */
 const AWAITING_CHECKS_RETRY_LIMIT = 2;
+/** Monitor-report-driven corrections admitted per task before the pane must wake FirstMate. */
+const MONITOR_CORRECTION_LIMIT = 5;
 /** How long a lane may wait in awaiting_checks before it settles with a timeout. */
 const AWAITING_CHECKS_TIMEOUT_MS = 3_600_000;
 /** Bound concurrent GitHub/remote probes so one slow lane does not serialize recovery. */
@@ -651,6 +654,10 @@ export interface WorkLaneManagerOptions {
 	/** Closes a FirstMate lane's pane before its owner decision reaches the native retire. */
 	/** One idle-fenced pane close attempt: true when closed or absent, false when the pane is busy. */
 	readonly closePane?: (name: string) => Promise<boolean>;
+	/** Enabled monitor ids whose `reportTo` is this conversation origin key. */
+	readonly monitorsReportingTo?: (targetKey: string) => readonly string[];
+	/** `reportTo` origin key of a monitor, or undefined when the monitor is unknown. */
+	readonly monitorReportTo?: (monitorId: string) => string | undefined;
 	/**
 	 * Waits until the task's pane has no running turn, closing nothing. An explicit release
 	 * calls it before the lane lock, because a pane turn may itself need that lock.
@@ -873,6 +880,7 @@ export class WorkLaneManager {
 			const bindingMatches = binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch;
 			this.#db.work.workAttemptPrepare(tx, runtime, record, runtime.mode === "historical" || bindingMatches, firstmate);
 			this.#chargeChecksCorrection(firstmate, runtime.opRef);
+			this.#chargeMonitorCorrection(firstmate, runtime.opRef);
 			if (runtime.mode !== "historical") {
 				// Delivery intent is committed with the attempt record: a crash before the
 				// send must not leave an open attempt with applicable directives but no
@@ -2041,6 +2049,9 @@ export class WorkLaneManager {
 	 * The abandonment re-proves every nomination under the lock.
 	 */
 	#firstmateSweepDue(name: string, now: number): SweepNomination | undefined {
+		// An enabled monitor reporting into the pane keeps the task reserved until it is removed.
+		const pane = readLanePane(this.#db, name);
+		if (pane && this.#options.monitorsReportingTo?.(originKey(pane.childOrigin)).length) return undefined;
 		const lane = this.#options.lanes.activeLanes(now).find((candidate) => candidate.name === name);
 		if (lane) {
 			const reason = this.#options.lanes.boundSweepReason(name, now);
@@ -2811,6 +2822,7 @@ export class WorkLaneManager {
 						this.#options.lanes.assertAdmission(assignment.name);
 						this.#assertCorrectionPredecessor(evidence);
 						const checkDriven = this.#assertChecksCorrectionBound(assignment, cause.priorOpRef);
+						this.#assertMonitorCorrectionBound(assignment, cause.messageId);
 						const started = await this.#startLocked(
 							{ name: assignment.name, text: input.text, cwd: assignment.worktree.path, resume: false },
 							"start",
@@ -2843,6 +2855,27 @@ export class WorkLaneManager {
 		const red = this.#db.work.firstmate.checksRed(taskId);
 		return red !== undefined && red.opRef === priorOpRef;
 	}
+	/** Monitor-report corrections have their own per-task bound, separate from the red-checks bound. */
+	#assertMonitorCorrectionBound(assignment: FirstmateAssignment, messageId: string): boolean {
+		const monitorDriven = this.#isMonitorCorrection(assignment, messageId);
+		if (monitorDriven)
+			firstmateAssert(
+				this.#db.work.firstmate.monitorCorrections(assignment.taskId) < MONITOR_CORRECTION_LIMIT,
+				"monitor_correction_bound",
+			);
+		return monitorDriven;
+	}
+	#isMonitorCorrection(assignment: FirstmateAssignment, messageId: string): boolean {
+		const pane = readLanePane(this.#db, assignment.name);
+		return pane !== undefined && this.#monitorReportDelivered(originKey(pane.childOrigin), messageId);
+	}
+	/** The pane received this monitor report from a monitor whose `reportTo` is the pane. */
+	#monitorReportDelivered(pane: string, messageId: string): boolean {
+		if (!messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX)) return false;
+		if (this.#db.inbox.messageDisposition(pane, messageId)?.message.source !== "lane_report") return false;
+		const event = this.#db.monitors.eventGet(messageId.slice(MONITOR_REPORT_MESSAGE_ID_PREFIX.length));
+		return event !== undefined && this.#options.monitorReportTo?.(event.monitor_id) === pane;
+	}
 	/** The trailing attempts a session refused outright: they never reached it. */
 	#refusedTail(job: LaneJobRecord): readonly LaneJobRecord["attempts"][number][] {
 		return this.#db.work.firstmate.refusedTail(job.attempts);
@@ -2860,6 +2893,16 @@ export class WorkLaneManager {
 		const spent = owner.checksCorrections(taskId);
 		firstmateAssert(spent < AWAITING_CHECKS_RETRY_LIMIT, "checks_correction_bound");
 		owner.chargeChecksCorrection(taskId, opRef);
+	}
+	/** Spends the monitor-correction slot in the attempt transaction, after its bind succeeded. */
+	#chargeMonitorCorrection(firstmate: FirstmatePrepare | undefined, opRef: string): void {
+		if (!firstmate || firstmate.cause.kind !== "correction") return;
+		const { taskId } = firstmate.assignment;
+		if (!this.#isMonitorCorrection(firstmate.assignment, firstmate.cause.messageId)) return;
+		const owner = this.#db.work.firstmate;
+		const spent = owner.monitorCorrections(taskId);
+		firstmateAssert(spent < MONITOR_CORRECTION_LIMIT, "monitor_correction_bound");
+		owner.chargeMonitorCorrection(taskId, opRef);
 	}
 	/**
 	 * Every correction admission fact that does not need the broker, checked before any bind.
@@ -3033,6 +3076,7 @@ export class WorkLaneManager {
 		firstmateAssert(
 			this.#db.inbox.wakeRecorded(caller, pane.personaOriginKey, messageId) ||
 				this.#redReportDelivered(assignment, caller, messageId, priorOpRef) ||
+				this.#monitorReportDelivered(caller, messageId) ||
 				// An exact replay of a correction already admitted from this pane returns its saved
 				// attempt; the red marker it answered is cleared once that attempt runs.
 				replayed(),

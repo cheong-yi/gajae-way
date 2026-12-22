@@ -12,6 +12,7 @@ import {
 	type MonitorUpdateParams,
 	type OriginRef,
 	OriginRefError,
+	originKey,
 	parseOriginKey,
 	type TriggerSpec,
 	validateOriginRef,
@@ -339,6 +340,18 @@ export class MonitorRegistry {
 	}
 	list(): MonitorRecord[] {
 		return this.#scan().records;
+	}
+	/** Enabled monitors whose reports go to the conversation `targetKey`. */
+	reportingTo(targetKey: string): MonitorRecord[] {
+		return this.list().filter(
+			(monitor) => monitor.enabled && monitor.reportTo && originKey(monitor.reportTo) === targetKey,
+		);
+	}
+	/** Disables every enabled monitor reporting to `targetKey`, keeping its row; returns their ids. */
+	disableReportingTo(targetKey: string): string[] {
+		const ids = this.reportingTo(targetKey).map((monitor) => monitor.monitorId);
+		for (const monitorId of ids) this.update({ monitorId, enabled: false });
+		return ids;
 	}
 	/**
 	 * Stored monitors that need repair: rows that no longer load (they are left out of `list()`,
