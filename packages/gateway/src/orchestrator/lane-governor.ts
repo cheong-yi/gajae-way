@@ -240,9 +240,17 @@ export class LaneGovernor {
 		this.#heldLaneReporter = reporter;
 	}
 
+	/** An abandonment or preserving release settles the assignment; it no longer requires the owner's decision. */
+	#firstmateSettled(name: string): "abandoned" | "released" | undefined {
+		const firstmate = this.#database.work.firstmate;
+		if (firstmate.released(name)) return "released";
+		if (firstmate.abandoned(name)) return "abandoned";
+		return undefined;
+	}
+
 	#mapped(name: string): boolean {
 		try {
-			return this.#database.work.firstmate.assignment(name) !== undefined;
+			return this.#database.work.firstmate.assignment(name) !== undefined && this.#firstmateSettled(name) === undefined;
 		} catch {
 			// Corrupt attribution is not permission to use a destructive bypass.
 			return true;
@@ -390,7 +398,14 @@ export class LaneGovernor {
 			if (!lane && expected && expected.sessionId !== "")
 				return { retired: false, sessionKey, reason: "lane is no longer bound since it was selected" };
 			if (!lane && decision) return this.#retireUnbound(name, decision);
-			if (!lane) return { retired: false, sessionKey, reason: "no bound lane for that name" };
+			if (!lane) {
+				const settled = this.#firstmateSettled(name);
+				return {
+					retired: false,
+					sessionKey,
+					reason: settled ? `firstmate_already_${settled}` : "no bound lane for that name",
+				};
+			}
 			if (expected && lane.sessionId !== expected.sessionId)
 				return { retired: false, sessionKey, reason: `lane was rebound to ${lane.sessionId} since it was selected` };
 			if (lane.attemptOpen) return unsettled(sessionKey, lane);
