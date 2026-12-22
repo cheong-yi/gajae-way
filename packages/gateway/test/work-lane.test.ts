@@ -4989,6 +4989,42 @@ test("the mapped deadline abandons a settled lane and holds a dirty checkout", a
 	expect(dirty.owner.assignment("a")).toEqual(dirty.assignment);
 });
 
+test("a plain retire of an abandoned or released FirstMate lane says it is already settled; a live one is still refused", async () => {
+	const abandoned = await releaseFixture();
+	// Live and mapped: only the owner's release or abandonment retires it.
+	expect(await abandoned.lanes.retire("a", "operator")).toMatchObject({
+		retired: false,
+		reason: "firstmate_scoped_release_required",
+	});
+	const raw = new Database(join(abandoned.directory, "gateway.db"));
+	try {
+		raw
+			.query("UPDATE sessions SET last_activity_at = ? WHERE origin_key = ?")
+			.run(new Date(Date.now() - 7 * 60 * 60_000).toISOString(), abandoned.start.sessionKey);
+	} finally {
+		raw.close();
+	}
+	await abandoned.manager.sweepFirstmate();
+	expect(abandoned.owner.abandoned("a")).toBe(true);
+	expect(await abandoned.lanes.retire("a", "operator")).toEqual({
+		retired: false,
+		sessionKey: abandoned.start.sessionKey,
+		reason: "firstmate_already_abandoned",
+	});
+
+	const released = await releaseFixture();
+	expect((await released.manager.retireFirstmate(released.request)).retired).toBe(true);
+	expect(released.owner.released("a")).toBe(true);
+	const closes = released.port.closes.length;
+	expect(await released.lanes.retire("a", "operator")).toEqual({
+		retired: false,
+		sessionKey: released.start.sessionKey,
+		reason: "firstmate_already_released",
+	});
+	expect(released.port.closes).toHaveLength(closes);
+	expect(released.owner.assignment("a")).toEqual(released.assignment);
+});
+
 test("an unsettled assignment is not abandoned by the mapped deadline", async () => {
 	const reserved = await firstmateFixture();
 	reserved.db.transaction((tx) => reserved.owner.recordAssignment(tx, reserved.assignment));
