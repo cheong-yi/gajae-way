@@ -425,6 +425,7 @@ test("first-bind degradation survives successful retries until a first-attempt s
 					},
 				} as never;
 			},
+			setActiveTools: async () => ({ changed: true }),
 			runExclusive: async (_, fn) => fn(),
 		};
 		const pipeline = new MonitorPropagator({

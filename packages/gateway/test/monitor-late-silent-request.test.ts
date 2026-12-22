@@ -48,6 +48,12 @@ async function brokerPortHarness(
 				stdout: JSON.stringify({ ok: true, result: { sessionId: "broker-session-1" } }),
 				stderr: "",
 			};
+		if (args.includes("tools.active.set"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({ ok: true, result: { changed: true } }),
+				stderr: "",
+			};
 		if (args.includes("inspect"))
 			return {
 				exitCode: 0,

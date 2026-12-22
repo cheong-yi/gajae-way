@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
-import { MONITOR_AUTHORING_HEADER } from "../src/monitors/propagate";
+import { MONITOR_AUTHORING_PREFIX } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -62,7 +62,7 @@ async function setupTestGateway(
 	const sessionPort = sessionPortFromResponder({
 		bind: (key, epoch) => `${key}-session-${epoch}`,
 		respond: async (_sessionId, text) => {
-			if (!text.startsWith(MONITOR_AUTHORING_HEADER)) return "[SILENT]";
+			if (!text.startsWith(MONITOR_AUTHORING_PREFIX)) return "[SILENT]";
 			const match = text.match(/\[.*\]$/s);
 			if (!match) throw new Error("monitor prompt has no event array");
 			const events = JSON.parse(match[0]) as Array<{ eventId: string; payload: Fact }>;

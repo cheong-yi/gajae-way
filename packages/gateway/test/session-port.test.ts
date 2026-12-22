@@ -1512,7 +1512,7 @@ test("control setters without a boolean changed receipt throw SessionContractErr
 	const run: CliRunner = async (args) => {
 		if (args.includes("session.create"))
 			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: { sessionId: "contract-1" } }), stderr: "" };
-		for (const op of ["model.profile.set", "model.set", "thinking.set", "service_tier.set"])
+		for (const op of ["model.profile.set", "model.set", "thinking.set", "service_tier.set", "tools.active.set"])
 			if (args.includes(op)) {
 				const changed = malformed.has(op) ? "yes" : false;
 				return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: { changed } }), stderr: "" };
@@ -1532,6 +1532,7 @@ test("control setters without a boolean changed receipt throw SessionContractErr
 		["model.set", () => port.setModel({ ...target, selection: "openai-codex/gpt-5.5" })],
 		["thinking.set", () => port.setModel({ ...target, selection: "openai-codex/gpt-5.5:high" })],
 		["service_tier.set", () => port.setServiceTier({ ...target, tier: "default" })],
+		["tools.active.set", () => port.setActiveTools({ ...target, names: ["read"] })],
 	];
 	for (const [op, call] of cases) {
 		malformed.clear();
@@ -2670,6 +2671,7 @@ test("foreign live and saved sessions and wrong-repo owned UUIDs never reach any
 			() => port.setModel({ ...target, selection: "model" }),
 			() => port.setModel({ ...target, selection: { preset: "profile" } }),
 			() => port.setServiceTier({ ...target, tier: "default" }),
+			() => port.setActiveTools({ ...target, names: ["read"] }),
 			() => port.status({ ...target, opRef: "gw-foreign" }),
 			() => port.failedTurnEvidence({ ...target, startedAtMs: 0, terminalAtMs: 1 }),
 			() => port.fetchWorkerOutput({ ...target, opRef: "gw-foreign", notBeforeMs: 0 }),

@@ -128,6 +128,15 @@ const cases: readonly Case[] = [
 		expected: { changed: true },
 	},
 	{
+		name: "setActiveTools",
+		op: "tools.active.set",
+		relayReply: { ok: true, result: { changed: true } },
+		cliReply: ok({ changed: true }),
+		call: ({ port, repo, handle }) =>
+			port.setActiveTools({ sessionId: "sdk-1", repo, names: ["read", "find", "search"], relay: handle }),
+		expected: { changed: true },
+	},
+	{
 		name: "fetchWorkerOutput",
 		op: "turn.result",
 		relayReply: { ok: true, result: turnResult },
