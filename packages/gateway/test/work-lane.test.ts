@@ -30,6 +30,7 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GatewayConfig } from "../src/config";
 import { DeliveryService } from "../src/delivery/delivery";
+import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import type {
 	CompletionCheckClient,
@@ -3953,6 +3954,53 @@ function correctionInput(
 	};
 }
 
+/** Monitor registry callbacks wired into a fixture's WorkLaneManager options. */
+function monitorReportWiring() {
+	let registry: MonitorRegistry | undefined;
+	return {
+		options: {
+			monitorsReportingTo: (target: string) => registry?.reportingTo(target).map((monitor) => monitor.monitorId) ?? [],
+			monitorReportTo: (monitorId: string) => {
+				const reportTo = registry?.get(monitorId)?.reportTo;
+				return reportTo ? originKey(reportTo) : undefined;
+			},
+		} satisfies Partial<WorkLaneManagerOptions>,
+		attach: (db: Awaited<ReturnType<typeof firstmateFixture>>["db"]) => (registry = new MonitorRegistry(db)),
+	};
+}
+
+/** Registers a monitor reporting to `reportTo` and queues its report event to `deliverTo`. */
+function addMonitorReport(
+	f: Awaited<ReturnType<typeof firstmateFixture>>,
+	registry: MonitorRegistry,
+	reportTo: OriginRef,
+	eventId: string,
+	deliverTo: OriginRef = workerParent(f.assignment),
+): void {
+	const monitor = registry.add({
+		name: `watch-${eventId}`,
+		trigger: { kind: "cron", schedule: "*/5 * * * *" },
+		eventTypes: ["pr.review"],
+		reportTo,
+	});
+	f.db.transaction((tx) => {
+		f.db.monitors.eventCreate(tx, {
+			eventId,
+			monitorId: monitor.monitorId,
+			eventType: "pr.review",
+			payloadJson: "{}",
+			firedAt: new Date().toISOString(),
+		});
+		f.db.inbox.enqueue(tx, {
+			messageId: `monitor-report:${eventId}`,
+			originKey: originKey(deliverTo),
+			originRefJson: JSON.stringify(deliverTo),
+			body: "review note",
+			source: "lane_report",
+		});
+	});
+}
+
 async function approvalInput(
 	f: Awaited<ReturnType<typeof firstmateFixture>>,
 	opRef: string,
@@ -7208,6 +7256,123 @@ test("the pane corrects a red cycle with the red report's id, and only that repo
 	await expect(
 		f.manager.startFirstmateCorrection({ ...input, messageId: reportId, text: "something else" }, pane),
 	).rejects.toBeDefined();
+});
+
+test("a monitor report delivered to the pane authorizes one correction, and only from a monitor reporting there", async () => {
+	const wired = monitorReportWiring();
+	const f = await firstmateFixture(wired.options);
+	const registry = wired.attach(f.db);
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	const pane = paneSessionId(f);
+	const paneRef = workerParent(f.assignment);
+	const attempt = (messageId: string) =>
+		f.manager.startFirstmateCorrection({ ...correctionInput(f, original.opRef), messageId }, pane);
+	// A monitor reporting to another origin does not authorize the pane, even with a report queued there.
+	addMonitorReport(f, registry, f.assignment.thread, "evt-other-reportTo", paneRef);
+	await expect(attempt("monitor-report:evt-other-reportTo")).rejects.toMatchObject({
+		detail: { reason: "correction_wake_unrecorded" },
+	});
+	// A report from a monitor reporting to the pane but delivered elsewhere is not in this pane.
+	const elsewhere: OriginRef = { platform: "discord", kind: "channel", conversationId: "elsewhere" };
+	addMonitorReport(f, registry, paneRef, "evt-elsewhere", elsewhere);
+	await expect(attempt("monitor-report:evt-elsewhere")).rejects.toMatchObject({
+		detail: { reason: "correction_wake_unrecorded" },
+	});
+	await expect(attempt("monitor-report:evt-missing")).rejects.toMatchObject({
+		detail: { reason: "correction_wake_unrecorded" },
+	});
+	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(0);
+	addMonitorReport(f, registry, paneRef, "evt-pane");
+	const admitted = await attempt("monitor-report:evt-pane");
+	if (!admitted.started) throw new Error("unexpected correction hold");
+	expect(admitted.sessionId).toBe(original.sessionId);
+	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	// Exact replay returns the saved attempt and spends no second slot.
+	const replay = await attempt("monitor-report:evt-pane");
+	expect(replay).toMatchObject({ started: true, opRef: admitted.opRef });
+	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(1);
+});
+
+test("monitor-report corrections stop at their own bound of five", async () => {
+	const wired = monitorReportWiring();
+	const f = await firstmateFixture(wired.options);
+	const registry = wired.attach(f.db);
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	const pane = paneSessionId(f);
+	const paneRef = workerParent(f.assignment);
+	let prior = original.opRef;
+	for (let round = 1; round <= 5; round++) {
+		const eventId = `evt-bound-${round}`;
+		addMonitorReport(f, registry, paneRef, eventId);
+		const admitted = await f.manager.startFirstmateCorrection(
+			{ ...correctionInput(f, prior), messageId: `monitor-report:${eventId}` },
+			pane,
+		);
+		if (!admitted.started) throw new Error("unexpected correction hold");
+		expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(round);
+		f.port.complete(admitted.opRef, `fixed ${round}`);
+		await until(() => Boolean(f.db.work.workAttemptGet(admitted.opRef)?.settledAt));
+		await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
+		prior = admitted.opRef;
+	}
+	addMonitorReport(f, registry, paneRef, "evt-bound-6");
+	const attempts = f.job().attempts.length;
+	await expect(
+		f.manager.startFirstmateCorrection({ ...correctionInput(f, prior), messageId: "monitor-report:evt-bound-6" }, pane),
+	).rejects.toMatchObject({ detail: { reason: "monitor_correction_bound" } });
+	expect(f.job().attempts).toHaveLength(attempts);
+	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(5);
+	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+});
+
+test("a monitor-report correction whose send is refused busy spends no monitor slot", async () => {
+	const wired = monitorReportWiring();
+	const f = await firstmateFixture(wired.options);
+	const registry = wired.attach(f.db);
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	await settleFirstmateSetup(f, original.opRef);
+	const pane = paneSessionId(f);
+	addMonitorReport(f, registry, workerParent(f.assignment), "evt-busy");
+	const input = { ...correctionInput(f, original.opRef), messageId: "monitor-report:evt-busy" };
+	await refuseCorrectionBusy(f, input, pane);
+	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(0);
+	const retry = await f.manager.startFirstmateCorrection(input, pane);
+	if (!retry.started) throw new Error("the retry was refused after a busy send");
+	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(1);
+});
+
+test("FirstMate idle sweep leaves a watched pane and resumes after the monitor is removed", async () => {
+	const wired = monitorReportWiring();
+	const { pane, closePane } = scriptedPane();
+	pane.busy = false;
+	const f = await releaseFixture(true, false, true, { ...wired.options, closePane });
+	const registry = wired.attach(f.db);
+	const watched = registry.add({
+		name: "pane-watch",
+		trigger: { kind: "cron", schedule: "*/5 * * * *" },
+		eventTypes: ["pr.review"],
+		reportTo: workerParent(f.assignment),
+	});
+	registry.add({
+		name: "other-watch",
+		trigger: { kind: "cron", schedule: "*/5 * * * *" },
+		eventTypes: ["pr.review"],
+		reportTo: f.assignment.thread,
+	});
+	ageWorker(f);
+	await quietFirstmateSweep(f);
+	expect(pane.closes).toEqual([]);
+	// Removing the watch lets the sweep proceed even though another monitor remains enabled.
+	expect(registry.remove(watched.monitorId)).toBe(true);
+	await f.manager.sweepFirstmate();
+	expect(f.owner.abandoned("a")).toBe(true);
+	expect(pane.closes).toEqual(["a"]);
 });
 
 test("FirstMate check-driven corrections stop at the hard bound", async () => {

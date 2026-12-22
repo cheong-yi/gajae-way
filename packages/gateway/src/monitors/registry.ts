@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -12,6 +12,7 @@ import {
 	type MonitorUpdateParams,
 	type OriginRef,
 	OriginRefError,
+	originKey,
 	parseOriginKey,
 	type TriggerSpec,
 	validateOriginRef,
@@ -131,6 +132,22 @@ export function normalizedWatcherCheckpointSource(
 	const canonical = canonicalWatcherCheckpointSource(source);
 	if (!caseInsensitive) return canonical;
 	return join(dirname(canonical), watcherPath.watcherPathKey(basename(canonical), true));
+}
+
+/** The pr-watch state file a script monitor owns, only inside a real pr-watch directory. */
+function prWatchStateFile(trigger: TriggerSpec | undefined): string | undefined {
+	if (trigger?.kind !== "script") return undefined;
+	const index = trigger.command.indexOf("--state");
+	const state = index >= 0 ? trigger.command[index + 1] : undefined;
+	if (!state) return undefined;
+	try {
+		if (!lstatSync(state).isFile()) return undefined;
+		const parent = dirname(state);
+		if (basename(parent) !== "pr-watch" || basename(realpathSync(parent)) !== "pr-watch") return undefined;
+		return state;
+	} catch {
+		return undefined;
+	}
 }
 
 function coverageSourceIdentity(trigger: TriggerSpec, source: string): string {
@@ -339,6 +356,18 @@ export class MonitorRegistry {
 	}
 	list(): MonitorRecord[] {
 		return this.#scan().records;
+	}
+	/** Enabled monitors whose reports go to the conversation `targetKey`. */
+	reportingTo(targetKey: string): MonitorRecord[] {
+		return this.list().filter(
+			(monitor) => monitor.enabled && monitor.reportTo && originKey(monitor.reportTo) === targetKey,
+		);
+	}
+	/** Removes every enabled monitor reporting to `targetKey`; returns their ids. */
+	removeReportingTo(targetKey: string): string[] {
+		const ids = this.reportingTo(targetKey).map((monitor) => monitor.monitorId);
+		for (const monitorId of ids) this.remove(monitorId);
+		return ids;
 	}
 	/**
 	 * Stored monitors that need repair: rows that no longer load (they are left out of `list()`,
@@ -651,7 +680,8 @@ export class MonitorRegistry {
 	 * event whose turn is already in flight keeps its own terminal disposition.
 	 */
 	remove(monitorId: string): boolean {
-		return this.#database.transaction((tx) => {
+		const stateFile = prWatchStateFile(this.#monitorTrigger(monitorId));
+		const deleted = this.#database.transaction((tx) => {
 			this.#database.outbox.forgetMonitorFacts(tx, monitorId);
 			const deleted = this.#database.monitors.delete(tx, monitorId);
 			this.#database.core.metaDelete(monitorCronMetaKey(monitorId));
@@ -685,6 +715,15 @@ export class MonitorRegistry {
 			this.#database.monitors.slotsDelete(tx, monitorId);
 			return true;
 		});
+		if (deleted && stateFile) {
+			try {
+				unlinkSync(stateFile);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+					console.error(`monitor state file removal failed for ${monitorId}`);
+			}
+		}
+		return deleted;
 	}
 
 	watcherCheckpointStates(monitorId: string): Readonly<Record<string, WatcherCheckpointEligibility>> {

@@ -134,7 +134,10 @@ def needs_note(previous, body):
 def note(kind, body, previous):
     failed = ", ".join(failed_names(body["checks"])[:8]) or "none"
     if kind == "closed":
-        return f"PR {body['url']} is {body['state'].lower()}. The watch stops here; this is its final message."
+        return (
+            f"PR {body['url']} is {body['state'].lower()}. "
+            "The watch stops here; remove the watch with `gajaeway monitors remove <id>`."
+        )
     if kind == "started":
         return (
             f"Watching PR {body['url']}. Head {body['head']}. State {body['state']}, draft {body['draft']}. "

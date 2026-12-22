@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -784,6 +785,215 @@ test("publication:none prohibits external delivery even with configured owner ta
 		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
 	} finally {
 		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a script monitor with publication none and explicit reportTo delivers stdout without an authoring session", async () => {
+	const { home, database } = await openTestStore();
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "script-watch",
+			trigger: { kind: "script", command: ["script.py"], intervalMs: 60_000 },
+			eventTypes: ["pr.changed"],
+			burstPolicy: "serialize",
+			reportTo: target,
+			publication: { kind: "none" },
+		});
+		let responses = 0;
+		const notifications: string[] = [];
+		const sessionPort = sessionPortFromScript({
+			bind: async () => ({ sessionId: "unexpected-session" }),
+			respond: async () => {
+				responses += 1;
+				return JSON.stringify([]);
+			},
+		});
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			notifyInbound: async (key) => {
+				notifications.push(key);
+			},
+		});
+		const line = "PR https://github.com/o/r/pull/7 changed. Head abc. Failed checks: ci.";
+		const eventId = await propagator.submitAwaitable(monitor.monitorId, "pr.changed", { stdout: line });
+		expect(sessionPort.binds).toHaveLength(0);
+		expect(sessionPort.sends).toHaveLength(0);
+		expect(responses).toBe(0);
+		const report = database.inbox.pendingOldest(originKey(target));
+		if (!report) throw new Error("script line was not queued for its reportTo origin");
+		expect(report.message_id).toBe(`monitor-report:${eventId}`);
+		expect(report.source).toBe("lane_report");
+		expect(report.body.endsWith(line)).toBe(true);
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
+		expect(notifications).toEqual([originKey(target)]);
+		// Same message id, source and event relation #monitorReportDelivered checks for one correction.
+		const disposition = database.inbox.messageDisposition(originKey(target), `monitor-report:${eventId}`);
+		expect(disposition?.message.source).toBe("lane_report");
+		const event = database.monitors.eventGet(eventId);
+		expect(event).toBeDefined();
+		expect(registry.get(event!.monitor_id)?.reportTo).toEqual(target);
+	} finally {
+		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a channelTarget script monitor still runs an authoring session", async () => {
+	const { home, database } = await openTestStore();
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "channel-script",
+			trigger: { kind: "script", command: ["script.py"], intervalMs: 60_000 },
+			eventTypes: ["pr.changed"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const sessionPort = sessionPortFromScript({
+			bind: async () => ({ sessionId: "script-session" }),
+			respond: async (_sessionId, text) =>
+				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Authored note." }))),
+		});
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await propagator.submitAwaitable(monitor.monitorId, "pr.changed", { stdout: "watcher line" });
+		expect(sessionPort.binds.length).toBeGreaterThan(0);
+		expect(sessionPort.sends).toHaveLength(1);
+		const report = database.inbox.pendingOldest(originKey(target));
+		expect(report?.body.endsWith("Authored note.")).toBe(true);
+	} finally {
+		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a reportTo monitor with publication owner still runs an authoring session", async () => {
+	const { home, database } = await openTestStore();
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "owner-script",
+			trigger: { kind: "script", command: ["script.py"], intervalMs: 60_000 },
+			eventTypes: ["pr.changed"],
+			burstPolicy: "serialize",
+			reportTo: target,
+			publication: { kind: "owner" },
+		});
+		const sessionPort = sessionPortFromScript({
+			bind: async () => ({ sessionId: "owner-script-session" }),
+			respond: async (_sessionId, text) =>
+				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Owner note." }))),
+		});
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			ownerTarget: { origin: { platform: "discord", kind: "channel", conversationId: "owner-room" } },
+		});
+		await propagator.submitAwaitable(monitor.monitorId, "pr.changed", { stdout: "watcher line" });
+		expect(sessionPort.binds.length).toBeGreaterThan(0);
+		expect(sessionPort.sends).toHaveLength(1);
+	} finally {
+		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("removing a script monitor deletes its pr-watch state file safely", async () => {
+	const { home, database } = await openTestStore();
+	try {
+		const registry = new MonitorRegistry(database);
+		const watchDir = join(home, "pr-watch");
+		mkdirSync(watchDir, { recursive: true });
+		const state = join(watchDir, "repo-7.json");
+		writeFileSync(state, "{}");
+		const monitor = registry.add({
+			name: "state-watch",
+			trigger: { kind: "script", command: ["script.py", "--state", state], intervalMs: 60_000 },
+			eventTypes: ["pr.changed"],
+			reportTo: target,
+			publication: { kind: "none" },
+		});
+		expect(registry.remove(monitor.monitorId)).toBe(true);
+		expect(existsSync(state)).toBe(false);
+		const outside = join(home, "not-watch.json");
+		writeFileSync(outside, "{}");
+		const other = registry.add({
+			name: "outside-watch",
+			trigger: { kind: "script", command: ["script.py", "--state", outside], intervalMs: 60_000 },
+			eventTypes: ["pr.changed"],
+			reportTo: target,
+			publication: { kind: "none" },
+		});
+		expect(registry.remove(other.monitorId)).toBe(true);
+		expect(existsSync(outside)).toBe(true);
+		const escaped = join(home, "escaped.json");
+		writeFileSync(escaped, "{}");
+		const link = join(watchDir, "link.json");
+		symlinkSync(escaped, link);
+		const linked = registry.add({
+			name: "linked-watch",
+			trigger: { kind: "script", command: ["script.py", "--state", link], intervalMs: 60_000 },
+			eventTypes: ["pr.changed"],
+			reportTo: target,
+			publication: { kind: "none" },
+		});
+		expect(registry.remove(linked.monitorId)).toBe(true);
+		expect(existsSync(escaped)).toBe(true);
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("reportingTo lists enabled monitors by reportTo and removeReportingTo removes only them", async () => {
+	const { home, database } = await openTestStore();
+	try {
+		const registry = new MonitorRegistry(database);
+		const add = (name: string, reportTo: OriginRef | null) =>
+			registry.add({
+				name,
+				trigger: { kind: "cron", schedule: "*/5 * * * *" },
+				eventTypes: ["changed"],
+				reportTo,
+			});
+		const watched = add("watched", target);
+		const other = add("other", { platform: "discord", kind: "channel", conversationId: "other-room" });
+		const silent = add("silent", null);
+		const disabled = add("disabled", target);
+		registry.update({ monitorId: disabled.monitorId, enabled: false });
+		expect(registry.reportingTo(originKey(target)).map((monitor) => monitor.monitorId)).toEqual([watched.monitorId]);
+		expect(registry.removeReportingTo(originKey(target))).toEqual([watched.monitorId]);
+		expect(registry.get(watched.monitorId)).toBeUndefined();
+		expect(registry.get(disabled.monitorId)).toBeDefined();
+		expect(registry.get(other.monitorId)?.enabled).toBe(true);
+		expect(registry.get(silent.monitorId)?.enabled).toBe(true);
+		expect(registry.reportingTo(originKey(target))).toEqual([]);
+		expect(registry.removeReportingTo(originKey(target))).toEqual([]);
+	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
 	}

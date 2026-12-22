@@ -7,11 +7,12 @@ import {
 	subscribeDiscordPaneRequests,
 } from "../src/main";
 
+const OWNER_PARENT = "parent";
 const origin: OriginRef = {
 	platform: "discord",
 	kind: "thread",
 	conversationId: "child",
-	parentId: "parent",
+	parentId: OWNER_PARENT,
 	threadVisibility: "public",
 };
 for (const failure of ["missing", "archived"] as const) {
@@ -94,7 +95,6 @@ function paneClient(channels: readonly PaneChannel[]) {
 	return { discord, fetched, anchors, starts };
 }
 
-const PANE_FALLBACK_ID = "1511673764574793798";
 const ACTIVE_CATEGORY: PaneChannel = { id: "1520000000000000001", name: "ACTIVE REPOS" };
 const INACTIVE_CATEGORY: PaneChannel = { id: "1520000000000000000", name: "INACTIVE-REPOS" };
 const ACTIVE_REPO: PaneChannel = {
@@ -154,20 +154,45 @@ test("pane gateway request falls back to the INACTIVE-REPOS channel for the repo
 	expect(fetched).toEqual([INACTIVE_REPO.id]);
 });
 
-test("pane gateway request uses the fallback channel when no repo channel matches the slug", async () => {
+test("pane gateway request uses the owner thread's parent when no repo channel matches the slug", async () => {
 	const { discord, fetched } = paneClient([ACTIVE_CATEGORY, INACTIVE_CATEGORY, OTHER_CATEGORY, UNCATEGORIZED_REPO]);
 	const result = await openDiscordPane(discord, { parent: origin, name: "FirstMate parser", repoSlug: "gajae-way" });
-	expect(result).toEqual({ threadId: `thread-${PANE_FALLBACK_ID}`, parentChannelId: PANE_FALLBACK_ID });
+	expect(result).toEqual({ threadId: `thread-${OWNER_PARENT}`, parentChannelId: OWNER_PARENT });
 	expect(result.parentChannelId).toBe(fetched[0]!);
-	expect(fetched).toEqual([PANE_FALLBACK_ID]);
+	expect(fetched).toEqual([OWNER_PARENT]);
 });
 
-test("pane gateway request without a repo slug uses the fallback channel", async () => {
+test("pane gateway request without a repo slug uses the owner thread's parent", async () => {
 	const { discord, fetched } = paneClient([ACTIVE_CATEGORY, INACTIVE_CATEGORY, ACTIVE_REPO]);
 	const result = await openDiscordPane(discord, { parent: origin, name: "FirstMate parser" });
-	expect(result).toEqual({ threadId: `thread-${PANE_FALLBACK_ID}`, parentChannelId: PANE_FALLBACK_ID });
+	expect(result).toEqual({ threadId: `thread-${OWNER_PARENT}`, parentChannelId: OWNER_PARENT });
 	expect(result.parentChannelId).toBe(fetched[0]!);
-	expect(fetched).toEqual([PANE_FALLBACK_ID]);
+	expect(fetched).toEqual([OWNER_PARENT]);
+});
+
+test("pane gateway request uses the owner channel itself for a plain-channel owner", async () => {
+	const { discord, fetched } = paneClient([ACTIVE_CATEGORY, INACTIVE_CATEGORY, OTHER_CATEGORY]);
+	const owner: OriginRef = { platform: "discord", kind: "channel", conversationId: "1511111111111111111" };
+	const result = await openDiscordPane(discord, { parent: owner, name: "FirstMate parser", repoSlug: "gajae-way" });
+	expect(result).toEqual({ threadId: "thread-1511111111111111111", parentChannelId: owner.conversationId });
+	expect(fetched).toEqual([owner.conversationId]);
+});
+
+test("pane gateway request still prefers a matching repo channel over the owner parent", async () => {
+	const { discord, fetched } = paneClient([ACTIVE_CATEGORY, INACTIVE_CATEGORY, ACTIVE_REPO]);
+	const owner: OriginRef = { platform: "discord", kind: "channel", conversationId: "1511111111111111111" };
+	const result = await openDiscordPane(discord, { parent: owner, name: "FirstMate parser", repoSlug: "gajae-way" });
+	expect(result).toEqual({ threadId: `thread-${ACTIVE_REPO.id}`, parentChannelId: ACTIVE_REPO.id });
+	expect(fetched).toEqual([ACTIVE_REPO.id]);
+});
+
+test("pane gateway request refuses when no repo channel matches and the owner thread names no parent", async () => {
+	const { discord, fetched } = paneClient([ACTIVE_CATEGORY, INACTIVE_CATEGORY, UNCATEGORIZED_REPO]);
+	const owner: OriginRef = { platform: "discord", kind: "thread", conversationId: "orphan" };
+	await expect(
+		openDiscordPane(discord, { parent: owner, name: "FirstMate parser", repoSlug: "gajae-way" }),
+	).rejects.toThrow("no repo channel matches and the owner thread names no parent channel");
+	expect(fetched).toEqual([]);
 });
 
 test("pane gateway request picks the lowest channel id among two ACTIVE REPOS hits", async () => {
@@ -218,8 +243,8 @@ test("pane subscription reports request success and failure to the gateway", asy
 		repoSlug: "gajae-way",
 	});
 	for (let index = 0; index < 100 && responses.length === 0; index++) await Bun.sleep(1);
-	expect(fetched).toEqual([PANE_FALLBACK_ID]);
-	expect(responses).toEqual([{ requestId: "request", threadId: "child", parentChannelId: PANE_FALLBACK_ID }]);
+	expect(fetched).toEqual(["parent"]);
+	expect(responses).toEqual([{ requestId: "request", threadId: "child", parentChannelId: "parent" }]);
 	handler({
 		requestId: "invalid",
 		parent: { platform: "discord", kind: "dm", conversationId: "dm", peerId: "peer" },

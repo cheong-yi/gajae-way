@@ -93,6 +93,8 @@ const CHECKS_RED_PREFIX = "firstmate-checks-red/";
 const CHECKS_CORRECTION_PREFIX = "firstmate-checks-corrections/";
 /** One key per charged correction attempt, valued by its task, so only that attempt's slot returns. */
 const CHECKS_CORRECTION_CHARGE_PREFIX = "firstmate-checks-charge/";
+const MONITOR_CORRECTION_PREFIX = "firstmate-monitor-corrections/";
+const MONITOR_CORRECTION_CHARGE_PREFIX = "firstmate-monitor-charge/";
 /**
  * A correction that prepares a fresh session. Recorded before its bind and updated with the bound
  * session, so a restart between the binding write and the attempt record still recognizes that
@@ -577,6 +579,33 @@ export class FirstmateStore {
 		this.#core.metaDelete(key);
 		const spent = this.checksCorrections(taskId);
 		if (spent > 0) this.#core.metaSet(CHECKS_CORRECTION_PREFIX + taskId, String(spent - 1));
+		return true;
+	}
+
+	/** Monitor-report corrections already admitted for this task, separate from the checks bound. */
+	monitorCorrections(taskId: string): number {
+		const raw = this.#core.metaGet(MONITOR_CORRECTION_PREFIX + taskId);
+		if (raw === undefined) return 0;
+		const count = Number(raw);
+		firstmateAssert(Number.isSafeInteger(count) && count >= 0, "monitor_correction_count_corrupt");
+		return count;
+	}
+
+	/** Spends one slot for `opRef`, the attempt that spends it; the receipt makes the refund exact. */
+	chargeMonitorCorrection(taskId: string, opRef: string): void {
+		const spent = this.monitorCorrections(taskId);
+		this.#core.metaSet(MONITOR_CORRECTION_PREFIX + taskId, String(spent + 1));
+		this.#core.metaSet(MONITOR_CORRECTION_CHARGE_PREFIX + opRef, taskId);
+	}
+
+	/** Returns the slot a refused send never used. A second settle of the same attempt refunds nothing. */
+	refundMonitorCorrection(opRef: string): boolean {
+		const key = MONITOR_CORRECTION_CHARGE_PREFIX + opRef;
+		const taskId = this.#core.metaGet(key);
+		if (taskId === undefined) return false;
+		this.#core.metaDelete(key);
+		const spent = this.monitorCorrections(taskId);
+		if (spent > 0) this.#core.metaSet(MONITOR_CORRECTION_PREFIX + taskId, String(spent - 1));
 		return true;
 	}
 
@@ -2226,8 +2255,11 @@ export class WorkGroup {
 			};
 		}
 		this.#workPutHistory(tx, next, record);
-		// A send that never reached its session returns the check-driven slot it reserved.
-		if (workAttemptNeverSubmitted(next)) this.firstmate.refundChecksCorrection(opRef);
+		// A send that never reached its session returns the check-driven or monitor slot it reserved.
+		if (workAttemptNeverSubmitted(next)) {
+			this.firstmate.refundChecksCorrection(opRef);
+			this.firstmate.refundMonitorCorrection(opRef);
+		}
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);
 		if (next.decision === "reported" && admission?.kind === "lane") {
 			workAssert(next.settledAt !== null);

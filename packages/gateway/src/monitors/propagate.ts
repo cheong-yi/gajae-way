@@ -415,6 +415,26 @@ function resolvePublicationTarget(
 	}
 }
 
+/**
+ * A script monitor with publication none and a set reportTo has no channel to
+ * follow, so that reportTo was stored explicitly. Its stdout is the report.
+ */
+function isDirectScriptReport(monitor: MonitorRecord): boolean {
+	return monitor.trigger.kind === "script" && monitor.publication?.kind === "none" && monitor.reportTo != null;
+}
+
+function scriptStdout(payloadJson: string): string | undefined {
+	let payload: unknown;
+	try {
+		payload = JSON.parse(payloadJson);
+	} catch {
+		return undefined;
+	}
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+	const stdout = (payload as { stdout?: unknown }).stdout;
+	return typeof stdout === "string" ? stdout : undefined;
+}
+
 export class MonitorPropagator {
 	readonly #database: Store;
 	readonly #registry: MonitorRegistry;
@@ -1644,6 +1664,8 @@ export class MonitorPropagator {
 		// even if startup reconciliation has not reached it yet.
 		if (this.#database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId)) !== undefined)
 			await this.recreateMonitorSessions(monitor.monitorId, "model_default_changed", { requirePending: true });
+		// A script line for an explicit reportTo is the report. No authoring session.
+		if (this.#deliverDirectScriptReport(monitor, rows, resumeTurn)) return;
 		// A second interruption between per-event fences must not split a
 		// recovered catch-up batch. The lease ID still identifies this attempt.
 		const priorBatch = rows[0]?.batch_id;
@@ -4142,6 +4164,36 @@ export class MonitorPropagator {
 		);
 		timer.unref?.();
 		return () => clearInterval(timer);
+	}
+	/**
+	 * Enqueue each script line as the report body and settle the event. A saved
+	 * authoring turn, or a payload without stdout, stays on the session path.
+	 */
+	#deliverDirectScriptReport(
+		monitor: MonitorRecord,
+		rows: readonly MonitorEventDbRow[],
+		resumeTurn: AuthoringTurnPointer | undefined,
+	): boolean {
+		if (resumeTurn || !isDirectScriptReport(monitor)) return false;
+		const open = rows.filter((row) => !(TERMINAL_STAGES as readonly string[]).includes(row.stage));
+		if (!open.length) return true;
+		if (open.some((row) => this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== undefined)) return false;
+		const lines = open.map((row) => scriptStdout(row.payload_json));
+		if (lines.some((line) => line === undefined)) return false;
+		const settled: string[] = [];
+		for (const [index, row] of open.entries()) {
+			const line = lines[index] ?? "";
+			const silent = isSilentNote(line);
+			this.#author(row.event_id, line, silent, row);
+			this.#database.transaction((tx) => {
+				const current = this.#database.monitors.eventGet(row.event_id);
+				if (current?.stage === "authored")
+					this.#database.monitors.eventUpdate(tx, row.event_id, "authored_no_delivery");
+			});
+			settled.push(row.event_id);
+		}
+		this.deliveryExpired(settled);
+		return true;
 	}
 	#author(
 		eventId: string,
