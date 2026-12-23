@@ -4,7 +4,7 @@ import type { TriggerSpec } from "@gajae-gateway/protocol";
 
 /** The pr-watch state file a script monitor owns, only inside a real pr-watch directory. */
 export function prWatchStateFile(trigger: TriggerSpec | undefined): string | undefined {
-	if (trigger?.kind !== "script") return undefined;
+	if (trigger?.kind !== "script" || basename(trigger.command[0] ?? "") !== "pr-watch.py") return undefined;
 	const index = trigger.command.indexOf("--state");
 	const state = index >= 0 ? trigger.command[index + 1] : undefined;
 	if (!state) return undefined;
