@@ -85,6 +85,9 @@ import {
 
 export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 
+/** Runs in the mailbox once idle, before close. Its returned undo runs only when the close is refused. */
+type SessionCloseFence = () => void | (() => void);
+
 /**
  * What gjc answered a `/model` selection. Only `applied` is recorded. `refused`
  * left the live model untouched; `partial` changed the model but refused its
@@ -2346,8 +2349,9 @@ export class PersonaSessionManager {
 	 * an accepted turn or observer is still open; nothing is closed and the caller retries
 	 * later. It never waits for the origin to go idle, so a caller may hold another lock.
 	 * `beforeClose` runs in the mailbox once the origin is idle, before the session closes.
+	 * A function it returns runs only when that close is refused and the session stays bound.
 	 */
-	async closeIfIdle(originKey: string, beforeClose?: () => void): Promise<boolean> {
+	async closeIfIdle(originKey: string, beforeClose?: SessionCloseFence): Promise<boolean> {
 		if (this.#stopped) throw new Error("persona manager stopped before session close");
 		const actor = this.#actor(originKey);
 		await actor.enqueue(async () => actor.beginClose());
@@ -4635,9 +4639,12 @@ class OriginActor {
 		return !this.#observer?.active;
 	}
 
-	async closeWhenIdle(beforeClose?: () => void): Promise<boolean> {
+	async closeWhenIdle(beforeClose?: SessionCloseFence): Promise<boolean> {
 		if (!(await this.idle())) return false;
-		beforeClose?.();
+		const undo = beforeClose?.();
+		const refuse = () => {
+			if (typeof undo === "function") undo();
+		};
 		const database = this.#manager.database;
 		const sessionId = database.bindings.getSessionRecord(this.originKey)?.sessionId;
 		if (!sessionId) return true;
@@ -4647,11 +4654,24 @@ class OriginActor {
 			// That refusal propagates, the session stays bound, and the caller retries later.
 			await this.#manager.port.close({ sessionId, repo: this.#manager.repo, ifIdle: true });
 		} catch (error) {
-			if (isSessionBusy(error)) throw error;
+			if (isSessionBusy(error)) {
+				refuse();
+				throw error;
+			}
 			// gjc refuses an idle-fenced close of a host that is no longer live, and reports
 			// that refusal with an unknown outcome. As with the lane governor's close, a
 			// session proven gone counts as closed; a live or unanswerable one stays bound.
-			if (!(await this.#sessionProvablyGone(sessionId, error))) throw error;
+			let gone = false;
+			try {
+				gone = await this.#sessionProvablyGone(sessionId, error);
+			} catch (probe) {
+				refuse();
+				throw probe;
+			}
+			if (!gone) {
+				refuse();
+				throw error;
+			}
 			this.#manager.log(
 				`persona_close_session_gone origin=${this.originKey} session=${sessionId} detail=${safeDiagnostic(error)}`,
 				"warn",

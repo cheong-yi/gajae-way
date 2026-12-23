@@ -82,6 +82,11 @@ export function markPaneClosed(store: Store, pane: FirstmatePane): void {
 	store.core.metaSet(CLOSED_PREFIX + originKey(pane.childOrigin), "1");
 }
 
+/** Drops a close mark that a refused idle-fenced close must not keep. */
+export function clearPaneClosed(store: Store, pane: FirstmatePane): void {
+	store.core.metaDelete(CLOSED_PREFIX + originKey(pane.childOrigin));
+}
+
 export function paneOriginRecorded(store: Store, origin: OriginRef): boolean {
 	if (store.core.metaGet(CHILD_PREFIX + originKey(origin)) !== undefined) return true;
 	return store.core.metaKeysInRange(LANE_PREFIX, `${LANE_PREFIX}\uffff`).some((key) => {

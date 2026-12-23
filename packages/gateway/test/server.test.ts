@@ -29,14 +29,19 @@ import {
 	type WorkInspectResult,
 	type WorkStartResult,
 } from "@gajae-gateway/protocol";
-import { createLaneJobRecord, MAX_STALLED_CONTINUATIONS, parseLaneJobRecord } from "@gajae-gateway/subsession";
+import {
+	createLaneJobRecord,
+	GjcCliError,
+	MAX_STALLED_CONTINUATIONS,
+	parseLaneJobRecord,
+} from "@gajae-gateway/subsession";
 import { GajaewayClient } from "../../sdk/src/client";
 import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { SecretGuard } from "../src/guard/secret-guard";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
-import { readLanePane } from "../src/orchestrator/firstmate-pane";
+import { paneKeyClosed, readLanePane, saveChildPane } from "../src/orchestrator/firstmate-pane";
 import * as ghChecks from "../src/orchestrator/gh-checks";
 import { laneJobIdentity } from "../src/orchestrator/lane-governor";
 import { PersonaSessionManager, STALLED_TURN_TERMINAL_TIMEOUT_MS } from "../src/orchestrator/persona-session";
@@ -9427,5 +9432,157 @@ test("work.retire abandon closes a lane-less assignment and refuses a pane-bound
 	expect(f.client.frames.find((frame) => frame.id === "abandon")).toMatchObject({
 		type: "response",
 		result: { abandoned: true, name: "abandon" },
+	});
+});
+
+async function paneAbandonFixture(name: string) {
+	const f = await startDeliveryServer();
+	const repo = join(directory, "repo");
+	await mkdir(repo);
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", "-C", repo, ...args], {
+			env: {
+				...process.env,
+				GIT_AUTHOR_NAME: "fixture",
+				GIT_AUTHOR_EMAIL: "fixture@example.test",
+				GIT_COMMITTER_NAME: "fixture",
+				GIT_COMMITTER_EMAIL: "fixture@example.test",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		return result.stdout.toString().trim();
+	};
+	git("init", "-q");
+	git("commit", "--allow-empty", "-qm", "fixture");
+	const path = join(directory, "assigned");
+	git("worktree", "add", "-qb", `firstmate/${name}`, path);
+	const assignment: WorkFirstmateAssignmentParams = {
+		taskId: `${name}-task`,
+		name,
+		ownerId: "fixture-owner",
+		messageId: "assignment-message",
+		thread: {
+			platform: "discord",
+			kind: "thread",
+			conversationId: `${name}-thread`,
+			parentId: "fixture-parent",
+		},
+		mandate: { id: `${name}-mandate`, text: "Scoped local result", commit: false, push: false },
+		worktree: {
+			path,
+			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),
+			gitDir: await realpath(git("-C", path, "rev-parse", "--absolute-git-dir")),
+			branch: `firstmate/${name}`,
+		},
+	};
+	f.database.transaction((tx) => f.database.work.firstmate.recordAssignment(tx, assignment));
+	const paneOrigin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: `${name}-pane`,
+		parentId: "fixture-parent",
+		threadVisibility: "public" as const,
+	};
+	saveChildPane(f.database, {
+		parentOrigin: assignment.thread,
+		childOrigin: paneOrigin,
+		taskId: assignment.taskId,
+		laneName: assignment.name,
+		personaOriginKey: originKey(assignment.thread),
+		createdByGateway: f.database.instanceId,
+	});
+	const paneBinding = await f.sessionPort.bind({ originKey: originKey(paneOrigin), epoch: 0, repo: path });
+	return { f, assignment, paneOrigin, paneBinding, path };
+}
+
+test("work.retire abandon refused for a busy pane keeps the pane open and an idle retry closes and marks it", async () => {
+	const { f, assignment, paneOrigin, paneBinding } = await paneAbandonFixture("abandon-busy");
+	const paneKey = originKey(paneOrigin);
+	const abandon = async (id: string) => {
+		f.client.send({ v: "0.1", type: "request", id, verb: "work.retire", params: { abandon: assignment.name } });
+		await waitFrame(f.client.frames, id);
+		return f.client.frames.find((frame) => frame.id === id);
+	};
+	f.sessionPort.closeOutcomes.set(paneBinding.sessionId, [
+		new GjcCliError("refused", 0, "", { code: "busy", refused: true }),
+	]);
+
+	expect(await abandon("abandon-busy")).toMatchObject({
+		type: "error",
+		error: { code: "verb_failed", detail: { reasonCode: "firstmate_abandon_held" } },
+	});
+	expect(paneKeyClosed(f.database, paneKey)).toBe(false);
+	expect(f.database.work.firstmate.abandoned(assignment.name)).toBe(false);
+	expect(f.database.bindings.getSessionRecord(paneKey)?.sessionId).toBe(paneBinding.sessionId);
+
+	expect(await abandon("abandon-retry")).toMatchObject({
+		type: "response",
+		result: { abandoned: true, name: assignment.name },
+	});
+	expect(paneKeyClosed(f.database, paneKey)).toBe(true);
+	expect(f.database.work.firstmate.abandoned(assignment.name)).toBe(true);
+	expect(f.database.bindings.getSessionRecord(paneKey)?.sessionId).toBe("");
+});
+
+test("a lane-backed FirstMate abandon refused for a busy pane keeps the pane open and a retry closes it", async () => {
+	const { f, assignment, paneOrigin, paneBinding, path } = await paneAbandonFixture("abandon-lane");
+	const paneKey = originKey(paneOrigin);
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: "pane-start",
+		verb: "work.start",
+		params: {
+			name: assignment.name,
+			text: assignment.mandate.text,
+			cwd: path,
+			callerSessionId: paneBinding.sessionId,
+		},
+	});
+	await waitFrame(f.client.frames, "pane-start");
+	const started = f.client.frames.find((frame) => frame.id === "pane-start");
+	expect(started).toMatchObject({ type: "response", result: { started: true } });
+	const receipt = started?.result as { opRef: string; sessionKey: string };
+	for (let attempt = 0; attempt < 600 && f.database.work.workAttemptGet(receipt.opRef)?.settledAt == null; attempt++)
+		await Bun.sleep(5);
+	expect(f.database.work.workAttemptGet(receipt.opRef)?.settledAt).not.toBeNull();
+	await f.sessionPort.runExclusive(receipt.sessionKey, async () => {});
+	const abandon = async (id: string) => {
+		f.client.send({ v: "0.1", type: "request", id, verb: "work.retire", params: { abandon: assignment.name } });
+		await waitFrame(f.client.frames, id);
+		return f.client.frames.find((frame) => frame.id === id);
+	};
+	f.sessionPort.closeOutcomes.set(paneBinding.sessionId, [
+		new GjcCliError("refused", 0, "", { code: "busy", refused: true }),
+	]);
+
+	expect(await abandon("lane-abandon-busy")).toMatchObject({
+		type: "error",
+		error: { code: "verb_failed", detail: { reasonCode: "firstmate_abandon_held" } },
+	});
+	expect(paneKeyClosed(f.database, paneKey)).toBe(false);
+	expect(f.database.work.firstmate.abandoned(assignment.name)).toBe(false);
+	// The worker stays bound while the pane refused its close.
+	expect(f.database.bindings.getSessionRecord(receipt.sessionKey)?.sessionId).not.toBe("");
+
+	expect(await abandon("lane-abandon-retry")).toMatchObject({
+		type: "response",
+		result: { abandoned: true, name: assignment.name },
+	});
+	expect(paneKeyClosed(f.database, paneKey)).toBe(true);
+	expect(f.database.work.firstmate.abandoned(assignment.name)).toBe(true);
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: "pane-start-closed",
+		verb: "work.start",
+		params: { name: assignment.name, text: "again", cwd: path, callerSessionId: paneBinding.sessionId },
+	});
+	await waitFrame(f.client.frames, "pane-start-closed");
+	expect(f.client.frames.find((frame) => frame.id === "pane-start-closed")).toMatchObject({
+		type: "error",
+		error: { detail: { reasonCode: "firstmate_admission_refused", reason: "pane_closed" } },
 	});
 });
