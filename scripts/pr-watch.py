@@ -179,7 +179,7 @@ def main(argv):
     path = Path(args.state)
     state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"repo": args.repo, "pr": int(args.pr)}
     if state.get("repo") != args.repo or state.get("pr") != int(args.pr):
-        state = {"repo": args.repo, "pr": int(args.pr)}
+        sys.exit(f"{path} belongs to {state.get('repo')}#{state.get('pr')}")
     if state.get("stopped"):
         return
     try:
