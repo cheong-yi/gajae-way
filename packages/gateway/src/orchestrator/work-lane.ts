@@ -74,6 +74,7 @@ import { MONITOR_REPORT_MESSAGE_ID_PREFIX } from "../monitors/propagate";
 import {
 	BrokerAuthorityError,
 	type FirstmateAssignment,
+	type FirstmateCorrectionBudget,
 	type FirstmatePrepare,
 	type FirstmateStore,
 	firstmateAssert,
@@ -250,6 +251,10 @@ function privatePersonaDeliveryOrigin(originRefJson: string, expectedKey: string
 const AWAITING_CHECKS_RETRY_LIMIT = 2;
 /** Monitor-report-driven corrections admitted per task before the pane must wake FirstMate. */
 const MONITOR_CORRECTION_LIMIT = 5;
+const CORRECTION_LIMITS: Record<FirstmateCorrectionBudget, number> = {
+	checks: AWAITING_CHECKS_RETRY_LIMIT,
+	monitor: MONITOR_CORRECTION_LIMIT,
+};
 /** How long a lane may wait in awaiting_checks before it settles with a timeout. */
 const AWAITING_CHECKS_TIMEOUT_MS = 3_600_000;
 /** Bound concurrent GitHub/remote probes so one slow lane does not serialize recovery. */
@@ -879,8 +884,8 @@ export class WorkLaneManager {
 			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
 			const bindingMatches = binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch;
 			this.#db.work.workAttemptPrepare(tx, runtime, record, runtime.mode === "historical" || bindingMatches, firstmate);
-			this.#chargeChecksCorrection(firstmate, runtime.opRef);
-			this.#chargeMonitorCorrection(firstmate, runtime.opRef);
+			this.#chargeCorrection(firstmate, "checks", runtime.opRef);
+			this.#chargeCorrection(firstmate, "monitor", runtime.opRef);
 			if (runtime.mode !== "historical") {
 				// Delivery intent is committed with the attempt record: a crash before the
 				// send must not leave an open attempt with applicable directives but no
@@ -2868,8 +2873,9 @@ export class WorkLaneManager {
 						this.#assertFollowUpOpen(assignment.name);
 						this.#options.lanes.assertAdmission(assignment.name);
 						this.#assertCorrectionPredecessor(evidence);
-						const checkDriven = this.#assertChecksCorrectionBound(assignment, cause.priorOpRef);
-						this.#assertMonitorCorrectionBound(assignment, cause.messageId);
+						const checkDriven = this.#isChecksCorrection(assignment.taskId, cause.priorOpRef);
+						this.#assertCorrectionBound(assignment, "checks", checkDriven);
+						this.#assertCorrectionBound(assignment, "monitor", this.#isMonitorCorrection(assignment, cause.messageId));
 						const started = await this.#startLocked(
 							{ name: assignment.name, text: input.text, cwd: assignment.worktree.path, resume: false },
 							"start",
@@ -2884,33 +2890,21 @@ export class WorkLaneManager {
 		);
 	}
 	/**
-	 * A correction that answers the task's recorded red cycle is check-driven. Its attempt spends
-	 * one slot of the task's hard bound, which outlives the settled cycle, so red checks cannot
-	 * ping-pong through corrections without limit. A correction for anything else spends nothing.
-	 * This only refuses a full bound before any bind; the spend itself is recorded with the attempt.
+	 * A correction that answers the task's recorded red cycle is check-driven; its attempt spends one
+	 * slot of the task's hard checks bound, which outlives the settled cycle. A monitor-report
+	 * correction spends its own separate bound. A correction for anything else spends nothing. This
+	 * only refuses a full bound before any bind; the spend itself is recorded with the attempt.
 	 */
-	#assertChecksCorrectionBound(assignment: FirstmateAssignment, priorOpRef: string): boolean {
-		const checkDriven = this.#isChecksCorrection(assignment.taskId, priorOpRef);
-		if (checkDriven)
-			firstmateAssert(
-				this.#db.work.firstmate.checksCorrections(assignment.taskId) < AWAITING_CHECKS_RETRY_LIMIT,
-				"checks_correction_bound",
-			);
-		return checkDriven;
+	#assertCorrectionBound(assignment: FirstmateAssignment, budget: FirstmateCorrectionBudget, driven: boolean): void {
+		if (!driven) return;
+		firstmateAssert(
+			this.#db.work.firstmate.corrections(budget, assignment.taskId) < CORRECTION_LIMITS[budget],
+			`${budget}_correction_bound`,
+		);
 	}
 	#isChecksCorrection(taskId: string, priorOpRef: string): boolean {
 		const red = this.#db.work.firstmate.checksRed(taskId);
 		return red !== undefined && red.opRef === priorOpRef;
-	}
-	/** Monitor-report corrections have their own per-task bound, separate from the red-checks bound. */
-	#assertMonitorCorrectionBound(assignment: FirstmateAssignment, messageId: string): boolean {
-		const monitorDriven = this.#isMonitorCorrection(assignment, messageId);
-		if (monitorDriven)
-			firstmateAssert(
-				this.#db.work.firstmate.monitorCorrections(assignment.taskId) < MONITOR_CORRECTION_LIMIT,
-				"monitor_correction_bound",
-			);
-		return monitorDriven;
 	}
 	#isMonitorCorrection(assignment: FirstmateAssignment, messageId: string): boolean {
 		const pane = readLanePane(this.#db, assignment.name);
@@ -2932,24 +2926,18 @@ export class WorkLaneManager {
 	 * or directive-read failure therefore spends nothing. A send the session then refuses outright
 	 * never reached it either, so the settle returns this attempt's own charge.
 	 */
-	#chargeChecksCorrection(firstmate: FirstmatePrepare | undefined, opRef: string): void {
+	#chargeCorrection(firstmate: FirstmatePrepare | undefined, budget: FirstmateCorrectionBudget, opRef: string): void {
 		if (!firstmate || firstmate.cause.kind !== "correction") return;
 		const { taskId } = firstmate.assignment;
-		if (!this.#isChecksCorrection(taskId, firstmate.cause.priorOpRef)) return;
+		const driven =
+			budget === "checks"
+				? this.#isChecksCorrection(taskId, firstmate.cause.priorOpRef)
+				: this.#isMonitorCorrection(firstmate.assignment, firstmate.cause.messageId);
+		if (!driven) return;
 		const owner = this.#db.work.firstmate;
-		const spent = owner.checksCorrections(taskId);
-		firstmateAssert(spent < AWAITING_CHECKS_RETRY_LIMIT, "checks_correction_bound");
-		owner.chargeChecksCorrection(taskId, opRef);
-	}
-	/** Spends the monitor-correction slot in the attempt transaction, after its bind succeeded. */
-	#chargeMonitorCorrection(firstmate: FirstmatePrepare | undefined, opRef: string): void {
-		if (!firstmate || firstmate.cause.kind !== "correction") return;
-		const { taskId } = firstmate.assignment;
-		if (!this.#isMonitorCorrection(firstmate.assignment, firstmate.cause.messageId)) return;
-		const owner = this.#db.work.firstmate;
-		const spent = owner.monitorCorrections(taskId);
-		firstmateAssert(spent < MONITOR_CORRECTION_LIMIT, "monitor_correction_bound");
-		owner.chargeMonitorCorrection(taskId, opRef);
+		const spent = owner.corrections(budget, taskId);
+		firstmateAssert(spent < CORRECTION_LIMITS[budget], `${budget}_correction_bound`);
+		owner.chargeCorrection(budget, taskId, opRef);
 	}
 	/**
 	 * Every correction admission fact that does not need the broker, checked before any bind.

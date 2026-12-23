@@ -7277,17 +7277,17 @@ test("the pane corrects a red cycle with the red report's id, and only that repo
 	await expect(
 		f.manager.startFirstmateCorrection({ ...input, messageId: reportId, priorOpRef: "gw-work-not-the-latest" }, pane),
 	).rejects.toMatchObject({ detail: { reason: "correction_wake_unrecorded" } });
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	const admitted = await f.manager.startFirstmateCorrection({ ...input, messageId: reportId }, pane);
 	if (!admitted.started) throw new Error("unexpected correction hold");
 	expect(admitted.sessionId).toBe(original.sessionId);
 	// It is check-driven: it spends the hard bound and answers the red cycle.
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 	// A pane that lost the reply retries the same request and gets the saved attempt back.
 	const replay = await f.manager.startFirstmateCorrection({ ...input, messageId: reportId }, pane);
 	expect(replay).toMatchObject({ started: true, opRef: admitted.opRef });
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	// The cleared report authorizes nothing new.
 	await expect(
 		f.manager.startFirstmateCorrection({ ...input, messageId: reportId, text: "something else" }, pane),
@@ -7319,17 +7319,17 @@ test("a monitor report delivered to the pane authorizes one correction, and only
 	await expect(attempt("monitor-report:evt-missing")).rejects.toMatchObject({
 		detail: { reason: "correction_wake_unrecorded" },
 	});
-	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("monitor", f.assignment.taskId)).toBe(0);
 	addMonitorReport(f, registry, paneRef, "evt-pane");
 	const admitted = await attempt("monitor-report:evt-pane");
 	if (!admitted.started) throw new Error("unexpected correction hold");
 	expect(admitted.sessionId).toBe(original.sessionId);
-	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(1);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("monitor", f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	// Exact replay returns the saved attempt and spends no second slot.
 	const replay = await attempt("monitor-report:evt-pane");
 	expect(replay).toMatchObject({ started: true, opRef: admitted.opRef });
-	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("monitor", f.assignment.taskId)).toBe(1);
 });
 
 test("monitor-report corrections stop at their own bound of five", async () => {
@@ -7350,7 +7350,7 @@ test("monitor-report corrections stop at their own bound of five", async () => {
 			pane,
 		);
 		if (!admitted.started) throw new Error("unexpected correction hold");
-		expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(round);
+		expect(f.owner.corrections("monitor", f.assignment.taskId)).toBe(round);
 		f.port.complete(admitted.opRef, `fixed ${round}`);
 		await until(() => Boolean(f.db.work.workAttemptGet(admitted.opRef)?.settledAt));
 		await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
@@ -7362,8 +7362,8 @@ test("monitor-report corrections stop at their own bound of five", async () => {
 		f.manager.startFirstmateCorrection({ ...correctionInput(f, prior), messageId: "monitor-report:evt-bound-6" }, pane),
 	).rejects.toMatchObject({ detail: { reason: "monitor_correction_bound" } });
 	expect(f.job().attempts).toHaveLength(attempts);
-	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(5);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("monitor", f.assignment.taskId)).toBe(5);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 });
 
 test("a monitor-report correction whose send is refused busy spends no monitor slot", async () => {
@@ -7377,10 +7377,10 @@ test("a monitor-report correction whose send is refused busy spends no monitor s
 	addMonitorReport(f, registry, workerParent(f.assignment), "evt-busy");
 	const input = { ...correctionInput(f, original.opRef), messageId: "monitor-report:evt-busy" };
 	await refuseCorrectionBusy(f, input, pane);
-	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("monitor", f.assignment.taskId)).toBe(0);
 	const retry = await f.manager.startFirstmateCorrection(input, pane);
 	if (!retry.started) throw new Error("the retry was refused after a busy send");
-	expect(f.owner.monitorCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("monitor", f.assignment.taskId)).toBe(1);
 });
 
 test("FirstMate idle sweep leaves a watched pane and resumes after the monitor is removed", async () => {
@@ -7420,13 +7420,13 @@ test("FirstMate check-driven corrections stop at the hard bound", async () => {
 	await pollUntil(f, () => f.job().state === "attempt_ended");
 	const first = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-one"));
 	if (!first.started) throw new Error("unexpected hold");
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	f.port.complete(first.opRef, "fixed once");
 	await until(() => f.job().state === "awaiting_checks");
 	await pollUntil(f, () => f.job().state === "attempt_ended");
 	const second = await f.manager.startFirstmateCorrection(correctionInput(f, first.opRef, "correction-two"));
 	if (!second.started) throw new Error("unexpected hold");
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(2);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(2);
 	f.port.complete(second.opRef, "fixed twice");
 	await until(() => f.job().state === "awaiting_checks");
 	await pollUntil(f, () => f.job().state === "attempt_ended");
@@ -7436,7 +7436,7 @@ test("FirstMate check-driven corrections stop at the hard bound", async () => {
 		detail: { reason: "checks_correction_bound" },
 	});
 	expect(f.job().attempts).toHaveLength(3);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(2);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(2);
 });
 
 /** Red checks on the original attempt, settled and answerable by one check-driven correction. */
@@ -7477,7 +7477,7 @@ test("a correction whose send is refused busy spends no bound and leaves the red
 	// The refused attempt stays on record as failed; it was never submitted.
 	expect(f.job().attempts).toHaveLength(2);
 	expect(f.job().attempts[1]?.endState).toBe("failed");
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	expect(f.owner.checksRed(f.assignment.taskId)?.opRef).toBe(original.opRef);
 	const sends = f.port.sends.length;
 	const retry = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-two"));
@@ -7489,11 +7489,11 @@ test("a correction whose send is refused busy spends no bound and leaves the red
 		cause: { kind: "correction", priorOpRef: original.opRef },
 	});
 	// The accepted correction is the only one charged, and it answers the red cycle.
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 	const replay = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-two"));
 	expect(replay).toMatchObject({ started: true, opRef: retry.opRef });
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	expect(f.port.sends).toHaveLength(sends + 1);
 });
 
@@ -7510,36 +7510,36 @@ test("the pane retries a busy-refused correction with the same red report id", a
 	const pane = paneSessionId(f);
 	const input = { ...correctionInput(f, original.opRef), messageId: reportId };
 	await refuseCorrectionBusy(f, input, pane);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	// The red report is the pane's only authority, so the same request must be admitted again.
 	const retry = await f.manager.startFirstmateCorrection(input, pane);
 	if (!retry.started) throw new Error("the pane's retry was refused after a busy send");
 	expect(f.job().attempts).toHaveLength(3);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 	// Once accepted, the request is exactly-once again.
 	const replay = await f.manager.startFirstmateCorrection(input, pane);
 	expect(replay).toMatchObject({ started: true, opRef: retry.opRef });
 	expect(f.job().attempts).toHaveLength(3);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 });
 
 test("busy-refused corrections do not widen the hard bound", async () => {
 	const { f, original } = await redChecksFixture(618);
 	await refuseCorrectionBusy(f, correctionInput(f, original.opRef, "refused-one"));
 	await refuseCorrectionBusy(f, correctionInput(f, original.opRef, "refused-two"));
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	const first = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-one"));
 	if (!first.started) throw new Error("unexpected hold");
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	f.port.complete(first.opRef, "fixed once");
 	await until(() => f.job().state === "awaiting_checks");
 	await pollUntil(f, () => f.job().state === "attempt_ended");
 	await refuseCorrectionBusy(f, correctionInput(f, first.opRef, "refused-three"));
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	const second = await f.manager.startFirstmateCorrection(correctionInput(f, first.opRef, "correction-two"));
 	if (!second.started) throw new Error("unexpected hold");
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(2);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(2);
 	f.port.complete(second.opRef, "fixed twice");
 	await until(() => f.job().state === "awaiting_checks");
 	await pollUntil(f, () => f.job().state === "attempt_ended");
@@ -7548,7 +7548,7 @@ test("busy-refused corrections do not widen the hard bound", async () => {
 		f.manager.startFirstmateCorrection(correctionInput(f, second.opRef, "correction-three")),
 	).rejects.toMatchObject({ detail: { reason: "checks_correction_bound" } });
 	expect(f.port.sends).toHaveLength(sends);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(2);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(2);
 });
 
 test("a correction whose send acceptance is unproven keeps its slot and is never replayed", async () => {
@@ -7565,7 +7565,7 @@ test("a correction whose send acceptance is unproven keeps its slot and is never
 	} finally {
 		f.port.send = send;
 	}
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	const sends = f.port.sends.length;
 	expect(await f.manager.startFirstmateCorrection(input)).toMatchObject({ started: false, held: true });
 	await expect(
@@ -7573,7 +7573,7 @@ test("a correction whose send acceptance is unproven keeps its slot and is never
 	).rejects.toMatchObject({ detail: { reason: "correction_predecessor_not_settled" } });
 	expect(f.port.sends).toHaveLength(sends);
 	expect(f.job().attempts).toHaveLength(2);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 });
 
 test("a correction refused client_ref_conflict keeps its slot and is never sent again", async () => {
@@ -7593,7 +7593,7 @@ test("a correction refused client_ref_conflict keeps its slot and is never sent 
 	}
 	await until(() => f.db.work.workAttemptOpen().length === 0);
 	await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	const sends = f.port.sends.length;
 	// The same request is the saved attempt, not a new correction.
 	await f.manager.startFirstmateCorrection(input).catch(() => undefined);
@@ -7603,7 +7603,7 @@ test("a correction refused client_ref_conflict keeps its slot and is never sent 
 	).rejects.toMatchObject({ detail: { reason: "correction_predecessor_not_settled" } });
 	expect(f.port.sends).toHaveLength(sends);
 	expect(f.job().attempts).toHaveLength(2);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 });
 
 for (const code of ["busy", "steer_refused", "invalid_params", "not_running", "no_active_turn", "session_not_found"]) {
@@ -7623,7 +7623,7 @@ for (const code of ["busy", "steer_refused", "invalid_params", "not_running", "n
 		await until(() => f.db.work.workAttemptOpen().length === 0);
 		await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
 		expect(f.job().attempts).toHaveLength(2);
-		expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+		expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 		expect(f.owner.checksRed(f.assignment.taskId)?.opRef).toBe(original.opRef);
 		const sends = f.port.sends.length;
 		const retry = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef, "correction-two"));
@@ -7633,7 +7633,7 @@ for (const code of ["busy", "steer_refused", "invalid_params", "not_running", "n
 			ordinal: 2,
 			cause: { kind: "correction", priorOpRef: original.opRef },
 		});
-		expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+		expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	});
 }
 
@@ -7668,7 +7668,7 @@ test("consecutive busy-refused corrections stop at the stall budget", async () =
 	});
 	expect(f.port.sends).toHaveLength(sends);
 	expect(f.job().attempts).toHaveLength(4);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 });
 
 test("a correction whose bind never finishes spends no bound", async () => {
@@ -7679,7 +7679,7 @@ test("a correction whose bind never finishes spends no bound", async () => {
 	await settleFirstmateSetup(f, original.opRef);
 	checks.set({ prNumber: 614, status: "red", failingChecks: ["parser-test"] });
 	await pollUntil(f, () => f.job().state === "attempt_ended");
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	f.port.setSessionState(original.sessionId, { live: false, deleted: true, repo: f.assignment.worktree.path });
 	let failBind!: (error: Error) => void;
 	const pending = new Promise<never>((_, reject) => {
@@ -7695,7 +7695,7 @@ test("a correction whose bind never finishes spends no bound", async () => {
 		// The gateway exits while the bind is in flight. No durable attempt exists, so the
 		// hard bound must not have moved while the process is gone.
 		await until(() => bind.mock.calls.length > 0);
-		expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+		expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	} finally {
 		failBind(new Error("gateway exited during bind"));
 		bind.mockRestore();
@@ -7703,16 +7703,16 @@ test("a correction whose bind never finishes spends no bound", async () => {
 	expect(await outcome).toBeDefined();
 	// A fresh orchestrator over the same store reads the same durable spend.
 	const next = await f.restart();
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	// The bound survived: the correction still starts and is spent once.
 	const started = await next.startFirstmateCorrection(correctionInput(f, original.opRef));
 	if (!started.started) throw new Error("the correction was refused after the abandoned bind");
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 	// Replaying the admitted correction returns the saved attempt without spending again.
 	const replay = await next.startFirstmateCorrection(correctionInput(f, original.opRef));
 	expect(replay).toMatchObject({ started: true, opRef: started.opRef });
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 });
 
 test("a directive read that fails before send spends no bound", async () => {
@@ -7739,13 +7739,13 @@ test("a directive read that fails before send spends no bound", async () => {
 	}
 	// The read failed before the attempt was recorded and before the send: nothing was spent,
 	// no attempt was admitted, and the red cycle is still answerable.
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	expect(f.job().attempts).toHaveLength(attempts);
 	expect(f.port.sends).toHaveLength(sends);
 	expect(f.owner.checksRed(f.assignment.taskId)?.opRef).toBe(original.opRef);
 	const started = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
 	if (!started.started) throw new Error("the correction was refused after the directive read failed");
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	expect(f.owner.checksRed(f.assignment.taskId)).toBeUndefined();
 });
 
@@ -7787,14 +7787,14 @@ test("a correction whose fresh session survives a restart resumes that exact ses
 		epoch: bound.epoch,
 		sessionId: bound.sessionId,
 	});
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(0);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(0);
 	expect(f.job().attempts).toHaveLength(attempts);
 	// A fresh orchestrator over the same store finishes on that exact unused session.
 	const next = await f.restart();
 	const started = await next.startFirstmateCorrection(correctionInput(f, original.opRef));
 	if (!started.started) throw new Error("the correction was refused after the restart");
 	expect(started.sessionId).toBe(bound.sessionId);
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	expect(f.job().attempts).toHaveLength(attempts + 1);
 	expect(f.port.sends).toHaveLength(sends + 1);
 	expect(f.port.sends.at(-1)?.sessionId).toBe(bound.sessionId);
@@ -7802,7 +7802,7 @@ test("a correction whose fresh session survives a restart resumes that exact ses
 	// The bound is spent once: the replay returns the saved attempt and sends nothing.
 	const replay = await next.startFirstmateCorrection(correctionInput(f, original.opRef));
 	expect(replay).toMatchObject({ started: true, opRef: started.opRef });
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	expect(f.port.sends).toHaveLength(sends + 1);
 });
 
@@ -13916,7 +13916,7 @@ test("a correction answered with an unmarked code stays open and spends no bound
 	const open = f.db.work.workAttemptOpen();
 	expect(open).toHaveLength(1);
 	expect(open[0]?.terminal).toBeNull();
-	expect(f.owner.checksCorrections(f.assignment.taskId)).toBe(1);
+	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(1);
 	expect(f.owner.checksRed(f.assignment.taskId)?.opRef).toBe(original.opRef);
 });
 
