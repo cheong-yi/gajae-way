@@ -69,20 +69,16 @@ test("every conversation is told to stay responsive: no foreground waits, answer
 		"Give the answer first. If you started a background job or lane, name it in one line after the answer, then end the turn without waiting for it.",
 	);
 	expect(notice).not.toContain("Say what you started");
-	expect(notice).toContain("FirstMate must not use that ordinary start for an assignment");
-	expect(notice).toContain("The secondmate starts the lane");
-	// Owner decision 2026-11-27: a same-task follow-up is a correction into the settled bound lane; unrelated work gets a new secondmate.
-	// Owner decision 2026-11-28: FirstMate works through the secondmate; it relays and does not submit the correction.
 	expect(notice).toContain(
-		"When you are FirstMate and a follow-up arrives on the same task, relay the review finding or owner addition to the secondmate with [WAKE:lane:<name>], where <name> is the lane name; the gateway resolves the pane, so never copy a thread id. Do not submit the correction yourself. The secondmate sends `gajaeway work start --firstmate-correction` into the same lane once that lane is settled. It resumes the lane's session in place, or binds a fresh session for the same lane when that session is gone. Corrections always go to the same lane; only unrelated work starts a new lane name, and it goes to a new secondmate.",
+		"FirstMate assignments use `gajaeway work start --firstmate`, never the ordinary start; `/skill:firstmate` has the rest.",
 	);
-	expect(notice).toContain("FirstMate routes work to the secondmate and never reaches past it into the lane.");
-	expect(notice).toContain(
-		"Approval, `work approve`, `work start --firstmate` and `work retire --firstmate` stay with FirstMate, under their existing exact task/session/epoch requirements; the secondmate never approves. `work retire NAME --abandon` also closes a lane-less assignment through its pane without lane, session or opRef fields, under the same FirstMate authority or a trusted local CLI; the secondmate never closes its own pane.",
-	);
-	expect(notice).toContain(
-		"The secondmate's trusted-local correction uses `gajaeway work start --firstmate-correction",
-	);
+	// FirstMate details are on demand from the bundled skill, not carried by every session's notice.
+	expect(notice).not.toContain("FirstMate panes are gateway-created");
+	expect(notice).not.toContain("Explicit trusted-local outcome decisions");
+	expect(notice).not.toContain("Trusted local FirstMate submission");
+	expect(notice).not.toContain("[WAKE:lane:<name>]");
+	expect(notice).not.toContain("FirstMate must not use that ordinary start for an assignment");
+	expect(notice).not.toContain("FirstMate routes work to the secondmate and never reaches past it into the lane.");
 	expect(notice).not.toContain("correction and approval stay with you");
 	expect(notice).not.toContain("--notify");
 	// Only chat platforms get the gateway's 👀 acknowledgement, so only they are told about it.
