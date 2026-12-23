@@ -2090,6 +2090,7 @@ export class WorkLaneManager {
 	async abandonFirstmate(
 		name: string,
 		nomination?: SweepNomination,
+		callerSessionId?: string,
 	): Promise<{ abandoned: true; name: string } | { abandoned: false; reason: string }> {
 		const held = (reason: string): { abandoned: false; reason: string } => ({ abandoned: false, reason });
 		try {
@@ -2097,6 +2098,9 @@ export class WorkLaneManager {
 			const owner = this.#db.work.firstmate;
 			const assignment = owner.assignment(name);
 			if (!assignment) return held("unknown assignment");
+			// Absent or unbound is the trusted local CLI. A bound caller must be this task's FirstMate thread.
+			this.#assertLaneLessCaller(assignment, callerSessionId);
+			if (!this.#hasLane(name)) return await this.#abandonNoLane(name, assignment, callerSessionId);
 			const settled = () => {
 				const current = owner.assignment(name);
 				const opRef = current ? owner.attemptsForTask(current.taskId).at(-1)?.opRef : undefined;
@@ -2153,6 +2157,49 @@ export class WorkLaneManager {
 				),
 			);
 		}
+	}
+
+	/** True when this name has any lane/job/attempt/session-binding evidence; a lane-less task has none. */
+	#hasLane(name: string): boolean {
+		const owner = this.#db.work.firstmate;
+		const assignment = owner.assignment(name);
+		if (assignment && owner.attemptsForTask(assignment.taskId).length > 0) return true;
+		if (this.#job(name)) return true;
+		return this.#db.bindings.getSessionRecord(workSessionKey(name)) !== undefined;
+	}
+
+	/** A caller bound to a session must be the owning FirstMate thread; absent/unbound is the local CLI. */
+	#assertLaneLessCaller(assignment: FirstmateAssignment, callerSessionId: string | undefined): void {
+		const caller = callerSessionId ? this.#db.bindings.originForSessionId(callerSessionId) : undefined;
+		if (caller === undefined) return;
+		firstmateAssert(caller === originKey(assignment.thread), "lane_less_caller_not_firstmate");
+	}
+
+	/** Close a task whose assignment never started a lane; the abandonment row frees the name. */
+	async #abandonNoLane(
+		name: string,
+		assignment: FirstmateAssignment,
+		callerSessionId: string | undefined,
+	): Promise<{ abandoned: true; name: string } | { abandoned: false; reason: string }> {
+		const owner = this.#db.work.firstmate;
+		if (owner.abandoned(name)) return { abandoned: true, name };
+		const dirty = await dirtyCheckout(assignment.worktree.path);
+		if (dirty) return { abandoned: false, reason: dirty };
+		return await this.#port.runExclusive(workSessionKey(name), async () => {
+			this.#live();
+			this.#assertLaneLessCaller(assignment, callerSessionId);
+			if (owner.abandoned(name)) return { abandoned: true, name };
+			if (this.#hasLane(name)) return { abandoned: false, reason: "abandon requires a settled attempt" };
+			const changed = await dirtyCheckout(assignment.worktree.path);
+			if (changed) return { abandoned: false, reason: changed };
+			const paneHeld = await this.#closePane(name);
+			if (paneHeld) return { abandoned: false, reason: paneHeld };
+			return this.#db.transaction((tx) => {
+				if (this.#hasLane(name)) return { abandoned: false as const, reason: "abandon requires a settled attempt" };
+				owner.recordAbandonment(tx, name, "no_lane", this.#at());
+				return { abandoned: true as const, name };
+			});
+		});
 	}
 
 	/**

@@ -9353,3 +9353,79 @@ test("a silent Discord terminal delivers held native MEDIA once without the SILE
 		client.close();
 	}
 });
+
+test("work.retire abandon closes a lane-less assignment and refuses a pane-bound caller", async () => {
+	const f = await startDeliveryServer();
+	const repo = join(directory, "repo");
+	await mkdir(repo);
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", "-C", repo, ...args], {
+			env: {
+				...process.env,
+				GIT_AUTHOR_NAME: "fixture",
+				GIT_AUTHOR_EMAIL: "fixture@example.test",
+				GIT_COMMITTER_NAME: "fixture",
+				GIT_COMMITTER_EMAIL: "fixture@example.test",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		return result.stdout.toString().trim();
+	};
+	git("init", "-q");
+	git("commit", "--allow-empty", "-qm", "fixture");
+	const path = join(directory, "assigned");
+	git("worktree", "add", "-qb", "firstmate/abandon", path);
+	const assignment = {
+		taskId: "abandon-task",
+		name: "abandon",
+		ownerId: "fixture-owner",
+		messageId: "assignment-message",
+		thread: {
+			platform: "discord" as const,
+			kind: "thread" as const,
+			conversationId: "fixture-thread",
+			parentId: "fixture-parent",
+		},
+		mandate: { id: "abandon-mandate", text: "Scoped local result", commit: false, push: false },
+		worktree: {
+			path,
+			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),
+			gitDir: await realpath(git("-C", path, "rev-parse", "--absolute-git-dir")),
+			branch: "firstmate/abandon",
+		},
+	};
+	f.database.transaction((tx) => f.database.work.firstmate.recordAssignment(tx, assignment));
+	const paneOrigin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: "pane-abandon",
+		parentId: "fixture-parent",
+	};
+	const paneBinding = await f.sessionPort.bind({ originKey: originKey(paneOrigin), epoch: 0, repo: path });
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: "abandon-refused",
+		verb: "work.retire",
+		params: { abandon: "abandon", callerSessionId: paneBinding.sessionId },
+	});
+	await waitFrame(f.client.frames, "abandon-refused");
+	expect(f.client.frames.find((frame) => frame.id === "abandon-refused")).toMatchObject({
+		type: "error",
+		error: { code: "verb_failed", detail: { reasonCode: "firstmate_abandon_held" } },
+	});
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: "abandon",
+		verb: "work.retire",
+		params: { abandon: "abandon" },
+	});
+	await waitFrame(f.client.frames, "abandon");
+	expect(f.client.frames.find((frame) => frame.id === "abandon")).toMatchObject({
+		type: "response",
+		result: { abandoned: true, name: "abandon" },
+	});
+});

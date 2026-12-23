@@ -78,7 +78,7 @@ test("every conversation is told to stay responsive: no foreground waits, answer
 	);
 	expect(notice).toContain("FirstMate routes work to the secondmate and never reaches past it into the lane.");
 	expect(notice).toContain(
-		"Approval, `work approve`, `work start --firstmate` and `work retire --firstmate` stay with FirstMate, under their existing exact task/session/epoch requirements; the secondmate never approves.",
+		"Approval, `work approve`, `work start --firstmate` and `work retire --firstmate` stay with FirstMate, under their existing exact task/session/epoch requirements; the secondmate never approves. `work retire NAME --abandon` also closes a lane-less assignment through its pane without lane, session or opRef fields, under the same FirstMate authority or a trusted local CLI; the secondmate never closes its own pane.",
 	);
 	expect(notice).toContain(
 		"The secondmate's trusted-local correction uses `gajaeway work start --firstmate-correction",

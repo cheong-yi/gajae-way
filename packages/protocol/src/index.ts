@@ -130,6 +130,8 @@ export {
 	WORK_PROGRESS_TEXT_MAX_CHARS,
 	WORK_REFUSAL_CODES,
 	WORK_REFUSAL_NEVER_ADMITTED,
+	type WorkAbandonParams,
+	type WorkAbandonResult,
 	type WorkAnswersParams,
 	type WorkAnswersResult,
 	type WorkApproveParams,
