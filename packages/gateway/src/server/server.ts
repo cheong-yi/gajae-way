@@ -115,6 +115,7 @@ import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import {
+	clearPaneClosed,
 	lanePaneRecorded,
 	markPaneClosed,
 	paneClosed,
@@ -3918,10 +3919,12 @@ async function closeFirstmatePane(runtime: Runtime, store: Store, name: string):
 	const pane = readLanePane(store, name);
 	if (!pane) return true;
 	// Record the close before unbinding, once the pane is idle, so a message that arrives
-	// during close is already refused and a busy pane is never fenced.
-	const closed = await runtime.personaSessions.closeIfIdle(originKey(pane.childOrigin), () =>
-		markPaneClosed(store, pane),
-	);
+	// during close is already refused and a busy pane is never fenced. A refused close
+	// drops that mark: the session stayed bound, so a later start must still see the pane.
+	const closed = await runtime.personaSessions.closeIfIdle(originKey(pane.childOrigin), () => {
+		markPaneClosed(store, pane);
+		return () => clearPaneClosed(store, pane);
+	});
 	// A closed pane takes its watching monitors with it, so no report leaks into a closed pane.
 	if (closed && runtime.registry.removeReportingTo(originKey(pane.childOrigin)).length) {
 		runtime.monitors.refreshBindReadiness();
