@@ -139,6 +139,28 @@ test("reviews and review comments beyond the first API page are read", () => {
 	}
 });
 
+test("a state file for another pull request is discarded instead of stopping the watch", () => {
+	for (const stale of [
+		{ repo: "o/other", pr: 7 },
+		{ repo: "o/r", pr: 8 },
+	]) {
+		const w = setup("OPEN");
+		try {
+			writeFileSync(
+				join(w.dir, "state.json"),
+				JSON.stringify({ ...stale, stopped: "closed", fingerprint: "stale", failed: ["old-check"] }),
+			);
+			expect(w.tick()).toStartWith("Watching PR https://github.com/o/r/pull/7.");
+			const saved = JSON.parse(readFileSync(join(w.dir, "state.json"), "utf8"));
+			expect(saved).toMatchObject({ repo: "o/r", pr: 7 });
+			expect(saved).not.toHaveProperty("stopped");
+			expect(w.tick()).toBe("");
+		} finally {
+			w.cleanup();
+		}
+	}
+});
+
 test("the removed age flag is refused", () => {
 	const w = setup("OPEN");
 	try {
