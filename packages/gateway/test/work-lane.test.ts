@@ -21375,3 +21375,65 @@ test("Darwin retirement writer scan stays responsive and fails closed when lsof 
 		await cleanup();
 	}
 });
+
+test("FirstMate lane-less abandonment closes the pane, frees the name and refuses another origin", async () => {
+	const closed: string[] = [];
+	let busy = true;
+	const f = await firstmateFixture({
+		closePane: async (name: string) => {
+			closed.push(name);
+			return !busy;
+		},
+	});
+	await f.manager.startFirstmate(f.assignment);
+	const pane = { ...workerPane(f.assignment), createdByGateway: f.db.instanceId };
+	saveChildPane(f.db, pane);
+	const paneSession = crypto.randomUUID();
+	const firstmateSession = crypto.randomUUID();
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, originKey(pane.childOrigin), paneSession);
+		f.db.bindings.bind(tx, originKey(f.assignment.thread), firstmateSession);
+	});
+	expect(await f.manager.abandonFirstmate(f.assignment.name, undefined, paneSession)).toEqual({
+		abandoned: false,
+		reason: "lane_less_caller_not_firstmate",
+	});
+	expect(closed).toEqual([]);
+	expect(await f.manager.abandonFirstmate(f.assignment.name, undefined, firstmateSession)).toEqual({
+		abandoned: false,
+		reason: "pane_session_busy",
+	});
+	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
+	busy = false;
+	expect(await f.manager.abandonFirstmate(f.assignment.name, undefined, firstmateSession)).toEqual({
+		abandoned: true,
+		name: f.assignment.name,
+	});
+	expect(closed).toEqual([f.assignment.name, f.assignment.name]);
+	expect(f.owner.abandoned(f.assignment.name)).toBe(true);
+	expect(f.owner.reservingNames()).not.toContain(f.assignment.name);
+	expect(await f.manager.abandonFirstmate(f.assignment.name, undefined, firstmateSession)).toEqual({
+		abandoned: true,
+		name: f.assignment.name,
+	});
+	expect(closed).toHaveLength(2);
+	await expect(
+		f.manager.start({
+			name: f.assignment.name,
+			text: f.assignment.mandate.text,
+			cwd: f.assignment.worktree.path,
+			resume: false,
+			callerSessionId: paneSession,
+		}),
+	).rejects.toMatchObject({ detail: { reason: "task_abandoned" } });
+});
+
+test("FirstMate abandonment still refuses a lane-backed task before its attempt settles", async () => {
+	const f = await firstmateFixture();
+	await startWorker(f);
+	expect(await f.manager.abandonFirstmate(f.assignment.name)).toEqual({
+		abandoned: false,
+		reason: "abandon requires a settled attempt",
+	});
+	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
+});

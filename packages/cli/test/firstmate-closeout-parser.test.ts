@@ -89,3 +89,33 @@ test("closeout parser forwards exact native envelope and preserves unproven stee
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+test("lane-less retire forwards the name and caller session", async () => {
+	const requests: { verb: string; params: unknown }[] = [];
+	const lines: string[] = [];
+	const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+	client.request = async <T>(verb: string, payload?: unknown): Promise<T> => {
+		requests.push({ verb, params: payload });
+		return { abandoned: true, name: "mapped" } as T;
+	};
+	client.close = async () => {};
+	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+	const log = spyOn(console, "log").mockImplementation((line) => {
+		lines.push(String(line));
+	});
+	const previous = process.env.GJC_SESSION_ID;
+	try {
+		process.env.GJC_SESSION_ID = "session-1";
+		await main(["--socket", "/test/abandon.sock", "work", "retire", "mapped", "--abandon"]);
+		expect(requests).toEqual([{ verb: "work.retire", params: { abandon: "mapped", callerSessionId: "session-1" } }]);
+		expect(lines).toEqual([JSON.stringify({ abandoned: true, name: "mapped" })]);
+		delete process.env.GJC_SESSION_ID;
+		await main(["work", "retire", "--abandon", "mapped"]);
+		expect(requests[1]).toEqual({ verb: "work.retire", params: { abandon: "mapped" } });
+	} finally {
+		if (previous === undefined) delete process.env.GJC_SESSION_ID;
+		else process.env.GJC_SESSION_ID = previous;
+		connect.mockRestore();
+		log.mockRestore();
+	}
+});

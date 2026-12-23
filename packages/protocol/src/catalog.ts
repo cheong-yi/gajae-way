@@ -1300,6 +1300,14 @@ export interface WorkFirstmateRetireParams {
 	readonly allDead?: never;
 }
 
+/** Close a lane-less assignment through the existing abandonment row. No separate settlement. */
+export interface WorkAbandonParams {
+	readonly abandon: string;
+	readonly callerSessionId?: string;
+}
+
+export type WorkAbandonResult = { readonly abandoned: true; readonly name: string };
+
 /** Persist intent separately from the immutable decision; unknown close remains held. */
 export interface FirstmateReleaseIntent {
 	readonly releaseId: string;
@@ -2344,8 +2352,8 @@ export interface VerbCatalogV01 {
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": {
-		params: WorkRetireParams | WorkFirstmateRetireParams;
-		result: WorkRetireResult | WorkFirstmateRetireResult;
+		params: WorkRetireParams | WorkFirstmateRetireParams | WorkAbandonParams;
+		result: WorkRetireResult | WorkFirstmateRetireResult | WorkAbandonResult;
 	};
 	"work.dispose": {
 		params: WorkDisposeParams;
