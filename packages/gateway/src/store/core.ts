@@ -204,6 +204,22 @@ export class StoreCore {
 		});
 	}
 
+	/**
+	 * Whether the next open would run a fork step. Each step decides from its receipt and its
+	 * objects, then writes only inside `withTransaction`, so counting those calls writes nothing.
+	 */
+	get forkMigrationsPending(): boolean {
+		let pending = false;
+		runForkMigrations({
+			database: this.migrationDatabase(),
+			forkSchemaVersion: this.forkSchemaVersion,
+			withTransaction: () => {
+				pending = true;
+			},
+		});
+		return pending;
+	}
+
 	getJournalMode(): string {
 		return this.#database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode ?? "unknown";
 	}
@@ -509,10 +525,7 @@ export class StoreCore {
 		assertSchemaCeilings(history);
 		if (history.kind === "legacy") this.relabelLegacyForkMigrations();
 		else if (history.kind === "fresh" || history.kind === "upstream") this.insertForkBaseMarker();
-		const database: MigrationHost["database"] = {
-			statement: <T = unknown>(sql: string) => this.#database.query(sql) as unknown as MigrationStatement<T>,
-			execute: (sql) => this.#database.exec(sql),
-		};
+		const database = this.migrationDatabase();
 		runMigrations({
 			database,
 			get schemaVersion() {
@@ -531,6 +544,13 @@ export class StoreCore {
 			},
 			withTransaction: (operation) => this.transaction(() => operation()),
 		});
+	}
+
+	private migrationDatabase(): MigrationHost["database"] {
+		return {
+			statement: <T = unknown>(sql: string) => this.#database.query(sql) as unknown as MigrationStatement<T>,
+			execute: (sql) => this.#database.exec(sql),
+		};
 	}
 
 	private relabelLegacyForkMigrations(): void {
