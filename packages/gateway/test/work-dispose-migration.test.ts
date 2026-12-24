@@ -51,6 +51,8 @@ test("v44 legacy fixture without lane_reports or work_attempt_runtime migrates s
 			{ version: 65 },
 			{ version: 66 },
 			{ version: 67 },
+			{ version: 68 },
+			{ version: 69 },
 		]);
 		expect(db.query("SELECT job_id, record_json FROM lane_jobs").all()).toEqual([
 			{ job_id: "job-0", record_json: "{}" },
@@ -80,7 +82,7 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		CREATE TABLE lane_jobs (job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted')), record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 		CREATE TABLE work_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_key TEXT NOT NULL, event_type TEXT NOT NULL, row_json TEXT, recorded_at TEXT NOT NULL);
 		-- Later fork steps run in the same pass: their object checks need these tables present.
-		CREATE TABLE inbound_messages (message_id TEXT PRIMARY KEY, images_json TEXT);
+		CREATE TABLE inbound_messages (message_id TEXT PRIMARY KEY, origin_key TEXT, source TEXT, engagement_json TEXT, images_json TEXT);
 		CREATE TABLE lane_reports (report_id TEXT PRIMARY KEY, child_op_ref TEXT, source_op_ref TEXT);
 		CREATE TABLE monitor_events (event_id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, fired_at TEXT NOT NULL, stage TEXT NOT NULL CHECK(stage IN ('admitted','batched','dispatched','authored','delivered','authored_no_delivery','failed','failed_no_retry','skipped','contract_unmet')), batch_id TEXT, dispatch_attempts INTEGER NOT NULL DEFAULT 0, skipped_by TEXT, updated_at TEXT NOT NULL, procedure_json TEXT);
 		CREATE TABLE broker_operations (
@@ -229,6 +231,8 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[65],
 			[66],
 			[67],
+			[68],
+			[69],
 		]);
 	} finally {
 		missing.close();
@@ -247,7 +251,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [57], [59], [60], [61], [62], [63], [64], [65], [66], [67]]);
+		).toEqual([[55], [56], [57], [59], [60], [61], [62], [63], [64], [65], [66], [67], [68], [69]]);
 	} finally {
 		existing.close();
 	}
@@ -289,6 +293,8 @@ test("a dev-56 database upgrades to the latest schema with lane report owner per
 			[65],
 			[66],
 			[67],
+			[68],
+			[69],
 		]);
 	} finally {
 		db.close();
@@ -365,6 +371,8 @@ test("v60 reconciles legacy pending work-lane reports against disposed-source pr
 			[65],
 			[66],
 			[67],
+			[68],
+			[69],
 		]);
 	} finally {
 		db.close();
@@ -397,6 +405,8 @@ test("a dev-60 database upgrades to the latest schema with requester answers and
 			[65],
 			[66],
 			[67],
+			[68],
+			[69],
 		]);
 		expect(
 			db

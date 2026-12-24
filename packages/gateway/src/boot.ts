@@ -212,6 +212,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				// port rotated the epoch inside bind after a poisoned create key.
 				onBindingPersisted: (tx, bound) => database.work.firstmate.recordBoundCorrectionSession(tx, bound),
 				brokerGeneration: () => supervisor.generation,
+				gjcVersion: () => supervisor.gjcVersion,
 				onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
 			});
 			const close = async (reason?: string) => {
