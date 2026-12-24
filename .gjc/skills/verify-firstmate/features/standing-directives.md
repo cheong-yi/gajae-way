@@ -31,15 +31,15 @@ Steps:
 - Lane A is started with `work start <lane> --cwd <repo> --no-prewalk` and a task that runs `sleep 60` once. After its first user message is recorded, the script runs `work directive add "<text>"`. It asserts the add output has `steered: <lane A>` and an owner-scope id, `work directive list` shows it, and lane A's session JSONL contains the new-directive block with that id and text.
 - Lane B is started while the directive stands. The script parses lane B's first user message from its session JSONL and asserts the standing-directive block and the `- (<id>) <text>` line come before the task marker.
 - The script runs `work directive remove <id>`, asserts `work directive list` no longer shows it, then starts lane C and asserts its first user message has no standing-directive lead, id or text.
-- Always: the script removes its directive if it still exists. It waits for the three lanes to settle, retires them, and destroys their disposable repositories. Evidence is under `/home/cheongnet/gajaeway/verify-scratch/<run>/`.
+- On every exit after the add was sent, the script lists the directives, removes the owner directive with its exact run text, and lists again. If it cannot confirm that the directive is gone it prints a `FAIL cleanup` line and exits 1. It waits for the three lanes to settle, retires them, and destroys their disposable repositories. Evidence is under `/home/cheongnet/gajaeway/verify-scratch/<run>/`.
 
 ## Gotchas
 
-- A host-shell directive has scope `owner` and binds every lane in the test home. The script removes the directive it added even on failure, and refuses to start when another lane is already running. Check `work directive list` before running the sweep and after a failed run.
+- A host-shell directive has scope `owner` and binds every lane in the test home. The script refuses to start when another lane is already running. Check `work directive list` before running the sweep and after a failed run.
 - The directive reaches the running lane through `work steer`. A lane in a blocking bash call may show the block only after that tool returns. The script waits up to 180 seconds for the session JSONL.
 - `work start` with `--no-prewalk` keeps the lane on one model. If the default provider refuses, rerun with `--model opencode-go/deepseek-v4.1-flash` or another model listed by the test home.
 - Lane names are `vfd-a-<run>`, `vfd-b-<run>` and `vfd-c-<run>`. The run tag is the UTC timestamp. A reused run tag for a name that still has a durable prewalk or lane key is a fresh-start refusal, so use a new run.
-- A lane that does not settle is not force-retired and its repository is left in place. Remove the directive by hand if cleanup says it may remain.
+- A lane that does not settle is not force-retired and its repository is left in place. Remove the directive by hand after a `FAIL cleanup` line.
 - The script never opens `/home/cheongnet/gajaeway/state` or its socket.
 
 ## Observed on Promy

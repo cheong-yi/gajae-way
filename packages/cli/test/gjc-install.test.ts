@@ -6,7 +6,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { homeLayout } from "@gajae-gateway/home";
-import { type GjcInstallRunner, installPinnedGjc } from "../src/gjc-install";
+import {
+	flipGjcPin,
+	type GjcInstallRunner,
+	installPinnedGjc,
+	installPinnedGjcWithoutFlip,
+	LANE_POLICY_PATH,
+} from "../src/gjc-install";
 
 async function combinedDigest(): Promise<string> {
 	const laneSwitch = await readFile(
@@ -480,6 +486,70 @@ test("an existing pin with a stale receipt is replaced, not reused", async () =>
 	}
 });
 
+/** An active 0.23.3 whose receipt is missing and whose executable says "old gjc". */
+async function activeStalePin(directory: string, runner: GjcInstallRunner) {
+	const layout = homeLayout(directory);
+	await installPinnedGjc({ home: directory, version: "0.23.3", runner });
+	const receipt = join(layout.gjcPrefix, "0.23.3", ".lane-switch-patch.sha256");
+	await writeFile(join(layout.gjcPrefix, "0.23.3", "node_modules", ".bin", "gjc"), "old gjc");
+	await rm(receipt);
+	return { layout, receipt, running: () => readFile(layout.gjcExecutable(), "utf8") };
+}
+
+test("replacing the active pin leaves what current runs unchanged until the flip", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const { layout, receipt, running } = await activeStalePin(directory, runner);
+		await installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner });
+		expect(await running()).toBe("old gjc");
+		expect(existsSync(receipt)).toBe(false);
+		// A second install before the flip still leaves it alone.
+		await installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner });
+		expect(await running()).toBe("old gjc");
+
+		await flipGjcPin({ home: directory, version: "0.23.3" });
+		expect(await running()).toBe("gjc shim");
+		expect(await readFile(receipt, "utf8")).toBe(await combinedDigest());
+		expect((await readdir(layout.gjcPrefix)).sort()).toEqual(["0.23.3", "current"]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a failed replacement of the active pin leaves it running and stages nothing for the flip", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const { layout, running } = await activeStalePin(directory, runner);
+		const failing: GjcInstallRunner = async () => ({ exitCode: 1, stdout: "", stderr: "registry unavailable" });
+		await expect(installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner: failing })).rejects.toThrow(
+			"registry unavailable",
+		);
+		await flipGjcPin({ home: directory, version: "0.23.3" });
+		expect(await running()).toBe("old gjc");
+		expect((await readdir(layout.gjcPrefix)).sort()).toEqual(["0.23.3", "current"]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("the flip does not put a staged replacement over a pin that became current", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const { layout, receipt, running } = await activeStalePin(directory, runner);
+		await installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner });
+		// Another tool installs a current prefix in place before the flip runs.
+		await writeFile(join(layout.gjcPrefix, "0.23.3", "node_modules", ".bin", "gjc"), "newer gjc");
+		await writeFile(receipt, await combinedDigest());
+		await flipGjcPin({ home: directory, version: "0.23.3" });
+		expect(await running()).toBe("newer gjc");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("stale staging dirs from a killed install are removed", async () => {
 	const directory = await home();
 	const { runner } = installRunner();
@@ -593,6 +663,11 @@ test("reclaim removes an aside only when the version dir carries the current rec
 		await mkdir(join(versionDir, "bin"), { recursive: true });
 		await writeFile(join(versionDir, ".lane-switch-patch.sha256"), await combinedDigest());
 		await writeFile(join(versionDir, "bin", "gjc"), "good");
+		await mkdir(dirname(join(versionDir, LANE_POLICY_PATH)), { recursive: true });
+		await writeFile(
+			join(versionDir, LANE_POLICY_PATH),
+			await readFile(join(import.meta.dir, "../src/patches/gajae-code/gajaeway-lane.ts"), "utf8"),
+		);
 		const asideName = ".replacing-0.23.3-33333333-3333-3333-3333-333333333333";
 		const aside = join(layout.gjcPrefix, asideName);
 		await mkdir(aside, { recursive: true });
@@ -610,6 +685,33 @@ test("reclaim removes an aside only when the version dir carries the current rec
 		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+for (const [damage, breakInstall] of [
+	["has no executable", (dir: string) => rm(join(dir, "bin"), { recursive: true })],
+	["has no lane policy", (dir: string) => rm(join(dir, LANE_POLICY_PATH))],
+	["has another lane policy", (dir: string) => writeFile(join(dir, LANE_POLICY_PATH), "other policy")],
+	[
+		"reports another version",
+		(dir: string) => writeFile(join(dir, "package.json"), '{"dependencies":{"gajae-code":"0.18.8"}}'),
+	],
+] as const) {
+	test(`reclaim keeps an aside when the version dir has the current receipt but ${damage}`, async () => {
+		const directory = await home();
+		const { runner } = installRunner();
+		try {
+			const layout = homeLayout(directory);
+			await installPinnedGjc({ home: directory, version: "0.23.3", runner });
+			const aside = join(layout.gjcPrefix, ".replacing-0.23.3-66666666-6666-6666-6666-666666666666");
+			await mkdir(aside);
+			await writeFile(join(aside, "marker"), "aside");
+			await breakInstall(join(layout.gjcPrefix, "0.23.3"));
+			await installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner }).catch(() => undefined);
+			expect(await readFile(join(aside, "marker"), "utf8")).toBe("aside");
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+}
 
 test("reclaim keeps an aside when the version dir lacks the current receipt", async () => {
 	const directory = await home();

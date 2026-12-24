@@ -47,8 +47,8 @@ vfm_guard() {
 	CLI=$want/bin/gajaeway
 	UNITS=(gajaeway-test-broker gajaeway-test-gateway)
 	export GAJAEWAY_HOME=$want GAJAEWAY_SOCKET=$SOCK
-	# A host-shell call must not borrow the operator's own gjc session identity.
-	unset GJC_SESSION_ID
+	# A host-shell call must not borrow the operator's own gjc session identity or credential.
+	unset GJC_SESSION_ID GAJAEWAY_SESSION_TOKEN
 	echo "guard: ok home=$TEST_HOME socket=$SOCK units=${UNITS[*]}"
 }
 

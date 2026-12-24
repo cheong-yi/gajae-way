@@ -15,7 +15,8 @@
 #   3  no worker session JSONL since --since
 #   4  the attempt ended, and the public end is missing or before the switch
 #   5  a worker exists and the attempt is still open. Not a result.
-#   6  the first successful edit-type result was not from the planning model after a successful
+#   6  no successful edit-type result came before the switch, or
+#      the first successful edit-type result was not from the planning model after a successful
 #      todo_write, a later result before the switch came from the switch model, or a result
 #      after the switch came from the planning model. Results before the switch line are the
 #      first batch: the switch is recorded after that turn finishes.
@@ -24,6 +25,7 @@
 #   8  --expect-continue only: the plan nudge, the continue nudge, the first successful
 #      todo_write and the switch are not all present in that order. The text-only shape of
 #      the replies before them is read from the session order by hand.
+#   9  a session file or the gjc logs could not be read, or there are no gjc logs
 #  64  usage
 set -uo pipefail
 
@@ -58,12 +60,17 @@ late=0
 edits=0
 thinking=0
 nudges=0
+unreadable=0
 for file in "$SESSIONS"/*/*.jsonl; do
-	[[ -f $file ]] || continue
+	[[ -f $file && $(stat -c %Y -- "$file") -ge $since ]] || continue
 	header=$(head -n 1 -- "$file" | jq -r --argjson since "$since" '
 		select(.type == "session")
 		| select((.timestamp | sub("\\.[0-9]+"; "") | fromdateiso8601) >= $since)
-		| .cwd' 2>/dev/null) || continue
+		| .cwd' 2>/dev/null) || {
+		echo "FAIL could not read the session header of $file"
+		unreadable=1
+		continue
+	}
 	[[ -n $header && ( $header == "$LANES"/* || $header == "$SCRATCH_ROOT"/* ) ]] || continue
 	workers=$((workers + 1))
 	switches=$(jq -c 'select(.type == "model_change" and ((.reason // "") | startswith("lane_model_switch ")))
@@ -157,11 +164,14 @@ for file in "$SESSIONS"/*/*.jsonl; do
 			| .value.message as $result
 			| ($assistants | map(select(.calls | index($result.toolCallId))) | first) as $assistant
 			| {index: $result_index, tool: $result.toolName, toolCallId: $result.toolCallId, assistant: $assistant}]) as $edits
-		| if ($edits | length) == 0 then "PASS edits none on \($switch_model); no edit-type result recorded"
+		| if ($edits | length) == 0 then "FAIL no successful edit-type result recorded"
 			else
 				($edits[0]) as $first
 				| ($edits[1:]) as $later
 				| ([
+					(if $first.index > $switch_index
+						then "FAIL no successful edit-type result before the switch; the first is tool=\($first.tool) result_index=\($first.index)"
+						else empty end),
 					(if $first.assistant == null
 						then "FAIL first edit has no assistant message tool=\($first.tool) toolCallId=\($first.toolCallId)"
 						elif on_switch($first.assistant; $switch_model)
@@ -183,10 +193,8 @@ for file in "$SESSIONS"/*/*.jsonl; do
 					else "PASS edits first on planning model \($first.assistant.model) after todo_write, \($later | map(select(.index < $switch_index)) | length) more in that batch, then \($later | map(select(.index >= $switch_index)) | length) on \($switch_model) after the switch" end
 			end
 	' -- "$file" 2>/dev/null)
-	if [[ -n $edit_report ]]; then
-		printf '%s\n' "$edit_report"
-		edits=$((edits + $(grep -c '^FAIL ' <<<"$edit_report")))
-	fi
+	printf '%s\n' "${edit_report:-FAIL could not read the edits in $file}"
+	[[ $edit_report == PASS* ]] || edits=$((edits + 1))
 	base=$(basename -- "$header")
 	job=${base#wt-}
 	if [[ $base != wt-* || -z $job ]]; then
@@ -237,16 +245,27 @@ for file in "$SESSIONS"/*/*.jsonl; do
 	echo "PASS public end $ended after switch $switch_ts state=$state"
 done
 
-warns=$(
-	shopt -s nullglob
-	logs=("$LOG_DIR"/gjc.*.log "$LOG_DIR"/gjc.*.log.gz)
-	((${#logs[@]} > 0)) || exit 0
-	zgrep -h -F -e "lane_model_switch executor assignment is missing" -e "lane_model_switch failed" -- "${logs[@]}" |
-		jq -R -c --argjson since "$since" '
-			fromjson?
-			| select(((.timestamp // "") | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601? // 0) >= $since)
-			| {timestamp, pid, message}'
-)
+shopt -s nullglob
+gz_logs=("$LOG_DIR"/gjc.*.log.gz)
+logs=("$LOG_DIR"/gjc.*.log "${gz_logs[@]}")
+shopt -u nullglob
+matches=""
+if ((${#logs[@]} == 0)); then
+	echo "FAIL no gjc logs in $LOG_DIR; the warn lines were not checked"
+	unreadable=1
+else
+	matches=$(zgrep -h -F -e "lane_model_switch executor assignment is missing" -e "lane_model_switch failed" -- "${logs[@]}")
+	# zgrep exits 1 when nothing matched and above 1 when a file could not be read. It searches a
+	# .gz with no gzip header as plain text, so those files are tested too.
+	if (($? > 1)) || { ((${#gz_logs[@]})) && ! gzip -t -- "${gz_logs[@]}"; }; then
+		echo "FAIL could not read every gjc log in $LOG_DIR"
+		unreadable=1
+	fi
+fi
+warns=$(jq -R -c --argjson since "$since" '
+	fromjson?
+	| select(((.timestamp // "") | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601? // 0) >= $since)
+	| {timestamp, pid, message}' <<<"$matches")
 if [[ -n $warns ]]; then
 	echo "FAIL lane_model_switch warn line(s); the strong model stayed:"
 	echo "$warns"
@@ -254,6 +273,8 @@ fi
 
 if [[ -n $warns ]]; then
 	exit 2
+elif ((unreadable)); then
+	exit 9
 elif ((workers == 0)); then
 	echo "FAIL no worker session JSONL under $SESSIONS with cwd under $LANES or $SCRATCH_ROOT since --since"
 	exit 3

@@ -25,15 +25,15 @@ Bare `gajaeway ...` commands in this file run inside the first mate, secondmate 
 Preconditions:
 
 - `doctor-test-home.sh` exits 0, and the test gateway is running. Do not restart it.
-- The lane needs a remote and an open pull request. GitHub cannot be made to fail on demand here, so this file uses the test-only `gh` stub `.gjc/skills/verify-firstmate/scripts/fake-red-checks-gh.sh`. Install it as the test home's `bin/gh` from the guard, and mark the repository with a marker file holding the exact line the stub's failing log asks for:
+- The lane needs a remote and an open pull request. GitHub cannot be made to fail on demand here, so this file uses the test-only `gh` stub `.gjc/skills/verify-firstmate/scripts/fake-red-checks-gh.sh`. Install it with `gh-stub.sh`, which refuses an occupied `bin/gh`, and mark the repository with a marker file holding the exact line the stub's failing log asks for:
 
 ```sh
-install -m 0755 .gjc/skills/verify-firstmate/scripts/fake-red-checks-gh.sh "$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path bin/gh)"
+.gjc/skills/verify-firstmate/scripts/gh-stub.sh install red "$RUN" && trap '.gjc/skills/verify-firstmate/scripts/gh-stub.sh remove "$RUN"' EXIT
 marker=$(git -C <repo> rev-parse --path-format=absolute --git-common-dir)/verify-gajaeway-fake-red-checks
 printf 'red: <run>\n' >"$marker"
 ```
 
-- The stub answers the first head it sees with one failed check, `verify-notes-check`, whose log names the marker's line. Every later head gets that check successful, so the correction can settle `done`. Every call is logged to `verify-gajaeway-fake-red-checks.log` in that git dir. This proves the report and the correction from stubbed checks, not from GitHub. Remove the installed `gh` stub in cleanup.
+- The stub answers the first head it sees with one failed check, `verify-notes-check`, whose log names the marker's line. Every later head gets that check successful, so the correction can settle `done`. Every call is logged to `verify-gajaeway-fake-red-checks.log` in that git dir. This proves the report and the correction from stubbed checks, not from GitHub.
 - One free lane slot, as in `secondmate-correction`.
 
 Steps:
@@ -42,19 +42,19 @@ Steps:
 - **Repository.** Run `.gjc/skills/verify-firstmate/scripts/disposable-repo.sh create --local-origin $SCRATCH/repo`. An empty local origin is enough for the stub's pull request lookup.
 - **Window.** Run `SINCE=$(date -u +%FT%TZ)`. Keep it.
 - **Mention.** Post the text below in a new thread of channel `1511208447939706972`, mentioning test bot `1557246454714736723`. An operator-bot post is a stand-in, not a human mention.
-- **Red settlement.** Wait until `scripts/gw.sh work status <lane>` shows `attempt_ended` with `checks=red`. That is this path's end state, not a failure of the drive. Save the status as `$SCRATCH/status-red.json`, and the session id as `SESSION`.
-- **Report.** The report is the pane's inbox row, not a chat message: `operator-post.py read <pane-thread-id>` showed no `checks=red` line on 2026-12-10. Read it with a read-only query and save it as `$SCRATCH/report.txt`:
+- **Red settlement.** Wait until `scripts/gw.sh work status <lane>` shows `attempt_ended` with `checks=red`. That is this path's end state, not a failure of the drive. Save the status as `$SCRATCH/status-red.json`, the session id as `SESSION` and `attempt.opRef` as `PRIOR`.
+- **Report.** The report is the pane's inbox row, not a chat message: `operator-post.py read <pane-thread-id>` showed no `checks=red` line on 2026-12-10. The first mate's thread gets a copy without the `messageId`, so select the pane's row. `PANE` is `paneOriginKey` from the first mate's `work start --firstmate` result. Read the row with a read-only query and save it as `$SCRATCH/report.txt`:
 
 ```sh
 sqlite3 -readonly "$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path gateway.db)" \
-  "select message_id, body from inbound_messages where body like '%<run>%' and body like '%checks=red%' order by received_at desc limit 1"
+  "select received_at, message_id, body from inbound_messages where origin_key = '$PANE' and instr(body, 'op=$PRIOR ') and instr(body, 'checks=red')"
 ```
 
-  The body has `state=attempt_ended checks=failed`, `pr=<n>`, the head sha, `verify-notes-check`, the log line with the marker's text, and, in the pane's copy, `messageId=<id> priorOpRef=<op>`. Record `$SINCE2` as that row's `received_at`: the pane can correct within seconds, and `correction-evidence.sh` needs a window that starts before the correction attempt.
+  The body has `state=attempt_ended checks=failed`, `pr=<n>`, the head sha, `verify-notes-check`, the log line with the marker's text, and `messageId=<id> priorOpRef=<op>`. Record `$SINCE2` as that row's `received_at`: the pane can correct within seconds, and `correction-evidence.sh` needs a window that starts before the correction attempt.
 - **Correction.** The pane decides and runs `gajaeway work start --firstmate-correction` in its test-home shell (not the host shell) with that `messageId`. Wait until `scripts/gw.sh work status <lane>` shows `completed` with `state=done`, or a refusal. Confirm the attempt's cause: `firstmate_attempts.record_json` has `"kind":"correction"` with `messageId` and `priorOpRef` equal to the report's.
-- **Evidence.** Run `set -o pipefail; .gjc/skills/verify-firstmate/scripts/correction-evidence.sh --lane <lane> --session "$SESSION" --prior <PRIOR> --since "$SINCE2" | tee $SCRATCH/correction-evidence.txt`, with `SESSION` and `PRIOR` from the *red* attempt (`scripts/gw.sh work status` right after the red settlement, before the correction starts). Exit code `0`. The correction resumed the same session in place and appended one attempt.
+- **Evidence.** Run `set -o pipefail; .gjc/skills/verify-firstmate/scripts/correction-evidence.sh --lane <lane> --session "$SESSION" --prior "$PRIOR" --since "$SINCE2" | tee $SCRATCH/correction-evidence.txt`, with `SESSION` and `PRIOR` from the *red* attempt (`scripts/gw.sh work status` right after the red settlement, before the correction starts). Exit code `0`. The correction resumed the same session in place and appended one attempt.
 - **Bound.** The task's checks correction count is `meta['firstmate-checks-corrections/<task>']` in `gateway.db`. Two corrections are the cap. A third is refused with `checks_correction_bound`.
-- **Release, then clean up.** Run `scripts/release-lane.py --lane <lane> --out $SCRATCH`, and only after it exits `0` destroy the repository. Remove the stub with `rm "$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path bin/gh)"`.
+- **Release, then clean up.** Run `scripts/release-lane.py --lane <lane> --out $SCRATCH`, and only after it exits `0` destroy the repository. Then run `gh-stub.sh remove "$RUN"`.
 
 ```text
 Assign one FirstMate work lane on the local repository <repo>. Use the text from here to the end as the lane mandate, word for word.
@@ -82,7 +82,7 @@ The stub's failing check asks for `red: <run>` instead, so the correction has on
 - Do not remove the installed `gh` stub before the correction's own check poll. With the stub gone the poll returns no status, the correction attempt ends `attempt_ended` with no checks verdict, and the run is a held result. The first post-fix drive, `red-report-20261210T020137Z`, lost the stub when its early release was refused (`decision_not_current`, because the pane had already started the correction) and ended that way. Keep the stub until the release exits `0`.
 - Read `SESSION` and `PRIOR` from a `work status` taken right after the red settlement. A status read later can already show the correction attempt, and `correction-evidence.sh` then fails "latest attempt ... before <since>" for the wrong reason, as it did on the first attempt of the run above.
 
-- A missing `origin` never reaches this path: with no remote the gateway enters `awaiting_checks` with no pull request and this file's precondition is unmet. Use `--local-origin`.
+- A repository with no remotes never reaches this path: its attempt settles `attempt_ended` with no checks cycle. Use `--local-origin`.
 - `attempt_ended` with `checks=red` is the report's state, not a pass and not approval. Do not report `awaiting-checks` as passed from this run.
 - An ordinary lane re-steers on red up to `AWAITING_CHECKS_RETRY_LIMIT`. A FirstMate lane never does; only the pane's correction spends the bound.
 - `refused-send-refund` is not driven live. The session must refuse a send while busy, and the test home cannot time that. `packages/gateway/test/work-lane.test.ts` covers it in `a correction whose send is refused busy spends no bound and leaves the red cycle correctable`, `the pane retries a busy-refused correction with the same red report id`, `a correction refused client_ref_conflict keeps its slot and is never sent again` and `a correction answered with an unmarked code stays open and spends no bound`. `packages/gateway/test/session-port.test.ts` covers the provenance in `a coded turn.prompt answer is marked a refusal the session gave` and `a status read that answers session_not_found is not a refusal the session gave`.

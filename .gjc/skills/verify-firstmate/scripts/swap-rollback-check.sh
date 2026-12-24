@@ -52,8 +52,6 @@ if [[ $OUT != "$SCRATCH_DIR"/* ]]; then
 	exit 2
 fi
 mkdir -p "$OUT" || exit 2
-REL=$OUT/release
-GJC_STAGE=$OUT/gjc-stage
 
 failures=0
 pass() { echo "PASS $*"; }
@@ -65,12 +63,6 @@ setup_fail() {
 	echo "FAIL setup: $*"
 	exit 2
 }
-
-cleanup() {
-	if [[ -n ${REL:-} && -d $REL ]]; then rm -rf -- "$REL" 2>/dev/null || true; fi
-	if [[ -n ${GJC_STAGE:-} && -d $GJC_STAGE ]]; then rm -rf -- "$GJC_STAGE" 2>/dev/null || true; fi
-}
-trap cleanup EXIT
 
 # Preconditions: doctor ok, ready before, no lane running (a running lane makes swap.sh refuse).
 if "$script_dir/doctor-test-home.sh" >"$OUT/doctor-before.txt" 2>&1; then
@@ -161,8 +153,11 @@ gjc_manifest "$GJC_LIVE" >"$OUT/gjc-before.txt" || setup_fail "gjc manifest fail
 printf '%s\n' "$CURRENT_BEFORE" >"$OUT/current-before.txt"
 
 # Build the deliberately broken release and the staged gjc copy.
-rm -rf -- "$REL" "$GJC_STAGE"
-mkdir -p "$REL" || setup_fail "mkdir $REL"
+STAGING=$(mktemp -d "$OUT/staging.XXXXXX") || setup_fail "mktemp under $OUT"
+trap 'rm -rf -- "$STAGING"' EXIT
+REL=$STAGING/release
+GJC_STAGE=$STAGING/gjc-stage
+mkdir "$REL" || setup_fail "mkdir $REL"
 for name in gajaeway gajaeway-discord gajaeway-admin package.json; do
 	[[ -f $TEST_HOME/bin/$name && ! -L $TEST_HOME/bin/$name ]] || setup_fail "installed bin file missing: $TEST_HOME/bin/$name"
 	cp -a -- "$TEST_HOME/bin/$name" "$REL/$name" || setup_fail "copy $name to release"
@@ -173,7 +168,7 @@ echo "vfm-swap-rollback: deliberately broken gateway exits before readiness" >&2
 exit 1
 EOF
 chmod 0755 "$REL/gajaeway-gateway" || setup_fail "chmod broken gateway"
-mkdir -p "$GJC_STAGE" || setup_fail "mkdir $GJC_STAGE"
+mkdir "$GJC_STAGE" || setup_fail "mkdir $GJC_STAGE"
 cp -al -- "$GJC_LIVE/." "$GJC_STAGE/" || setup_fail "hardlink copy of gjc prefix"
 : >"$GJC_STAGE/.vfm-stage-marker" || setup_fail "stage marker"
 stage_version=$("$GJC_STAGE/bin/gjc" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?' | head -n 1 || true)

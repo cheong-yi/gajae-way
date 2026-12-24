@@ -381,6 +381,7 @@ test("CLI healthcheck refuses a relative configured socket path", async () => {
 		GAJAEWAY_HOME: directory,
 		GAJAEWAY_HEALTHCHECK_STATE: statePath,
 	};
+	delete env.GAJAEWAY_SOCKET;
 	delete env.GAJAEWAY_SOCKET_PATH;
 	const child = Bun.spawn([process.execPath, cli, "healthcheck", "--json", "--timeout-ms", "50"], {
 		cwd,
@@ -866,6 +867,7 @@ test("CLI healthcheck probes the configured managed socket when no override is g
 		GAJAEWAY_HOME: directory,
 		GAJAEWAY_HEALTHCHECK_STATE: statePath,
 	};
+	delete env.GAJAEWAY_SOCKET;
 	delete env.GAJAEWAY_SOCKET_PATH;
 	const child = Bun.spawn([process.execPath, cli, "healthcheck", "--dry-run", "--json", "--timeout-ms", "50"], {
 		cwd,
@@ -894,6 +896,7 @@ test("CLI healthcheck refuses an alternate socket override instead of restarting
 		GAJAEWAY_HOME: directory,
 		GAJAEWAY_HEALTHCHECK_STATE: statePath,
 	};
+	delete baseEnv.GAJAEWAY_SOCKET;
 	delete baseEnv.GAJAEWAY_SOCKET_PATH;
 	const env = baseEnv as Record<string, string>;
 
@@ -911,19 +914,54 @@ test("CLI healthcheck refuses an alternate socket override instead of restarting
 	expect(flagErr).toContain("does not match managed gateway socket");
 	await expect(readFile(statePath, "utf8")).rejects.toThrow();
 
-	const byEnv = Bun.spawn([process.execPath, cli, "healthcheck", "--json", "--timeout-ms", "50"], {
-		cwd,
-		env: { ...env, GAJAEWAY_SOCKET_PATH: otherSocket },
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [envOut, envErr, envCode] = await Promise.all([
-		new Response(byEnv.stdout).text(),
-		new Response(byEnv.stderr).text(),
-		byEnv.exited,
-	]);
-	expect(envCode).toBe(1);
-	expect(envOut).toBe("");
-	expect(envErr).toContain("does not match managed gateway socket");
-	await expect(readFile(statePath, "utf8")).rejects.toThrow();
+	for (const name of ["GAJAEWAY_SOCKET", "GAJAEWAY_SOCKET_PATH"]) {
+		const byEnv = Bun.spawn([process.execPath, cli, "healthcheck", "--json", "--timeout-ms", "50"], {
+			cwd,
+			env: { ...env, [name]: otherSocket },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [envOut, envErr, envCode] = await Promise.all([
+			new Response(byEnv.stdout).text(),
+			new Response(byEnv.stderr).text(),
+			byEnv.exited,
+		]);
+		expect(envCode).toBe(1);
+		expect(envOut).toBe("");
+		expect(envErr).toContain("does not match managed gateway socket");
+		await expect(readFile(statePath, "utf8")).rejects.toThrow();
+	}
+});
+
+test("CLI healthcheck dry-run probes the socket either variable names, not the managed one", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-dry-override-"));
+	// The managed socket is served by a booting gateway and would report healthy.
+	lease = await acquireLease(directory, "gateway");
+	const cli = join(import.meta.dir, "../src/main.ts");
+	for (const name of ["GAJAEWAY_SOCKET", "GAJAEWAY_SOCKET_PATH"]) {
+		const env: Record<string, string | undefined> = { ...process.env, GAJAEWAY_HOME: directory };
+		delete env.GAJAEWAY_SOCKET;
+		delete env.GAJAEWAY_SOCKET_PATH;
+		for (const [socket, healthy] of [
+			["gateway.sock", true],
+			["other.sock", false],
+		] as const) {
+			const child = Bun.spawn([process.execPath, cli, "healthcheck", "--dry-run", "--json", "--timeout-ms", "50"], {
+				cwd: join(import.meta.dir, "../../.."),
+				env: {
+					...(env as Record<string, string>),
+					GAJAEWAY_HEALTHCHECK_STATE: join(directory, "healthcheck.json"),
+					[name]: join(directory, socket),
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			expect(JSON.parse(stdout.trim()).decision.action === "healthy", `${name} ${socket} ${stderr}`).toBe(healthy);
+		}
+	}
 });

@@ -29,10 +29,10 @@ Steps:
   `.gjc/skills/verify-firstmate/scripts/swap-rollback-check.sh [--run RUN] [--out DIR]`
   Exit 0 is the pass. Exit 2 is a guard or setup refusal. Evidence is under `/home/cheongnet/gajaeway/verify-scratch/<run>/`.
 - The script runs `test-home-guard.sh` and `doctor-test-home.sh`, then records manifests of the swapped `bin` files (`sha256` and mode) and of the live `gjc/<pin>` tree, the `gjc/current` target, and `status` before the swap.
-- It builds a scratch release from the installed files with `gajaeway-gateway` replaced by a script that prints a marker and exits 1. It stages a hardlinked copy of the live `gjc/<pin>` with a `.vfm-stage-marker` file.
-- It runs `scripts/swap.sh --release <scratch>/release --gjc <scratch>/gjc-stage --test --wait 30`. The swap installs, starts the units, fails its health gate and rolls back.
+- It creates a new `staging.XXXXXX` directory under the output directory and builds a scratch release there from the installed files with `gajaeway-gateway` replaced by a script that prints a marker and exits 1. It stages a hardlinked copy of the live `gjc/<pin>` with a `.vfm-stage-marker` file.
+- It runs `scripts/swap.sh --release <staging>/release --gjc <staging>/gjc-stage --test --wait 30`. The swap installs, starts the units, fails its health gate and rolls back.
 - The script asserts the exit code and `RESULT ROLLED_BACK`, the swap log's health failure, `restore_ok`, `restore_post_check schema=<before>`, and the `gjc prefix` replacement line. It compares the `bin` and `gjc` manifests against before, checks the marker is gone from the live prefix and present under `backups/swap-<stamp>/gjc/failed-<pin>-<stamp>`, checks `gjc/current`, the unit states, gateway readiness and schemaVersion, `PRAGMA integrity_check` on the live database and the swap backup, and the doctor after rollback.
-- The swap leaves its own `backups/swap-<stamp>/` directory and `backups/swap-<stamp>.db` under the test home. The script removes its scratch release and stage on exit and keeps evidence files in the output directory.
+- The swap leaves its own `backups/swap-<stamp>/` directory and `backups/swap-<stamp>.db` under the test home. The script removes only its own staging directory on exit and keeps evidence files in the output directory.
 
 ## Gotchas
 

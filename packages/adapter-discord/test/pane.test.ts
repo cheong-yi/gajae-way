@@ -68,8 +68,16 @@ interface PaneChannel {
 	readonly parentId?: string;
 }
 
-/** A client whose guild cache lists these channels; fetch records the chosen pane parent. */
-function paneClient(channels: readonly PaneChannel[]) {
+const OWNER_CHANNELS: readonly PaneChannel[] = [
+	{ id: OWNER_PARENT, name: "firstmate" },
+	{ id: "1511111111111111111", name: "firstmate-plain" },
+];
+
+/**
+ * A client whose first server lists the owner channels and these channels, with any
+ * other servers after it; fetch records the chosen pane parent.
+ */
+function paneClient(channels: readonly PaneChannel[], ...otherServers: readonly (readonly PaneChannel[])[]) {
 	const fetched: string[] = [];
 	const anchors: unknown[] = [];
 	const starts: unknown[] = [];
@@ -90,7 +98,9 @@ function paneClient(channels: readonly PaneChannel[]) {
 				};
 			},
 		},
-		guilds: { cache: [{ channels: { cache: channels } }] },
+		guilds: {
+			cache: [[...OWNER_CHANNELS, ...channels], ...otherServers].map((cache) => ({ channels: { cache } })),
+		},
 	};
 	return { discord, fetched, anchors, starts };
 }
@@ -205,6 +215,38 @@ test("pane gateway request picks the lowest channel id among two ACTIVE REPOS hi
 	expect(result).toEqual({ threadId: "thread-1520000000000000002", parentChannelId: "1520000000000000002" });
 	expect(result.parentChannelId).toBe(fetched[0]!);
 	expect(fetched).toEqual(["1520000000000000002"]);
+});
+
+test("pane never opens in another server's repo channel", async () => {
+	const { discord, fetched, anchors } = paneClient([ACTIVE_CATEGORY], [ACTIVE_CATEGORY, ACTIVE_REPO]);
+	const result = await openDiscordPane(discord, { parent: origin, name: "FirstMate parser", repoSlug: "gajae-way" });
+	expect(result).toEqual({ threadId: `thread-${OWNER_PARENT}`, parentChannelId: OWNER_PARENT });
+	expect(fetched).toEqual([OWNER_PARENT]);
+	expect(anchors).toEqual(["FirstMate parser"]);
+});
+
+test("pane prefers the owner server's INACTIVE-REPOS channel over another server's ACTIVE REPOS channel", async () => {
+	const { discord, fetched } = paneClient([INACTIVE_CATEGORY, INACTIVE_REPO], [ACTIVE_CATEGORY, ACTIVE_REPO]);
+	const result = await openDiscordPane(discord, { parent: origin, name: "FirstMate parser", repoSlug: "gajae-way" });
+	expect(result.parentChannelId).toBe(INACTIVE_REPO.id);
+	expect(fetched).toEqual([INACTIVE_REPO.id]);
+});
+
+test("pane uses the owner channel when no cached server lists the owner conversation", async () => {
+	const { discord, fetched } = paneClient([ACTIVE_CATEGORY, ACTIVE_REPO]);
+	const owner: OriginRef = { platform: "discord", kind: "channel", conversationId: "1599999999999999999" };
+	const result = await openDiscordPane(discord, { parent: owner, name: "FirstMate parser", repoSlug: "gajae-way" });
+	expect(result.parentChannelId).toBe(owner.conversationId);
+	expect(fetched).toEqual([owner.conversationId]);
+});
+
+test("pane refuses another server's repo channel when the owner thread names no parent", async () => {
+	const { discord, fetched } = paneClient([ACTIVE_CATEGORY], [ACTIVE_CATEGORY, ACTIVE_REPO]);
+	const owner: OriginRef = { platform: "discord", kind: "thread", conversationId: "orphan" };
+	await expect(
+		openDiscordPane(discord, { parent: owner, name: "FirstMate parser", repoSlug: "gajae-way" }),
+	).rejects.toThrow("no repo channel matches and the owner thread names no parent channel");
+	expect(fetched).toEqual([]);
 });
 
 test("pane subscription reports request success and failure to the gateway", async () => {
