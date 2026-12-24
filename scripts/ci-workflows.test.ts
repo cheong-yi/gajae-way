@@ -78,3 +78,11 @@ test("READMEs link the active CI workflows and document their branch coverage", 
 		for (const branch of ["main", "dev", "v*"]) expect(readme).toContain(`\`${branch}\``);
 	}
 });
+
+// Two upstream merges dropped this fork text by taking upstream's side of a conflict.
+test("the operator documents keep the fork's swap section and FirstMate evidence entry", () => {
+	expect(read("docs/deployment.md")).toContain("\n## Swapping a release\n");
+	expect(read("docs/runbooks/gajaeway-v1.md")).toContain(
+		"\n- **Mapped FirstMate evidence is partial or unavailable:**",
+	);
+});
