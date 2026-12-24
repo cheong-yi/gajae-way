@@ -8,6 +8,7 @@ const OUTPUT_LIMIT = 64 * 1024;
  * Runs a script on an interval. `fire` gets the output of a successful run (`complete`), or one line that
  * says how a run failed, never that run's output. A quiet success fires nothing. A failure fires again only
  * after a success or when the reason changes, so a broken script is visible without an event on every tick.
+ * The returned stop waits for a running script. It delivers that run's result unless told to discard it.
  */
 export async function startScript(
 	command: readonly string[],
@@ -15,7 +16,7 @@ export async function startScript(
 	scriptRoot: string,
 	fire: (output: string, complete: boolean) => void,
 	timeoutMs = 30_000,
-): Promise<() => void> {
+): Promise<(discard?: boolean) => Promise<void>> {
 	if (!command.length) throw new Error("script command is required");
 	const root = await realpath(scriptRoot);
 	const executable = await realpath(command[0]!);
@@ -26,24 +27,27 @@ export async function startScript(
 	const verdict = guard.checkCommand(cmd);
 	if ("refused" in verdict) throw new Error(verdict.reason);
 	let running = false;
-	let stopped = false;
+	let discarded = false;
+	let child: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
+	let current = Promise.resolve();
 	let lastFailure: string | undefined;
 	const poll = async (): Promise<{ output: string } | { failure: string }> => {
-		const child = Bun.spawn({
+		const spawned = Bun.spawn({
 			cmd,
 			stdout: "pipe",
 			stderr: "ignore",
 			env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
 		});
+		child = spawned;
 		// A descendant can hold stdout open after the kill, so the limit does not wait for the pipe.
 		const expired = Promise.withResolvers<undefined>();
 		const timer = setTimeout(() => {
-			child.kill("SIGKILL");
+			spawned.kill("SIGKILL");
 			expired.resolve(undefined);
 		}, timeoutMs);
 		try {
 			const result = await Promise.race([
-				Promise.all([new Response(child.stdout).text(), child.exited]),
+				Promise.all([new Response(spawned.stdout).text(), spawned.exited]),
 				expired.promise,
 			]);
 			if (!result) return { failure: `no result after ${timeoutMs / 1000} seconds` };
@@ -55,11 +59,10 @@ export async function startScript(
 		}
 	};
 	const run = async () => {
-		if (running) return;
 		running = true;
 		try {
 			const result = await poll().catch((error: unknown) => ({ failure: `could not run (${String(error)})` }));
-			if (stopped) return;
+			if (discarded) return;
 			if ("output" in result) {
 				lastFailure = undefined;
 				if (result.output.trim()) fire(result.output, true);
@@ -74,10 +77,19 @@ export async function startScript(
 			running = false;
 		}
 	};
-	void run();
-	const timer = setInterval(() => void run(), intervalMs);
-	return () => {
-		stopped = true;
+	const tick = () => {
+		if (running) return;
+		current = run().catch((error: unknown) =>
+			console.error(`monitor script result was not admitted: ${String(error)}`),
+		);
+	};
+	tick();
+	const timer = setInterval(tick, intervalMs);
+	return async (discard = false) => {
 		clearInterval(timer);
+		if (!discard) return await current;
+		discarded = true;
+		child?.kill();
+		await child?.exited;
 	};
 }

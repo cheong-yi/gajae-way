@@ -854,6 +854,131 @@ test("a script that fails, times out or prints too much reports the failure once
 	}
 }, 30_000);
 
+async function gatedScripts(prefix: string) {
+	const root = await mkdtemp(join(tmpdir(), prefix));
+	const database = await Store.open(join(root, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const submitted: [string, unknown][] = [];
+	const runtime = new MonitorRuntime({ scriptRoot: root, webhook: { port: 0 } } as never, registry, {
+		submit: (monitorId: string, _type: string, payload: unknown) => submitted.push([monitorId, payload]),
+	} as never);
+	const lines = (file: string) =>
+		nodeFs.existsSync(join(root, file)) ? nodeFs.readFileSync(join(root, file), "utf8").split("\n").length - 1 : 0;
+	const until = async (done: () => boolean) => {
+		for (let i = 0; i < 250 && !done(); i++) await Bun.sleep(20);
+		expect(done()).toBe(true);
+	};
+	/** Logs its start, waits for the gate file, then runs `last`. */
+	const script = async (name: string, last: string) => {
+		await writeFile(
+			join(root, name),
+			`#!/bin/sh\n${last.startsWith("trap") ? "trap '' TERM\n" : ""}echo x >>${root}/${name}.starts\nwhile [ ! -e ${root}/gate ]; do sleep 0.02; done\n${last}\necho x >>${root}/${name}.ends\n`,
+			{ mode: 0o755 },
+		);
+		return join(root, name);
+	};
+	const cleanup = async () => {
+		await runtime.stop();
+		database.close();
+		await rm(root, { recursive: true, force: true });
+	};
+	return { root, registry, runtime, submitted, lines, until, script, cleanup };
+}
+
+test("adding, changing or removing a monitor does not restart the others", async () => {
+	const w = await gatedScripts("gajaeway-refresh-");
+	const serve = spyOn(Bun, "serve");
+	try {
+		const watched = w.registry.add({
+			name: "watched",
+			trigger: { kind: "script", command: [await w.script("watched", "echo final")], intervalMs: 100_000 },
+			eventTypes: ["changed"],
+		});
+		w.registry.add({ name: "hook", trigger: { kind: "webhook", route: "" }, eventTypes: ["changed"] });
+		await w.runtime.start();
+		await w.until(() => w.lines("watched.starts") === 1);
+		const other = w.registry.add({ name: "other", trigger: { kind: "webhook", route: "" }, eventTypes: ["changed"] });
+		await w.runtime.refresh();
+		const port = (serve.mock.results[0]?.value as { port: number }).port;
+		const post = async (route: string) =>
+			(await fetch(`http://127.0.0.1:${port}/hook/${route}`, { method: "POST", body: "{}" })).status;
+		const route = (other.trigger as { route: string }).route;
+		expect(await post(route)).toBe(202);
+		w.registry.remove(other.monitorId);
+		await w.runtime.refresh();
+		expect(await post(route)).toBe(404);
+		// A field the running trigger does not use leaves the poll alone too.
+		w.registry.update({ monitorId: watched.monitorId, instruction: "Say it." });
+		await w.runtime.refresh();
+		expect(serve).toHaveBeenCalledTimes(1);
+		await writeFile(join(w.root, "gate"), "");
+		await w.until(() => w.submitted.length === 2);
+		expect(w.submitted[1]).toEqual([watched.monitorId, { stdout: "final\n" }]);
+		expect(w.lines("watched.starts")).toBe(1);
+	} finally {
+		serve.mockRestore();
+		await w.cleanup();
+	}
+}, 15_000);
+
+test("changing a monitor delivers its running poll before the next poll starts", async () => {
+	const w = await gatedScripts("gajaeway-change-");
+	try {
+		const command = [await w.script("watched", "echo final")];
+		const { monitorId } = w.registry.add({
+			name: "watched",
+			trigger: { kind: "script", command, intervalMs: 100_000 },
+			eventTypes: ["changed"],
+		});
+		await w.runtime.start();
+		await w.until(() => w.lines("watched.starts") === 1);
+		w.registry.update({ monitorId, trigger: { kind: "script", command, intervalMs: 90_000 } });
+		const refreshed = w.runtime.refresh();
+		await Bun.sleep(200);
+		expect(w.lines("watched.starts")).toBe(1);
+		await writeFile(join(w.root, "gate"), "");
+		await refreshed;
+		expect(w.submitted).toEqual([[monitorId, { stdout: "final\n" }]]);
+		await w.until(() => w.lines("watched.starts") === 2);
+	} finally {
+		await w.cleanup();
+	}
+}, 15_000);
+
+test("removing a watcher during a poll leaves no state file and submits nothing", async () => {
+	for (const ignoresTerm of [false, true]) {
+		const w = await gatedScripts("gajaeway-remove-");
+		try {
+			nodeFs.mkdirSync(join(w.root, "pr-watch"));
+			const state = join(w.root, "pr-watch", "7.json");
+			const save = `echo '{"repo":"o/r","pr":7}' >${state}; echo late`;
+			const script = await w.script("pr-watch.py", ignoresTerm ? `trap '' TERM; ${save}` : save);
+			const { monitorId } = w.registry.add({
+				name: "watched",
+				trigger: {
+					kind: "script",
+					command: [script, "--repo", "o/r", "--pr", "7", "--state", state],
+					intervalMs: 100_000,
+				},
+				eventTypes: ["changed"],
+			});
+			await w.runtime.start();
+			await w.until(() => w.lines("pr-watch.py.starts") === 1);
+			expect(w.registry.remove(monitorId)).toBe(true);
+			const refreshed = w.runtime.refresh();
+			await Bun.sleep(100);
+			await writeFile(join(w.root, "gate"), "");
+			await refreshed;
+			await Bun.sleep(200);
+			expect(w.lines("pr-watch.py.ends")).toBe(ignoresTerm ? 1 : 0);
+			expect(nodeFs.existsSync(state)).toBe(false);
+			expect(w.submitted).toEqual([]);
+		} finally {
+			await w.cleanup();
+		}
+	}
+}, 15_000);
+
 test("startup disables a persisted script monitor refused by the guard instead of failing", async () => {
 	const root = await mkdtemp(join(tmpdir(), "gajaeway-runtime-refused-"));
 	const originalError = console.error;
