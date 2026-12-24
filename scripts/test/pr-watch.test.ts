@@ -12,6 +12,7 @@ function fakeGh(dir: string): void {
 		path,
 		`#!/usr/bin/env bash
 echo "$*" >>"$PR_DIR/calls"
+if [[ -f "$PR_DIR/slow" ]]; then sleep "$(cat "$PR_DIR/slow")"; fi
 if [[ "$1 $2" == "pr view" ]]; then cat "$PR_DIR/view.json"; exit 0; fi
 if [[ $1 == api ]]; then
   shift
@@ -244,6 +245,21 @@ test("reviews and review comments beyond the first API page are read", () => {
 		w.cleanup();
 	}
 });
+
+test("a slow GitHub ends in one error line inside the gateway's 30 second limit", () => {
+	const w = setup("OPEN");
+	try {
+		// No single call is slow enough to fail; together they pass the limit.
+		writeFileSync(join(w.dir, "slow"), "11");
+		const started = Date.now();
+		expect(w.tick()).toBe("PR o/r#7 watch cannot read GitHub: TimeoutExpired.\n");
+		expect(Date.now() - started).toBeLessThan(25_000);
+		rmSync(join(w.dir, "slow"));
+		expect(w.tick()).toStartWith("Watching PR https://github.com/o/r/pull/7.");
+	} finally {
+		w.cleanup();
+	}
+}, 60_000);
 
 test("a state file for another pull request stops the watch and is left untouched", () => {
 	for (const stale of [

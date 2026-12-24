@@ -20,10 +20,13 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+# The gateway kills a monitor script after 30 seconds, so all GitHub reads of one run share this deadline.
+DEADLINE = time.monotonic() + 20
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # One rule with packages/gateway/src/orchestrator/gh-checks.ts. ERROR is a commit status, the rest are check runs.
 FAILED = ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")
@@ -34,8 +37,9 @@ class WatchError(Exception):
 
 
 def run_gh(args):
+    left = max(DEADLINE - time.monotonic(), 0)
     try:
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=25, check=False)
+        result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=left, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise WatchError(error.__class__.__name__) from None
     if result.returncode != 0:
