@@ -89,8 +89,11 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 	let holdChildTurn = false;
 	let heldChildOpRef: string | undefined;
 	const directive = `[POST:${originKey(child)}] Owner pane note\n[WAKE:lane:pane] Information only\n[WATCH:${originKey(child)}] 30m wait for human child input`;
+	/** No turn is open or waiting there, so the next message starts a turn instead of steering one. */
+	const settled = (where: OriginRef) =>
+		db.inbox.pendingOldest(originKey(where)) === undefined && db.inbox.nonterminalTurns(originKey(where)).length === 0;
 	const port = new ScriptedSessionPort({
-		onSend: (input, scripted) => {
+		onSend: async (input, scripted) => {
 			if (input.sessionId === db.bindings.getSessionRecord("work/task/pane")?.sessionId) return;
 			if (holdChildTurn && input.sessionId === db.bindings.getSessionRecord(originKey(child))?.sessionId) {
 				holdChildTurn = false;
@@ -98,6 +101,8 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 				return;
 			}
 			if (input.text.includes("Do not change the public API")) {
+				// The same human line fired FirstMate's watch. The pane's wake must not join that turn as a steer.
+				await until(() => settled(assignment.thread));
 				scripted.complete(input.opRef, "Noted.\n[WAKE:firstmate] the owner narrowed the ask");
 				return;
 			}
@@ -160,6 +165,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		await until(() => childBinds === 1);
 		expect(childBinds).toBe(1);
 		await until(() => childSends().length === 1);
+		await until(() => settled(child));
 		const kickoffText =
 			"The task thread for FirstMate lane `pane` is open. Work has not started; its notice gives the ordinary start command.";
 		const kickoff = db.inbox.messageDisposition(originKey(child), "firstmate-pane-kickoff:pane")?.message;
@@ -246,6 +252,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 				engagement: { mentioned: false, group: true, authorId: "human" },
 			});
 		// An unmentioned human line in the pane reaches its own persona through ordinary admission.
+		await until(() => settled(child));
 		expect((await send("human")).engaged).toBe(true);
 		await until(() => childSends().length === 3);
 		expect(childBinds).toBe(1);
@@ -1240,6 +1247,41 @@ test("a post held mid-turn stays with FirstMate when its pane closes before the 
 		await answered;
 		expect(g.texts(paneKey)).not.toContain("held for the pane");
 		expect(g.texts(originKey(g.assignment.thread))).toEqual(["Done.", "held for the pane"]);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a pane's wake joins the turn FirstMate is already running, once", async () => {
+	let held: SessionSendInput | undefined;
+	const g = await paneGateway(
+		(reply) => reply(),
+		(input, port) => {
+			if (input.text.includes("SAY busy")) {
+				held = input;
+				return true;
+			}
+			if (!input.text.includes("Status?")) return false;
+			port.complete(input.opRef, "Noted.\n[WAKE:firstmate] the owner narrowed the ask");
+			return true;
+		},
+	);
+	try {
+		await g.open();
+		await g.settledWorker();
+		const answered = g.firstmateSession("busy", "SAY busy");
+		await until(() => held !== undefined);
+		await g.chat("narrowed");
+		await until(() => g.port.steers.length === 1);
+		expect(g.port.steers[0]).toMatchObject({
+			sessionId: held!.sessionId,
+			text: expect.stringContaining("the owner narrowed the ask"),
+		});
+		g.port.complete(held!.opRef, "Done.");
+		await answered;
+		expect(g.db.inbox.pendingOldest(originKey(g.assignment.thread))).toBeUndefined();
+		expect(g.port.steers).toHaveLength(1);
+		expect(g.port.sendAttempts.some((input) => input.text.includes("the owner narrowed the ask"))).toBe(false);
 	} finally {
 		await g.cleanup();
 	}
