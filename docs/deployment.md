@@ -643,6 +643,35 @@ When a rollback step fails, the script changes nothing further, prints `RESULT R
 
 A rollback that restores the database loses what was written after the backup. The failed database stays under `backups/pre-restore-<id>/` for reconciliation. A rollback before the new gateway starts loses nothing. The previous binary refuses a newer schema, so once the new gateway has started, restoring the files alone can leave a gateway that cannot open its database.
 
+### Release step: the PR watch script
+
+`scripts/swap.sh` does not install `scripts/pr-watch.py`. The PR-watch monitors run their own copy, at the path that their `trigger.command[0]` names. That copy and the gateway must come from the same release. The script reports a merged or closed pull request with exit code 79, and only a gateway that knows the code disables the monitor on it. With an old script the monitor of a finished pull request stays enabled. With an old gateway a new script sends its final line again on every run.
+
+Run this in the release checkout right after `RESULT OK`, with the `STATE` and `BIN` of that swap and its `backups/swap-<stamp>` directory. It asks the gateway for the paths, keeps each old copy in the swap's backup, and replaces each file with one rename. Do not run it after `RESULT ROLLED_BACK`.
+
+```sh
+STATE=/home/cheongnet/gajaeway/state BIN=/home/cheongnet/gajaeway/bin
+B=$STATE/backups/swap-<stamp>
+"$BIN/gajaeway" --socket "$STATE/gateway.sock" monitors list --json |
+  jq -r '.monitors[].trigger | select(.kind == "script") | .command[0] | select(endswith("/pr-watch.py"))' |
+  sort -u | xargs -r -d '\n' realpath -e -- | sort -u >"$B/pr-watch-paths"
+cat "$B/pr-watch-paths"
+while IFS= read -r path; do
+  [ -e "$B/pr-watch$path" ] || { mkdir -p "$B/pr-watch${path%/*}" && cp -p -- "$path" "$B/pr-watch$path"; } || break
+  install -m 0755 scripts/pr-watch.py "$path.new" && mv -T -- "$path.new" "$path" && cmp scripts/pr-watch.py "$path" || break
+done <"$B/pr-watch-paths"
+```
+
+An empty list with no error means that no monitor runs the script, so there is nothing to install. A monitor added later must name the installed copy.
+
+Rollback step: a swap that ends in `RESULT ROLLED_BACK` never reached this step. If you go back to the previous release after it, put the old copies back first, with the same `B`, and then swap the gateway back:
+
+```sh
+while IFS= read -r path; do
+  cp -p -- "$B/pr-watch$path" "$path.new" && mv -T -- "$path.new" "$path" && cmp "$B/pr-watch$path" "$path" || break
+done <"$B/pr-watch-paths"
+```
+
 ## Speech gate
 
 A persona told in its prompt to answer `[SILENT]` when it will not speak sometimes posts its reasoning instead ("not my lane, only recording this"). The speech gate makes that decision in code. It uses the same gate model as the kev value shadow and is off by default:
