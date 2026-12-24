@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { homeLayout } from "@gajae-gateway/home";
-import { type GjcInstallRunner, installPinnedGjc } from "../src/gjc-install";
+import { flipGjcPin, type GjcInstallRunner, installPinnedGjc, installPinnedGjcWithoutFlip } from "../src/gjc-install";
 
 async function combinedDigest(): Promise<string> {
 	const laneSwitch = await readFile(
@@ -475,6 +475,70 @@ test("an existing pin with a stale receipt is replaced, not reused", async () =>
 			await combinedDigest(),
 		);
 		expect(await readdir(join(layout.gjcPrefix, "0.23.3"))).toContain(".lane-switch-patch.sha256");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+/** An active 0.23.3 whose receipt is missing and whose executable says "old gjc". */
+async function activeStalePin(directory: string, runner: GjcInstallRunner) {
+	const layout = homeLayout(directory);
+	await installPinnedGjc({ home: directory, version: "0.23.3", runner });
+	const receipt = join(layout.gjcPrefix, "0.23.3", ".lane-switch-patch.sha256");
+	await writeFile(join(layout.gjcPrefix, "0.23.3", "node_modules", ".bin", "gjc"), "old gjc");
+	await rm(receipt);
+	return { layout, receipt, running: () => readFile(layout.gjcExecutable(), "utf8") };
+}
+
+test("replacing the active pin leaves what current runs unchanged until the flip", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const { layout, receipt, running } = await activeStalePin(directory, runner);
+		await installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner });
+		expect(await running()).toBe("old gjc");
+		expect(existsSync(receipt)).toBe(false);
+		// A second install before the flip still leaves it alone.
+		await installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner });
+		expect(await running()).toBe("old gjc");
+
+		await flipGjcPin({ home: directory, version: "0.23.3" });
+		expect(await running()).toBe("gjc shim");
+		expect(await readFile(receipt, "utf8")).toBe(await combinedDigest());
+		expect((await readdir(layout.gjcPrefix)).sort()).toEqual(["0.23.3", "current"]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a failed replacement of the active pin leaves it running and stages nothing for the flip", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const { layout, running } = await activeStalePin(directory, runner);
+		const failing: GjcInstallRunner = async () => ({ exitCode: 1, stdout: "", stderr: "registry unavailable" });
+		await expect(installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner: failing })).rejects.toThrow(
+			"registry unavailable",
+		);
+		await flipGjcPin({ home: directory, version: "0.23.3" });
+		expect(await running()).toBe("old gjc");
+		expect((await readdir(layout.gjcPrefix)).sort()).toEqual(["0.23.3", "current"]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("the flip does not put a staged replacement over a pin that became current", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const { layout, receipt, running } = await activeStalePin(directory, runner);
+		await installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner });
+		// Another tool installs a current prefix in place before the flip runs.
+		await writeFile(join(layout.gjcPrefix, "0.23.3", "node_modules", ".bin", "gjc"), "newer gjc");
+		await writeFile(receipt, await combinedDigest());
+		await flipGjcPin({ home: directory, version: "0.23.3" });
+		expect(await running()).toBe("newer gjc");
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

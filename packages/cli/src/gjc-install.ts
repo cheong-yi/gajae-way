@@ -8,6 +8,7 @@ import {
 	readdir,
 	readFile,
 	readlink,
+	realpath,
 	rename,
 	rm,
 	symlink,
@@ -62,6 +63,14 @@ function laneSwitchDigest(version: string): string | undefined {
 	const hash = createHash("sha256");
 	for (const patch of patches) hash.update(`${patch.text}\0`);
 	return hash.update(LANE_POLICY_SOURCE).digest("hex");
+}
+
+/** True when `dir` was installed from this build's patches and policy module. */
+async function hasCurrentReceipt(dir: string, version: string): Promise<boolean> {
+	const digest = laneSwitchDigest(version);
+	return (
+		digest !== undefined && (await readFile(join(dir, LANE_SWITCH_RECEIPT), "utf8").catch(() => undefined)) === digest
+	);
 }
 
 async function defaultRunner(command: readonly string[], cwd: string): Promise<GjcInstallRunResult> {
@@ -186,7 +195,6 @@ function isOwnReplacingAside(name: string, version: string): boolean {
  */
 async function reclaimStaleInstallDirs(prefix: string, version: string): Promise<void> {
 	const versionDir = join(prefix, version);
-	const digest = laneSwitchDigest(version);
 	const entries = await readdir(prefix, { withFileTypes: true }).catch(() => []);
 	for (const entry of entries) {
 		if (!entry.isDirectory()) continue;
@@ -219,12 +227,11 @@ async function reclaimStaleInstallDirs(prefix: string, version: string): Promise
 			console.error(`gjc_replaced_kept version=${version} aside=${entry.name} reason=version-not-directory`);
 			continue;
 		}
-		if (digest === undefined) {
+		if (laneSwitchDigest(version) === undefined) {
 			console.error(`gjc_replaced_kept version=${version} aside=${entry.name} reason=no-patch`);
 			continue;
 		}
-		const receipt = await readFile(join(versionDir, LANE_SWITCH_RECEIPT), "utf8").catch(() => undefined);
-		if (receipt !== digest) {
+		if (!(await hasCurrentReceipt(versionDir, version))) {
 			console.error(`gjc_replaced_kept version=${version} aside=${entry.name} reason=version-receipt-not-current`);
 			continue;
 		}
@@ -234,9 +241,49 @@ async function reclaimStaleInstallDirs(prefix: string, version: string): Promise
 	}
 }
 
+/** A verified replacement for the active version; the next install discards it if no flip placed it. */
+function pendingReplacementDir(prefix: string, version: string): string {
+	return join(prefix, `.staging-ready-${version}`);
+}
+
+/** The replacement the flip must place; undefined once the version dir itself is current. */
+export async function pendingGjcReplacement(home: string, version: string): Promise<string | undefined> {
+	const prefix = homeLayout(home).gjcPrefix;
+	const pending = pendingReplacementDir(prefix, version);
+	if (!(await hasCurrentReceipt(pending, version))) return undefined;
+	return (await hasCurrentReceipt(join(prefix, version), version)) ? undefined : pending;
+}
+
+/**
+ * Move the old copy aside instead of deleting it first, so a failure while
+ * placing the replacement keeps the old working copy in reach.
+ */
+async function replaceVersionDir(prefix: string, version: string, replacement: string): Promise<void> {
+	const versionDir = join(prefix, version);
+	const aside = join(prefix, `.replacing-${version}-${randomUUID()}`);
+	await rename(versionDir, aside);
+	try {
+		await rename(replacement, versionDir);
+	} catch (error) {
+		try {
+			await rename(aside, versionDir);
+		} catch (restoreError) {
+			throw new Error(
+				`could not restore replaced gjc directory ${aside} to ${versionDir}: ${errorMessage(restoreError)}`,
+				{ cause: restoreError },
+			);
+		}
+		throw error;
+	}
+	await rm(aside, { recursive: true, force: true }).catch((error) => {
+		console.error(`warning: could not remove replaced gjc directory ${aside}: ${errorMessage(error)}`);
+	});
+}
+
 /**
  * Install the gateway-pinned gjc into its versioned private prefix without
- * flipping the current symlink. This is used by `gajaeway update` which
+ * flipping the current symlink. A stale version that `current` already runs is
+ * left alone; its replacement waits for flipGjcPin. This is used by `gajaeway update` which
  * defers the pin flip until after the broker restart succeeds.
  */
 export async function installPinnedGjcWithoutFlip(options: {
@@ -269,11 +316,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 		// a failed install leaves the working one in place.
 		let stale = false;
 		if (installed) {
-			const digest = laneSwitchDigest(version);
-			if (
-				digest !== undefined &&
-				(await readFile(join(versionDir, LANE_SWITCH_RECEIPT), "utf8").catch(() => undefined)) !== digest
-			) {
+			if (laneSwitchDigest(version) !== undefined && !(await hasCurrentReceipt(versionDir, version))) {
 				console.error(`gjc_lane_patch_stale version=${version} action=reinstall`);
 				stale = true;
 				installed = false;
@@ -298,28 +341,15 @@ export async function installPinnedGjcWithoutFlip(options: {
 			await symlink("../node_modules/.bin/gjc", join(binDir, "gjc"), "file");
 			await verifyGjc(join(binDir, "gjc"), staging, version, runner);
 			if (stale) {
-				// Move the old copy aside instead of deleting it first, so a failure
-				// while placing the replacement keeps the old working copy in reach.
-				const aside = join(layout.gjcPrefix, `.replacing-${version}-${randomUUID()}`);
-				await rename(versionDir, aside);
-				try {
-					await rename(staging, versionDir);
+				if ((await realpath(layout.gjcCurrent).catch(() => undefined)) === (await realpath(versionDir))) {
+					// `current` runs this directory, so only the flip may replace it.
+					await rename(staging, pendingReplacementDir(layout.gjcPrefix, version));
 					staging = undefined;
-				} catch (error) {
-					try {
-						await rename(aside, versionDir);
-					} catch (restoreError) {
-						throw new Error(
-							`could not restore replaced gjc directory ${aside} to ${versionDir}: ${errorMessage(restoreError)}`,
-							{ cause: restoreError },
-						);
-					}
-					throw error;
+				} else {
+					await replaceVersionDir(layout.gjcPrefix, version, staging);
+					staging = undefined;
+					await reclaimStaleInstallDirs(layout.gjcPrefix, version);
 				}
-				await rm(aside, { recursive: true, force: true }).catch((error) => {
-					console.error(`warning: could not remove replaced gjc directory ${aside}: ${errorMessage(error)}`);
-				});
-				await reclaimStaleInstallDirs(layout.gjcPrefix, version);
 			} else {
 				await rename(staging, versionDir);
 				staging = undefined;
@@ -353,6 +383,8 @@ export async function flipGjcPin(options: { readonly home: string; readonly vers
 		throw error;
 	}
 
+	const pending = await pendingGjcReplacement(home, version);
+	if (pending !== undefined) await replaceVersionDir(layout.gjcPrefix, version, pending);
 	const previousVersion = await currentVersion(layout.gjcPrefix, layout.gjcCurrent);
 	await pruneVersions(layout.gjcPrefix, [version, ...(previousVersion === undefined ? [] : [previousVersion])]);
 	const temporaryLink = join(layout.gjcPrefix, `.current-${randomUUID()}`);

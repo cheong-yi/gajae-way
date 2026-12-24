@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { acquireLease, type Lease, type LeaseName, leaseHeld } from "@gajae-gateway/home";
 import { ProtocolError } from "@gajae-gateway/protocol";
 
+import { type GjcInstallRunner, installPinnedGjcWithoutFlip } from "../src/gjc-install";
 import { main } from "../src/main";
 import {
 	type CycleGateProbe,
@@ -2047,6 +2048,61 @@ test("update restart flips gjc pin before broker step and restores on failure", 
 		await cleanup();
 	}
 });
+
+for (const drainFails of [false, true]) {
+	test(`update restart ${drainFails ? "leaves the active pin alone when the drain fails" : "places a staged replacement of the active pin before the broker step"}`, async () => {
+		const { home, cleanup } = await tempHome();
+		const version = "0.23.3";
+		const executable = join(home, "gjc", "current", "bin", "gjc");
+		const runner: GjcInstallRunner = async (command, cwd) => {
+			if (command[0] === "bun") {
+				await mkdir(join(cwd, "node_modules", ".bin"), { recursive: true });
+				await writeFile(join(cwd, "node_modules", ".bin", "gjc"), "new gjc");
+			}
+			return { exitCode: 0, stdout: `gjc/${version}`, stderr: "" };
+		};
+		const seenByBroker: string[] = [];
+		try {
+			// The active prefix has the pinned version but no install receipt.
+			await mkdir(join(home, "gjc", version, "bin"), { recursive: true });
+			await writeFile(join(home, "gjc", version, "bin", "gjc"), "old gjc");
+			await symlink(version, join(home, "gjc", "current"), "dir");
+			await installPinnedGjcWithoutFlip({ home, version, runner });
+			expect(await readFile(executable, "utf8")).toBe("old gjc");
+			await runRestartStack({
+				home,
+				id: "update-same-version-replacement",
+				trigger: "update",
+				platform: "darwin",
+				uid: 501,
+				binDir: join(home, "bin"),
+				gjcVersionToPinAfterBrokerRestart: version,
+				env: { HOME: home },
+				launchAgentsDir: join(home, "agents"),
+				...(drainFails
+					? {
+							prepareRestartDrain: async () => {
+								throw new Error("drain preparation failed");
+							},
+						}
+					: {}),
+				runner: async (command) => {
+					if (command.join(" ").includes("dev.gajaeway.broker")) seenByBroker.push(await readFile(executable, "utf8"));
+					return 0;
+				},
+				probe: async (label) => (label === "dev.gajaeway.broker" ? { pid: process.pid } : undefined),
+				isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+				binaryModifiedAt: async () => Date.now() - 1000,
+				verifyTimeoutMs: 100,
+				sleep: async () => {},
+			});
+			expect(new Set(seenByBroker)).toEqual(new Set(drainFails ? [] : ["new gjc"]));
+			expect(await readFile(executable, "utf8")).toBe(drainFails ? "old gjc" : "new gjc");
+		} finally {
+			await cleanup();
+		}
+	});
+}
 
 test("update restart with pin flip restores pin on drain failure", async () => {
 	const { home, cleanup } = await tempHome();

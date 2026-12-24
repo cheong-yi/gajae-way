@@ -17,7 +17,7 @@ import {
 import { type CycleGateObservation, ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 
-import { flipGjcPin } from "./gjc-install";
+import { flipGjcPin, pendingGjcReplacement } from "./gjc-install";
 import {
 	adapterConfigPath,
 	BROKER_UNIT,
@@ -1263,8 +1263,12 @@ async function runRestartStackWithLease(
 			// If we can't read the current link, we can't restore it
 		}
 
-		// Only flip if the pinned version differs from current
-		if (pinnedGjcVersion !== currentVersion) {
+		// Flip when the pinned version differs from current, or when an install staged a
+		// replacement for the version current already runs.
+		if (
+			pinnedGjcVersion !== currentVersion ||
+			(await pendingGjcReplacement(options.home, pinnedGjcVersion)) !== undefined
+		) {
 			const versionDir = join(layout.gjcPrefix, pinnedGjcVersion);
 			let versionExists = false;
 			try {
@@ -1285,7 +1289,8 @@ async function runRestartStackWithLease(
 
 			try {
 				await flipGjcPin({ home: options.home, version: pinnedGjcVersion });
-				pinFlippedVersion = pinnedGjcVersion;
+				// Replacing the same version leaves no earlier pin to restore.
+				if (pinnedGjcVersion !== currentVersion) pinFlippedVersion = pinnedGjcVersion;
 			} catch (error) {
 				receipt.state = "failed";
 				receipt.finishedAt = new Date(now()).toISOString();
