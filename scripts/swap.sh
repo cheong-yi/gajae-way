@@ -43,7 +43,7 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
 TEST_HOME=/home/cheongnet/gajaeway/test-state-firstmate-20261015
 unset BIN STATE
-RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GW_STARTED=0
+RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GJC_INSTALLING=0 GW_STARTED=0 MISSING=
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
@@ -258,13 +258,14 @@ check_lanes() {
 # never mentions the gjc pin or the current link.
 manual() {
 	log "manual: stop ${UNITS[*]}"
+	[[ -z $MISSING ]] || log "manual: $MISSING is missing; find that old copy before the next steps"
 	if ((INSTALLING)); then
 		log "manual: move each file in $B/bin back to $BIN"
 	else
 		log "manual: move each file in $B/bin that is missing from $BIN back there"
 	fi
 	if [[ -n $GJC ]]; then
-		if [[ -e $B/gjc/$PIN ]]; then
+		if [[ -e $B/gjc/$PIN ]] && { ((GJC_INSTALLING)) || [[ ! -e $STATE/gjc/$PIN ]]; }; then
 			log "manual: move $STATE/gjc/$PIN aside and move $B/gjc/$PIN back"
 		elif ((!HAD_GJC)) && [[ -e $STATE/gjc/$PIN ]]; then
 			log "manual: move $STATE/gjc/$PIN aside (none existed before the swap)"
@@ -288,31 +289,36 @@ rollback_failed() {
 	exit 3
 }
 rollback() {
-	local reason=$1 entry u
+	local reason=$1 entry u path
 	# Once: a further signal must not cut the rollback short or start another.
 	trap '' INT TERM HUP
 	log "rolling back reason=$reason status=${S:-unreadable}"
 	for u in "${UNITS[@]}"; do systemctl --user stop "$u" || rollback_failed "stop $u"; done
 	stopped || rollback_failed still-active
+	# Until the new files start to move in, a file still in place is the old one
+	# and a copy beside it is a move that was cut short. After that only the kept
+	# copy is the old one. Every copy needed must exist before anything moves.
+	for path in "${DESTS[@]/#/bin/}" ${GJC:+"gjc/$PIN"}; do
+		if [[ $path == gjc/* ]]; then
+			((HAD_GJC)) || continue
+			((GJC_INSTALLING)) || [[ ! -e $STATE/$path ]] || continue
+		else
+			((INSTALLING)) || [[ ! -e $BIN/${path#bin/} ]] || continue
+		fi
+		[[ -e $B/$path ]] || { MISSING=$B/$path; rollback_failed "missing-backup $MISSING"; }
+	done
 	for entry in "${DESTS[@]}"; do
-		# Before the install a binary still in place is the old one; a copy beside
-		# it is a move that was cut short.
-		if [[ -e $B/bin/$entry ]] && { ((INSTALLING)) || [[ ! -e $BIN/$entry ]]; }; then
+		if ((INSTALLING)) || [[ ! -e $BIN/$entry ]]; then
 			mv -f "$B/bin/$entry" "$BIN/$entry" || rollback_failed "restore-bin $entry"
-		elif [[ ! -e $BIN/$entry ]]; then
-			rollback_failed "missing-bin $entry"
 		fi
 	done
 	if [[ -n $GJC ]]; then
-		# With the old prefix in the backup, or none before, a live one is the
-		# new one: park it, never delete it.
-		if [[ -e $STATE/gjc/$PIN ]] && { ((!HAD_GJC)) || [[ -e $B/gjc/$PIN ]]; }; then
+		# Park the new prefix, never delete it.
+		if ((GJC_INSTALLING)) && [[ -e $STATE/gjc/$PIN ]]; then
 			mv "$STATE/gjc/$PIN" "$B/gjc/failed-$PIN-$STAMP" || rollback_failed move-failed-gjc
 		fi
-		if [[ -e $B/gjc/$PIN ]]; then
+		if ((HAD_GJC)) && [[ ! -e $STATE/gjc/$PIN ]]; then
 			mv "$B/gjc/$PIN" "$STATE/gjc/$PIN" || rollback_failed "restore-gjc $PIN"
-		elif ((HAD_GJC)) && [[ ! -e $STATE/gjc/$PIN ]]; then
-			rollback_failed "missing-gjc $PIN"
 		fi
 		if [[ $CURRENT == "-" ]]; then
 			[[ -L $STATE/gjc/current ]] && { rm -f "$STATE/gjc/current" || rollback_failed remove-current; }
@@ -396,7 +402,12 @@ if [[ -n $GJC ]]; then
 	# pin, and a symlink with a recordable target (or nothing) at current.
 	[[ -d $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN || ! -e $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN ]] ||
 		refuse "gjc-not-directory $STATE/gjc/$PIN"
-	[[ -d $STATE/gjc/$PIN ]] && HAD_GJC=1
+	if [[ -d $STATE/gjc/$PIN ]]; then
+		HAD_GJC=1
+		# Across filesystems mv copies and then deletes, so a cut would leave two half prefixes.
+		[[ $(stat -c %d "$STATE/gjc/$PIN") == "$(stat -c %d "$STATE/backups" 2>/dev/null || stat -c %d "$STATE")" ]] ||
+			refuse "gjc-other-filesystem $STATE/gjc/$PIN is not on the filesystem of $STATE/backups"
+	fi
 	if [[ -L $STATE/gjc/current ]]; then
 		# Capture the exact target (a trailing x keeps trailing newlines) and allow
 		# only plain names, so it never reads as absence ("-").
@@ -474,6 +485,7 @@ if [[ -n $GJC ]]; then
 		mv "$STATE/gjc/$PIN" "$B/gjc/$PIN" || fail "keep-gjc $PIN"
 	fi
 	mkdir -p "$STATE/gjc" || fail gjc-home
+	GJC_INSTALLING=1
 	mv "$GJC" "$STATE/gjc/$PIN" || fail "install-gjc $PIN"
 	if [[ $CURRENT != "$PIN" ]]; then
 		ln -sfn "$PIN" "$STATE/gjc/.current.swap" && mv -T "$STATE/gjc/.current.swap" "$STATE/gjc/current" ||

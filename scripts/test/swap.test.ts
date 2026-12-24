@@ -619,6 +619,49 @@ describe("swap.sh", () => {
 		expectOldStack(h, swap(h, ["--gjc", h.stage]));
 	});
 
+	test("a half-written backup copy never replaces the prefix it was copied from", () => {
+		const h = makeHome();
+		h.env.MV_HOOK_SOURCE = join(h.state, "gjc", "0.23.3");
+		h.env.MV_HOOK = 'mkdir "$2"; printf partial >"$2/marker"; kill -TERM "$PPID"; exit 1';
+		expectOldStack(h, swap(h, ["--gjc", h.stage]));
+	});
+
+	test("an old prefix on another filesystem than the backups is refused before any stop", () => {
+		const h = makeHome();
+		const far = mkdtempSync("/dev/shm/swap-test-");
+		try {
+			expect(statSync(far).dev).not.toBe(statSync(h.state).dev);
+			Bun.spawnSync(["mv", join(h.state, "gjc"), join(far, "gjc")]);
+			symlinkSync(join(far, "gjc"), join(h.state, "gjc"));
+			const units = readFileSync(h.units, "utf8");
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(2);
+			expect(output(result)).toContain(`RESULT REFUSED reason=gjc-other-filesystem ${h.state}/gjc/0.23.3`);
+			expect(readFileSync(h.units, "utf8")).toBe(units);
+			expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+		} finally {
+			rmSync(far, { recursive: true, force: true });
+		}
+	});
+
+	for (const missing of ["bin/gajaeway-admin", "gjc/0.23.3"]) {
+		test(`a rollback without the old copy of ${missing} moves nothing and names it`, () => {
+			const h = makeHome({ releaseReady: "false" });
+			h.env.SYSTEMCTL_HOOK_AT = "start gajaeway-gateway";
+			h.env.SYSTEMCTL_HOOK = `rm -rf "$SWAP_STATE"/backups/swap-*/${missing}`;
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(3);
+			const text = output(result);
+			const path = join(backupDir(h), missing);
+			expect(text).toContain(`RESULT ROLLBACK_FAILED stage=missing-backup ${path}`);
+			expect(text).toContain(`manual: ${path} is missing; find that old copy before the next steps`);
+			expect(text).not.toContain("ROLLED_BACK");
+			expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("new-discord\n");
+			expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("new-gjc\n");
+			expect(readFileSync(h.units, "utf8")).not.toContain("active");
+		});
+	}
+
 	test("an interrupted swap whose rollback fails prints the recovery steps", () => {
 		const h = makeHome({ binReady: "false" });
 		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway-admin");
