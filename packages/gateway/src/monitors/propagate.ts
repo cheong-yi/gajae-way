@@ -436,10 +436,16 @@ function resolvePublicationTarget(
 
 /**
  * A script monitor with publication none and a set reportTo has no channel to
- * follow, so that reportTo was stored explicitly. Its stdout is the report.
+ * follow, so that reportTo was stored explicitly. Its stdout is the report,
+ * unless an instruction asks an authoring session to work on that output.
  */
 function isDirectScriptReport(monitor: MonitorRecord): boolean {
-	return monitor.trigger.kind === "script" && monitor.publication?.kind === "none" && monitor.reportTo != null;
+	return (
+		monitor.trigger.kind === "script" &&
+		monitor.publication?.kind === "none" &&
+		monitor.reportTo != null &&
+		!monitor.instruction
+	);
 }
 
 function scriptStdout(payloadJson: string): string | undefined {

@@ -849,6 +849,51 @@ test("a script monitor with publication none and explicit reportTo delivers stdo
 	}
 });
 
+test("a script monitor with an instruction authors its report even with publication none and an explicit reportTo", async () => {
+	const { home, database } = await openTestStore();
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "instructed-watch",
+			trigger: { kind: "script", command: ["script.py"], intervalMs: 60_000 },
+			eventTypes: ["pr.changed"],
+			burstPolicy: "serialize",
+			reportTo: target,
+			publication: { kind: "none" },
+			instruction: "Read the failed job log and name the failing test.",
+		});
+		const prompts: string[] = [];
+		const note = "Job 91 failed in parser.test.ts: empty input returned null.";
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "author-session" }),
+				respond: async (_sessionId, text) => {
+					prompts.push(text);
+					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note })));
+				},
+			}),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		const line = "PR https://github.com/o/r/pull/7 changed. Head abc. Failed checks: ci.";
+		const eventId = await propagator.submitAwaitable(monitor.monitorId, "pr.changed", { stdout: line });
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("Read the failed job log and name the failing test.");
+		const report = database.inbox.pendingOldest(originKey(target));
+		expect(report?.message_id).toBe(`monitor-report:${eventId}`);
+		expect(report?.body.endsWith(note)).toBe(true);
+		expect(database.outbox.rows()).toHaveLength(0);
+	} finally {
+		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("a failed script reaches its explicit reportTo as a failure without its partial output", async () => {
 	const { home, database } = await openTestStore();
 	let propagator: MonitorPropagator | undefined;
