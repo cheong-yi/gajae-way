@@ -152,9 +152,13 @@ export class MonitorRuntime {
 		this.#activeAbort = controller;
 		const { signal } = controller;
 		try {
-			const monitors = this.#registry.list().filter((monitor) => monitor.enabled);
-			await this.#stopChanged(monitors);
+			const listed = this.#registry.list().filter((monitor) => monitor.enabled);
+			await this.#stopChanged(listed);
 			if (signal.aborted) return;
+			// The stop can wait for a running poll, and a monitor can change or go meanwhile.
+			const monitors = listed
+				.flatMap(({ monitorId }) => this.#registry.get(monitorId) ?? [])
+				.filter((monitor) => monitor.enabled);
 			const notStartable = this.#registry.notStartable();
 			const notStartableIds = new Set(notStartable.map((record) => record.monitorId));
 			const webhooks = monitors.filter((monitor) => monitor.trigger.kind === "webhook");
@@ -206,7 +210,8 @@ export class MonitorRuntime {
 						(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300),
 					);
 					console.error(`monitor_invalid id=${monitor.monitorId} kind=${monitor.trigger.kind} reason=${reason}`);
-					if (monitor.trigger.kind === "script")
+					const current = this.#registry.get(monitor.monitorId);
+					if (monitor.trigger.kind === "script" && current && triggerKey(current) === triggerKey(monitor))
 						this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
 				}
 			}
