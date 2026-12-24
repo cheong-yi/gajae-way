@@ -1024,6 +1024,36 @@ test("a pane created after its task was abandoned is recorded closed, with no no
 	}
 }, 30_000);
 
+test("a task abandoned before its pane is requested opens no Discord thread", async () => {
+	let opens = 0;
+	const g = await paneGateway(async (reply) => {
+		opens++;
+		return await reply();
+	});
+	const write = g.db.core.metaSet.bind(g.db.core);
+	const claim = spyOn(g.db.core, "metaSet").mockImplementation((key, value) => {
+		write(key, value);
+		// The claim is committed when this runs, and the gateway is still reading the repository name.
+		if (key.includes("pane") && value.includes('"state":"requested"'))
+			queueMicrotask(() =>
+				g.db.transaction((tx) =>
+					g.db.work.firstmate.recordAbandonment(tx, "pane", "no_outcome", new Date().toISOString()),
+				),
+			);
+	});
+	try {
+		expect(await g.open()).toMatchObject({
+			started: false,
+			reason: expect.stringMatching(/^pane_task_ended;/),
+		});
+		expect(g.db.work.firstmate.abandoned("pane")).toBe(true);
+		expect(opens).toBe(0);
+	} finally {
+		claim.mockRestore();
+		await g.cleanup();
+	}
+}, 30_000);
+
 test("a crash before the close commits restarts with an answering pane; after it, with a closed one", async () => {
 	const g = await paneGateway((reply) => reply());
 	try {
