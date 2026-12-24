@@ -104,6 +104,12 @@ export function paneOriginRecorded(store: Store, origin: OriginRef): boolean {
 	});
 }
 
+/** A closed pane, or a recorded one with damaged provenance, has no persona to answer a chat message. */
+export function paneUnavailable(store: Store, origin: OriginRef): boolean {
+	if (origin.kind !== "thread") return false;
+	return paneClosed(store, origin) || (paneOriginRecorded(store, origin) && !readChildPane(store, origin));
+}
+
 /** A damaged index is evidence of an unavailable pane, never authority to fall back. */
 export function paneDeliveryGuard(store: Store, origin: OriginRef): true | undefined {
 	if (origin.kind !== "thread") return undefined;

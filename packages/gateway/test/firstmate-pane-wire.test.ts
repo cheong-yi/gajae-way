@@ -855,7 +855,7 @@ async function paneGateway(
 				reportTo: paneChild,
 			}).monitorId,
 		watched: (monitorId: string) => new MonitorRegistry(db).get(monitorId) !== undefined,
-		/** The pane starts its worker, the worker settles and the pane consumes the report. */
+		/** The pane starts its worker, the worker settles, and the pane and FirstMate consume its report. */
 		settledWorker: async () => {
 			const kickoff = "firstmate-pane-kickoff:pane";
 			await until(() => db.inbox.messageDisposition(childKey, kickoff)?.message.turn_state === "done");
@@ -868,9 +868,23 @@ async function paneGateway(
 			if (!started.started) throw new Error("unexpected hold");
 			port.complete(started.opRef, "local result");
 			await until(() => Boolean(db.work.workAttemptGet(started.opRef)?.settledAt));
-			await until(() => db.inbox.reportConsumed(childKey, db.work.workAttemptGet(started.opRef)!.reportId));
+			const { reportId } = db.work.workAttemptGet(started.opRef)!;
+			await until(() => db.inbox.reportConsumed(childKey, reportId));
+			// FirstMate's own copy must not absorb the next message to its thread as a steer.
+			await until(() => db.inbox.reportConsumed(originKey(assignment.thread), `${reportId}:firstmate`));
 			return started;
 		},
+		/** Texts delivered to a conversation, in order. */
+		texts: (key: string): string[] =>
+			db.outbox
+				.rows()
+				.filter((row) => row.origin_key === key)
+				.map((row) => JSON.parse(row.payload_json).text),
+		preflight: () =>
+			client!.request<{ engaged: boolean }>("chat.preflight", {
+				origin: paneChild,
+				engagement: { mentioned: true, group: true, authorId: "owner" },
+			}),
 		/** The exact approval of a settled attempt, and the release that names its receipt. */
 		closeout: async (opRef: string) => {
 			const observed = await client!.workInspect({ name: "pane", taskId: assignment.taskId, opRef });
@@ -1135,6 +1149,142 @@ test("a local caller without a session token keeps its own authority over FirstM
 		expect(await g.request<unknown>("work.retire", release(approved.approval.approvalId))).toMatchObject({
 			retired: true,
 		});
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+/** Answers a FirstMate turn whose prompt holds `SAY <key>` with the scripted reply. */
+const scriptedReplies =
+	(replies: Record<string, string>) =>
+	(input: SessionSendInput, port: ScriptedSessionPort): boolean => {
+		const reply = Object.entries(replies).find(([key]) => input.text.includes(`SAY ${key}`))?.[1];
+		if (reply === undefined) return false;
+		port.complete(input.opRef, reply);
+		return true;
+	};
+
+test("a released pane takes no post, edit, preflight or replayed start", async () => {
+	const paneKey = originKey(paneChild);
+	let opens = 0;
+	const g = await paneGateway(
+		(reply) => {
+			opens++;
+			return reply();
+		},
+		scriptedReplies({
+			"open post": `[POST:${paneKey}] posted while open`,
+			"open reply": `[REPLY:${paneKey}] replied while open`,
+			"closed post": `[POST:${paneKey}] posted after close`,
+			"closed reply": `[REPLY:${paneKey}] replied after close`,
+		}),
+	);
+	try {
+		await g.open();
+		const worker = await g.settledWorker();
+		const firstmate = originKey(g.assignment.thread);
+		await g.firstmateSession("open-1", "SAY open post");
+		await g.firstmateSession("open-2", "SAY open reply");
+		expect(g.texts(paneKey)).toContain("posted while open");
+		expect(g.texts(paneKey)).toContain("replied while open");
+		expect(g.texts(firstmate)).not.toContain("replied while open");
+		expect((await g.chat("before-close")).engaged).toBe(true);
+		await until(() => g.answered("before-close"));
+		expect((await g.preflight()).engaged).toBe(true);
+		const { approval, release } = await g.closeout(worker.opRef);
+		const approved = await g.request<WorkApproveResult>("work.approve", approval);
+		if (!approved.recorded) throw new Error(approved.reason);
+		expect(await g.request<unknown>("work.retire", release(approved.approval.approvalId))).toMatchObject({
+			retired: true,
+		});
+		const delivered = g.texts(paneKey);
+		// The words stay with the persona that wrote them, as for every other refused target.
+		await g.firstmateSession("closed-1", "SAY closed post");
+		await g.firstmateSession("closed-2", "SAY closed reply");
+		expect(g.texts(paneKey)).toEqual(delivered);
+		expect(g.texts(firstmate)).toContain("posted after close");
+		expect(g.texts(firstmate)).toContain("replied after close");
+		expect((await g.preflight()).engaged).toBe(false);
+		expect((await g.edit("before-close")).engaged).toBe(false);
+		expect(g.db.inbox.pendingOldest(paneKey)).toBeUndefined();
+		// The same assignment again names the ended task, not an open pane or a missing lane.
+		const replay = await g.open();
+		expect(replay).toMatchObject({ started: false, held: true, state: "pane_unavailable" });
+		expect((replay as { reason: string }).reason).toBe("pane_closed; the task already ended");
+		expect(opens).toBe(1);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a post held mid-turn stays with FirstMate when its pane closes before the turn ends", async () => {
+	const paneKey = originKey(paneChild);
+	let turn: SessionSendInput | undefined;
+	const g = await paneGateway(
+		(reply) => reply(),
+		(input, port) => {
+			if (!input.text.includes("SAY held")) return false;
+			turn = input;
+			port.emitTool(input.sessionId);
+			port.emitAssistant(input.sessionId, `[POST:${paneKey}] held for the pane`, "held-mid", input.opRef);
+			return true;
+		},
+	);
+	try {
+		await g.open();
+		await g.settledWorker();
+		const answered = g.firstmateSession("held", "SAY held");
+		await until(() => turn !== undefined && g.db.core.metaGet(`held-posts:${turn.opRef}`) !== undefined);
+		expect(await g.abandon()).toEqual({ abandoned: true, name: "pane" });
+		g.port.complete(turn!.opRef, "Done.");
+		await answered;
+		expect(g.texts(paneKey)).not.toContain("held for the pane");
+		expect(g.texts(originKey(g.assignment.thread))).toEqual(["Done.", "held for the pane"]);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a post to the pane survives the language rewrite of the reply that carried it", async () => {
+	const paneKey = originKey(paneChild);
+	let rejected = 0;
+	const g = await paneGateway(
+		(reply) => reply(),
+		(input, port) => {
+			if (!input.text.includes("SAY rewrite")) return false;
+			if (rejected++ > 0) port.complete(input.opRef, "Done.");
+			else {
+				// Only the terminal answer carries the post: no mid-turn frame held a copy of it.
+				const answer = `修正内容と判定結果の独立確認も始めました。\n[POST:${paneKey}] Check the parser`;
+				port.seedOperation(input.opRef, input.sessionId, "terminal_ok", answer);
+				port.emitTurnEnd(input.sessionId, input.opRef, "agent_end");
+			}
+			return true;
+		},
+	);
+	try {
+		await g.open();
+		await g.settledWorker();
+		await g.firstmateSession("rewrite", "SAY rewrite please, in English");
+		expect(rejected).toBe(2);
+		expect(g.texts(originKey(g.assignment.thread))).toEqual(["Done."]);
+		expect(g.texts(paneKey).filter((text) => text === "Check the parser")).toHaveLength(1);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a pane whose provenance is damaged takes no edit or preflight, like chat.send", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		expect((await g.chat("before-damage")).engaged).toBe(true);
+		await until(() => g.answered("before-damage"));
+		g.db.core.metaSet(`firstmate-pane/child/${g.childKey}`, "{}");
+		expect((await g.chat("after-damage")).engaged).toBe(false);
+		expect((await g.edit("before-damage")).engaged).toBe(false);
+		expect((await g.preflight()).engaged).toBe(false);
+		expect(g.db.inbox.pendingOldest(g.childKey)).toBeUndefined();
 	} finally {
 		await g.cleanup();
 	}

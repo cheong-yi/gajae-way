@@ -120,10 +120,10 @@ import { commandCompletionCheck } from "../orchestrator/completion-check";
 import {
 	lanePaneRecorded,
 	type PaneClose,
-	paneClosed,
 	paneDeliveryGuard,
 	paneKeyClosed,
 	paneOriginRecorded,
+	paneUnavailable,
 	readChildPane,
 	readLanePane,
 	saveChildPane,
@@ -2675,7 +2675,7 @@ async function handleRequest(
 									held: true as const,
 									jobId: laneJobIdentity(params.firstmate.name).jobId,
 									state: "pane_unavailable",
-									reason: `${pane.reason}; the assignment is recorded and no lane exists`,
+									reason: `${pane.reason}; ${pane.reason === "pane_closed" ? "the task already ended" : "the assignment is recorded and no lane exists"}`,
 								},
 					});
 					return;
@@ -3828,6 +3828,7 @@ async function handleRequest(
 			const key = originKey(origin);
 			const { engagementDecision } = chatEngagement(origin, params?.engagement, connection, options, runtime);
 			const engaged =
+				!paneUnavailable(options.database, origin) &&
 				engagementDecision.engaged &&
 				(!engagementDecision.botAudienceAdmission ||
 					runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config)).admit);
@@ -4067,6 +4068,7 @@ async function openFirstmatePane(
 	}
 	// Only a confirmed pane (thread plus kickoff) is reusable; a recorded-but-unconfirmed one is a hold.
 	if (lanePaneRecorded(store, assignment.name)) {
+		if (taskEnded(store, assignment.name)) return { opened: false, reason: "pane_closed" };
 		const recorded = readLanePane(store, assignment.name);
 		return intentState === "opened" && recorded
 			? { opened: true, paneOriginKey: originKey(recorded.childOrigin) }
@@ -4256,21 +4258,7 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
-	if (origin.kind === "thread" && paneClosed(options.database, origin)) {
-		connection.write({
-			v: PROFILE_VERSION,
-			type: "response",
-			id: request.id,
-			result: { turnId: null, engaged: false },
-		});
-		return;
-	}
-	// A recorded pane with damaged provenance has no owner to answer for it: fail closed.
-	if (
-		origin.kind === "thread" &&
-		paneOriginRecorded(options.database, origin) &&
-		!readChildPane(options.database, origin)
-	) {
+	if (paneUnavailable(options.database, origin)) {
 		connection.write({
 			v: PROFILE_VERSION,
 			type: "response",
@@ -4980,7 +4968,7 @@ async function editChat(
 		origin = legacy;
 		key = originKey(legacy);
 	}
-	if (paneKeyClosed(options.database, key)) {
+	if (paneUnavailable(options.database, origin)) {
 		declined();
 		return;
 	}
@@ -6147,7 +6135,7 @@ async function createInboundTurnLifecycle(
 			if (!post && replyTarget) {
 				// [REPLY:<channel>] is a post; as a message id it would land here while
 				// the persona believes it spoke in that channel.
-				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
+				const conversation = replyTargetConversation(replyTarget, origin, runtime.config, options.database);
 				if (conversation) {
 					if (conversation.ok) post = { origin: conversation.target, key: conversation.key };
 					else refused(replyTarget, conversation.reason);
@@ -6387,6 +6375,13 @@ async function createInboundTurnLifecycle(
 			if (terminalPosts.has(postKey)) continue;
 			if (languageBlockedPost(held.body, held.post)) {
 				if (!deliverBlockedPostNotice(true)) blockedHeldPostNoticeAdmitted = false;
+				continue;
+			}
+			// The pane closed while this turn held the post: like any refused target, the words stay here.
+			if (paneKeyClosed(options.database, held.post.key)) {
+				console.error(`gateway post target refused origin=${key} target=${held.post.key} reason=pane_closed`);
+				heldLocal.set(`\n${held.body}`, { body: held.body });
+				writeHeldLocal();
 				continue;
 			}
 			postElsewhere(
@@ -6901,7 +6896,7 @@ async function createInboundTurnLifecycle(
 				if (!match) continue;
 				const body = postText.slice(match[0].length).trim();
 				if (!body) continue;
-				const resolved = resolvePostTarget(match[1] ?? "", origin, runtime.config);
+				const resolved = resolvePostTarget(match[1] ?? "", origin, runtime.config, options.database);
 				if (!resolved.ok) continue;
 				const entryKey = `${resolved.key}\n${body}`;
 				if (!rejectedPosts.has(entryKey))
@@ -7407,6 +7402,7 @@ export type PostTargetResolution =
 				| "current_conversation"
 				| "other_platform"
 				| "not_a_channel"
+				| "pane_closed"
 				| "unconfigured_channel";
 	  };
 
@@ -7460,8 +7456,10 @@ function resolveSpelledPost(
 		return { ok: false, reason: "other_platform" };
 	if (target.kind !== "channel") {
 		const pane = target.kind === "thread" && store ? readChildPane(store, target) : undefined;
-		if (pane?.personaOriginKey === originKey(origin)) return { ok: true, target: pane.childOrigin, key };
-		return { ok: false, reason: "not_a_channel" };
+		if (!store || pane?.personaOriginKey !== originKey(origin)) return { ok: false, reason: "not_a_channel" };
+		return paneKeyClosed(store, key)
+			? { ok: false, reason: "pane_closed" }
+			: { ok: true, target: pane.childOrigin, key };
 	}
 	if (!resolveChannelPolicy(target, config)) return { ok: false, reason: "unconfigured_channel" };
 	return { ok: true, target, key };
@@ -7496,10 +7494,11 @@ export function replyTargetConversation(
 	raw: string,
 	origin: OriginRef,
 	config: GatewayConfig,
+	store?: Store,
 ): PostTargetResolution | undefined {
 	const spelled = spelledConversation(raw, origin, config);
 	if (!spelled) return undefined;
-	const resolved = resolveSpelledPost(spelled.target, origin, config);
+	const resolved = resolveSpelledPost(spelled.target, origin, config, store);
 	if (spelled.bare && !resolved.ok && resolved.reason !== "current_conversation") return undefined;
 	return resolved;
 }
