@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
 import { access, mkdir, readFile, readlink, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -17,7 +16,7 @@ import {
 import { type CycleGateObservation, ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 
-import { flipGjcPin, pendingGjcReplacement } from "./gjc-install";
+import { flipGjcPin, pointGjcCurrent } from "./gjc-install";
 import {
 	adapterConfigPath,
 	BROKER_UNIT,
@@ -1252,53 +1251,24 @@ async function runRestartStackWithLease(
 
 	if (pinnedGjcVersion !== undefined) {
 		const layout = homeLayout(options.home);
-		let currentVersion: string | undefined;
 		try {
 			const currentLink = await readlink(layout.gjcCurrent);
 			if (typeof currentLink === "string" && currentLink.includes("/") === false) {
-				currentVersion = currentLink;
 				previousPinVersion = currentLink;
 			}
 		} catch {
 			// If we can't read the current link, we can't restore it
 		}
 
-		// Flip when the pinned version differs from current, or when an install staged a
-		// replacement for the version current already runs.
-		if (
-			pinnedGjcVersion !== currentVersion ||
-			(await pendingGjcReplacement(options.home, pinnedGjcVersion)) !== undefined
-		) {
-			const versionDir = join(layout.gjcPrefix, pinnedGjcVersion);
-			let versionExists = false;
-			try {
-				await access(versionDir, constants.F_OK);
-				versionExists = true;
-			} catch {
-				// Version not installed
-			}
-
-			if (!versionExists) {
-				receipt.state = "failed";
-				receipt.finishedAt = new Date(now()).toISOString();
-				receipt.detail = `pinned gjc version ${pinnedGjcVersion} is not installed (current: ${currentVersion ?? "unknown"})`;
-				for (const step of receipt.steps) step.result = "skipped";
-				await writeReceipt(options.home, receipt);
-				return receipt;
-			}
-
-			try {
-				await flipGjcPin({ home: options.home, version: pinnedGjcVersion });
-				// Replacing the same version leaves no earlier pin to restore.
-				if (pinnedGjcVersion !== currentVersion) pinFlippedVersion = pinnedGjcVersion;
-			} catch (error) {
-				receipt.state = "failed";
-				receipt.finishedAt = new Date(now()).toISOString();
-				receipt.detail = `gjc pin flip failed before broker restart: ${error instanceof Error ? error.message : String(error)}`;
-				for (const step of receipt.steps) step.result = "skipped";
-				await writeReceipt(options.home, receipt);
-				return receipt;
-			}
+		try {
+			if (await flipGjcPin({ home: options.home, version: pinnedGjcVersion })) pinFlippedVersion = pinnedGjcVersion;
+		} catch (error) {
+			receipt.state = "failed";
+			receipt.finishedAt = new Date(now()).toISOString();
+			receipt.detail = `gjc pin flip failed before broker restart: ${error instanceof Error ? error.message : String(error)}`;
+			for (const step of receipt.steps) step.result = "skipped";
+			await writeReceipt(options.home, receipt);
+			return receipt;
 		}
 	}
 
@@ -1610,7 +1580,7 @@ async function runRestartStackWithLease(
 				!brokerStepStartedNewBroker
 			) {
 				try {
-					await flipGjcPin({ home: options.home, version: previousPinVersion });
+					await pointGjcCurrent(options.home, previousPinVersion);
 					if (step.detail !== undefined) {
 						step.detail = `${step.detail}; gjc pin restored to ${previousPinVersion}`;
 					}
