@@ -7401,6 +7401,44 @@ test("a monitor report delivered to the pane authorizes one correction, and only
 	expect(f.owner.corrections("monitor", f.assignment.taskId)).toBe(1);
 });
 
+test("a monitor correction spends its slot when its monitor moves or goes while the start waits", async () => {
+	for (const waits of ["for the lane", "for the session"] as const)
+		for (const change of ["retarget", "remove"] as const) {
+			const wired = monitorReportWiring();
+			const f = await firstmateFixture(wired.options);
+			const registry = wired.attach(f.db);
+			const original = await startWorker(f);
+			if (!original.started) throw new Error("unexpected hold");
+			await settleFirstmateSetup(f, original.opRef);
+			addMonitorReport(f, registry, workerParent(f.assignment), "evt-moved");
+			const monitorId = registry.list()[0]!.monitorId;
+			const gate = Promise.withResolvers<void>();
+			const reached = Promise.withResolvers<void>();
+			const resume = f.port.resume.bind(f.port);
+			let holding: Promise<unknown> | undefined;
+			if (waits === "for the lane") {
+				holding = f.port.runExclusive(workSessionKey(f.assignment.name), () => gate.promise);
+				reached.resolve();
+			} else
+				f.port.resume = async (input) => {
+					reached.resolve();
+					await gate.promise;
+					return resume(input);
+				};
+			const correcting = f.manager.startFirstmateCorrection(
+				{ ...correctionInput(f, original.opRef), messageId: "monitor-report:evt-moved" },
+				paneSessionId(f),
+			);
+			await reached.promise;
+			if (change === "remove") registry.remove(monitorId);
+			else registry.update({ monitorId, reportTo: f.assignment.thread });
+			gate.resolve();
+			await holding;
+			expect(await correcting).toMatchObject({ started: true });
+			expect(f.owner.corrections("monitor", f.assignment.taskId)).toBe(1);
+		}
+});
+
 test("monitor-report corrections stop at their own bound of five", async () => {
 	const wired = monitorReportWiring();
 	const f = await firstmateFixture(wired.options);

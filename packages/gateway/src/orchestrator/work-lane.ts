@@ -3058,12 +3058,18 @@ export class WorkLaneManager {
 	}
 	#isMonitorCorrection(assignment: FirstmateAssignment, messageId: string): boolean {
 		const pane = readLanePane(this.#db, assignment.name);
-		return pane !== undefined && this.#monitorReportDelivered(originKey(pane.childOrigin), messageId);
+		return pane !== undefined && this.#monitorReportRecorded(originKey(pane.childOrigin), messageId);
+	}
+	/** The pane's inbox holds this monitor report. A later monitor change does not alter that. */
+	#monitorReportRecorded(pane: string, messageId: string): boolean {
+		return (
+			messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX) &&
+			this.#db.inbox.messageDisposition(pane, messageId)?.message.source === "lane_report"
+		);
 	}
 	/** The pane received this monitor report from a monitor whose `reportTo` is the pane. */
 	#monitorReportDelivered(pane: string, messageId: string): boolean {
-		if (!messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX)) return false;
-		if (this.#db.inbox.messageDisposition(pane, messageId)?.message.source !== "lane_report") return false;
+		if (!this.#monitorReportRecorded(pane, messageId)) return false;
 		const event = this.#db.monitors.eventGet(messageId.slice(MONITOR_REPORT_MESSAGE_ID_PREFIX.length));
 		return event !== undefined && this.#options.monitorReportTo?.(event.monitor_id) === pane;
 	}
