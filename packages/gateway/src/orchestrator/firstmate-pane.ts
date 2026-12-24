@@ -88,12 +88,7 @@ export function paneClosed(store: Store, origin: OriginRef): boolean {
 /** A pane is closed exactly when its task ended, so no separate mark can disagree with the task. */
 export function paneKeyClosed(store: Store, key: string): boolean {
 	const pane = parsePane(store.core.metaGet(CHILD_PREFIX + key));
-	return pane !== undefined && taskEnded(store, pane.laneName);
-}
-
-/** The task was abandoned or its release completed. */
-export function taskEnded(store: Store, name: string): boolean {
-	return store.work.firstmate.abandoned(name) || store.work.firstmate.released(name);
+	return pane !== undefined && store.work.firstmate.settled(pane.laneName) !== undefined;
 }
 
 export function paneOriginRecorded(store: Store, origin: OriginRef): boolean {

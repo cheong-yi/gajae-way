@@ -245,17 +245,12 @@ export class LaneGovernor {
 		this.#heldLaneReporter = reporter;
 	}
 
-	/** An abandonment or preserving release settles the assignment; it no longer requires the owner's decision. */
-	#firstmateSettled(name: string): "abandoned" | "released" | undefined {
-		const firstmate = this.#database.work.firstmate;
-		if (firstmate.released(name)) return "released";
-		if (firstmate.abandoned(name)) return "abandoned";
-		return undefined;
-	}
-
 	#mapped(name: string): boolean {
 		try {
-			return this.#database.work.firstmate.assignment(name) !== undefined && this.#firstmateSettled(name) === undefined;
+			return (
+				this.#database.work.firstmate.assignment(name) !== undefined &&
+				this.#database.work.firstmate.settled(name) === undefined
+			);
 		} catch {
 			// Corrupt attribution is not permission to use a destructive bypass.
 			return true;
@@ -404,7 +399,7 @@ export class LaneGovernor {
 				return { retired: false, sessionKey, reason: "lane is no longer bound since it was selected" };
 			if (!lane && decision) return this.#retireUnbound(name, decision);
 			if (!lane) {
-				const settled = this.#firstmateSettled(name);
+				const settled = this.#database.work.firstmate.settled(name);
 				return {
 					retired: false,
 					sessionKey,
@@ -1067,7 +1062,8 @@ export class LaneGovernor {
 		head: string | undefined,
 		tx: WriteTx,
 	): (() => void) | undefined {
-		const note = heldRetirementNote(reason, job.state, this.idleRetireMs);
+		const limit = reason === "operator_wait_expired" ? ` (${this.idleRetireMs}ms)` : "";
+		const note = `${heldRetirementCause(reason)}${limit}; the job was ${job.state}`;
 		let retired = retireHeldJob({ record: job, at, note });
 		const report = this.#heldLaneReporter?.(tx, name, retired, job.state, reason, at, head);
 		const undeliverable = typeof report === "object" ? report.undeliverable : undefined;
@@ -1466,12 +1462,6 @@ function positiveInteger(value: number | undefined, fallback: number, name: stri
 	if (value === undefined) return fallback;
 	if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
 	return value;
-}
-
-/** The operator-facing reason a parked lane's job ended, kept in one place for both callers. */
-function heldRetirementNote(reason: HeldLaneRetireReason, parkedState: string, idleRetireMs: number): string {
-	const limit = reason === "operator_wait_expired" ? ` (${idleRetireMs}ms)` : "";
-	return `${heldRetirementCause(reason)}${limit}; the job was ${parkedState}`;
 }
 
 /** What ended a parked lane's job, in the words its trail and its parent report both use. */

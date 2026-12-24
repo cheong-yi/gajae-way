@@ -125,6 +125,11 @@ export class FirstmateStore {
 		);
 	}
 
+	/** An abandonment or preserving release settles the task; it no longer requires the owner's decision. */
+	settled(name: string): "abandoned" | "released" | undefined {
+		return this.released(name) ? "released" : this.abandoned(name) ? "abandoned" : undefined;
+	}
+
 	approval(approvalId: string): FirstmateApproval | undefined {
 		const row = this.#db
 			.prepare("SELECT record_json FROM firstmate_approvals WHERE approval_id = ?")
@@ -246,14 +251,9 @@ export class FirstmateStore {
 	 * A closed lane (empty session binding) stays decidable. Closing rotates the epoch
 	 * (abandonment, release, a lost session), so the epoch cannot be required to match.
 	 */
-	allowClosedDecision(binding: FirstmateDecisionBinding): boolean {
-		const row = this.#bindings.getSessionRecord(`work/task/${binding.name}`);
-		return row !== undefined && !row.sessionId;
-	}
-
 	#assertLiveBinding(binding: FirstmateDecisionBinding): void {
-		if (this.allowClosedDecision(binding)) return;
 		const row = this.#bindings.getSessionRecord(`work/task/${binding.name}`);
+		if (row && !row.sessionId) return;
 		firstmateAssert(
 			row?.sessionId === binding.identity.sessionId && row.epoch === binding.identity.epoch,
 			"decision_binding_stale",
@@ -592,7 +592,9 @@ export class FirstmateStore {
 	recordAssignment(tx: WriteTx, assignment: FirstmateAssignment): void {
 		this.#core.assertActive(tx);
 		this.assertAssignment(assignment);
-		if (this.assignment(assignment.name)) return;
+		if (!this.assignment(assignment.name)) this.#insertAssignment(tx, assignment);
+	}
+	#insertAssignment(tx: WriteTx, assignment: FirstmateAssignment): void {
 		this.#db
 			.prepare(
 				"INSERT INTO firstmate_assignments (task_id, lane_name, owner_id, message_id, thread_key, worktree_path, git_dir, assignment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -918,25 +920,9 @@ export class FirstmateStore {
 			);
 			ordinal = record.attempts.length - 1;
 		}
-		// Inline, not recordAssignment: that repeats assertAssignment and its git subprocesses
+		// Not recordAssignment: that repeats assertAssignment and its git subprocesses
 		// while this transaction holds the write lock.
-		if (!assigned) {
-			this.#db
-				.prepare(
-					"INSERT INTO firstmate_assignments (task_id, lane_name, owner_id, message_id, thread_key, worktree_path, git_dir, assignment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-				)
-				.run(
-					tx,
-					assignment.taskId,
-					assignment.name,
-					assignment.ownerId,
-					assignment.messageId,
-					originKey(assignment.thread),
-					assignment.worktree.path,
-					assignment.worktree.gitDir,
-					assignmentJson(assignment),
-				);
-		}
+		if (!assigned) this.#insertAssignment(tx, assignment);
 		const attempt: FirstmateAttempt = {
 			opRef: runtime.opRef,
 			taskId: assignment.taskId,

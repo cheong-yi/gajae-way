@@ -127,7 +127,6 @@ import {
 	readChildPane,
 	readLanePane,
 	saveChildPane,
-	taskEnded,
 } from "../orchestrator/firstmate-pane";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { runGit } from "../orchestrator/git-command";
@@ -3990,7 +3989,7 @@ async function openFirstmatePane(
 	}
 	// Only a confirmed pane (thread plus kickoff) is reusable; a recorded-but-unconfirmed one is a hold.
 	if (lanePaneRecorded(store, assignment.name)) {
-		if (taskEnded(store, assignment.name)) return { opened: false, reason: "pane_closed" };
+		if (store.work.firstmate.settled(assignment.name)) return { opened: false, reason: "pane_closed" };
 		const recorded = readLanePane(store, assignment.name);
 		return intentState === "opened" && recorded
 			? { opened: true, paneOriginKey: originKey(recorded.childOrigin) }
@@ -4012,7 +4011,7 @@ async function openFirstmatePane(
 	if (!claimed) return { opened: false, reason: "pane_open_requested_not_retried" };
 	const repoSlug = await originRepoSlug(assignment.worktree.path);
 	const taskGone = (): PaneOpen | undefined => {
-		if (!taskEnded(store, assignment.name)) return undefined;
+		if (!store.work.firstmate.settled(assignment.name)) return undefined;
 		store.core.metaSet(intentKey, JSON.stringify({ requestId, taskId: assignment.taskId, state: "task_ended" }));
 		return { opened: false, reason: "pane_task_ended" };
 	};

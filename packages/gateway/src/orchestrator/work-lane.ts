@@ -312,6 +312,9 @@ function commonsSkip(reason: "script_missing" | "command_failed" | "timeout" | "
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+function hasExactKeys(value: unknown, keys: readonly string[]): boolean {
+	return isRecord(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
 function commonsDisplayValue(value: string): string {
 	return sanitizeDiagnostic(value).replace(/\s+/g, " ").trim();
 }
@@ -1950,13 +1953,13 @@ export class WorkLaneManager {
 	/** No recovery, admission, SQL writes, polling, settlement or session adoption. */
 	async inspectFirstmate(input: InternalWorkInspectParams): Promise<FirstmateInspection> {
 		let receipts: WorkInspectResult["receipts"] = { approval: null, release: null };
-		const receiptReasons: string[] = [];
+		const reasons: string[] = [];
 		const unavailable = (reason: string): FirstmateInspection => ({
 			identity: null,
 			lifecycle: null,
 			evidence: { completeness: "unavailable" },
 			execution: "not_evaluated",
-			reasons: [...receiptReasons, reason],
+			reasons: [...reasons, reason],
 			receipts,
 		});
 		const { name, taskId, opRef, native = false } = input;
@@ -1986,7 +1989,6 @@ export class WorkLaneManager {
 				sessionId: attribution.sessionId,
 				epoch: attribution.epoch,
 			};
-			const reasons = receiptReasons;
 			const release = owner.completedReleaseForSession(taskId, attribution.sessionId, attribution.epoch);
 			if (release) {
 				firstmateAssert(
@@ -2241,11 +2243,7 @@ export class WorkLaneManager {
 					if (!settled()) return "abandon requires a settled attempt";
 					// A preserving release that is already recorded owns this task; abandonment never overtakes it.
 					const current = owner.assignment(name);
-					if (
-						current &&
-						owner.attemptsForTask(current.taskId).some((attempt) => owner.releaseForAttempt(attempt.opRef))
-					)
-						return "release_pending";
+					if (current && owner.releaseRecorded(current.taskId)) return "release_pending";
 					// Native retire re-proves its own predicate. FirstMate's done hold and an unbound
 					// reservation have no native predicate; re-prove FirstMate's own under the lock.
 					if (nomination) {
@@ -2277,14 +2275,7 @@ export class WorkLaneManager {
 			});
 			return outcome.retired ? { abandoned: true, name } : held(outcome.reason);
 		} catch (error) {
-			const detail = error instanceof ProtocolError ? workBindErrorRecord(error.detail) : undefined;
-			return held(
-				String(
-					detail?.reason ??
-						detail?.reasonCode ??
-						(error instanceof BrokerAuthorityError ? "broker_authority_unavailable" : failureReason(error)),
-				),
-			);
+			return held(heldReason(error, failureReason(error)));
 		} finally {
 			await pane?.release();
 		}
@@ -2381,16 +2372,10 @@ export class WorkLaneManager {
 		try {
 			this.#live();
 			input = structuredClone(input);
-			const exact = (value: unknown, keys: readonly string[]) =>
-				value !== null &&
-				typeof value === "object" &&
-				!Array.isArray(value) &&
-				Object.keys(value).length === keys.length &&
-				keys.every((key) => Object.hasOwn(value, key));
-			firstmateAssert(exact(input, ["firstmate"]), "release_envelope_invalid");
+			firstmateAssert(hasExactKeys(input, ["firstmate"]), "release_envelope_invalid");
 			const request = input.firstmate;
 			firstmateAssert(
-				exact(request, [
+				hasExactKeys(request, [
 					"name",
 					"identity",
 					"ownerId",
@@ -2405,7 +2390,7 @@ export class WorkLaneManager {
 			);
 			firstmateAssert(!this.#db.work.firstmate.abandoned(request.name), "release_abandoned");
 			firstmateAssert(
-				exact(request.identity, ["taskId", "jobId", "opRef", "sessionId", "epoch", "ordinal"]),
+				hasExactKeys(request.identity, ["taskId", "jobId", "opRef", "sessionId", "epoch", "ordinal"]),
 				"release_identity_invalid",
 			);
 			firstmateAssert(
@@ -2538,11 +2523,7 @@ export class WorkLaneManager {
 					pane = await this.#closePane(request.name);
 					if (!pane) return PANE_BUSY;
 					check();
-					if (!previous)
-						this.#db.transaction((tx) => {
-							check();
-							owner.recordReleaseIntent(tx, intent);
-						});
+					if (!previous) this.#db.transaction((tx) => owner.recordReleaseIntent(tx, intent));
 					const recorded = owner.releaseForMessage(request.ownerId, request.messageId);
 					firstmateAssert(recorded && isDeepStrictEqual(recorded.request, request), "release_intent_missing");
 					intent = recorded;
@@ -2561,14 +2542,7 @@ export class WorkLaneManager {
 			firstmateAssert(release, "release_receipt_missing");
 			return { retired: true, release };
 		} catch (error) {
-			const detail = error instanceof ProtocolError ? workBindErrorRecord(error.detail) : undefined;
-			return held(
-				String(
-					detail?.reason ??
-						detail?.reasonCode ??
-						(error instanceof BrokerAuthorityError ? "broker_authority_unavailable" : "release_state_unavailable"),
-				),
-			);
+			return held(heldReason(error, "release_state_unavailable"));
 		} finally {
 			await pane?.release();
 		}
@@ -2718,30 +2692,22 @@ export class WorkLaneManager {
 		try {
 			this.#live();
 			input = structuredClone(input);
-			const fields = [
-				"name",
-				"identity",
-				"ownerId",
-				"messageId",
-				"thread",
-				"mandateId",
-				"scope",
-				"decision",
-				"evidence",
-			];
 			firstmateAssert(
-				input &&
-					typeof input === "object" &&
-					!Array.isArray(input) &&
-					Object.keys(input).length === fields.length &&
-					fields.every((key) => Object.hasOwn(input, key)),
+				hasExactKeys(input, [
+					"name",
+					"identity",
+					"ownerId",
+					"messageId",
+					"thread",
+					"mandateId",
+					"scope",
+					"decision",
+					"evidence",
+				]),
 				"approval_envelope_invalid",
 			);
-			const identityFields = ["taskId", "jobId", "opRef", "sessionId", "epoch", "ordinal"];
 			firstmateAssert(
-				input.identity &&
-					Object.keys(input.identity).length === identityFields.length &&
-					identityFields.every((key) => Object.hasOwn(input.identity, key)),
+				hasExactKeys(input.identity, ["taskId", "jobId", "opRef", "sessionId", "epoch", "ordinal"]),
 				"approval_identity_invalid",
 			);
 			const evidence = input.evidence;
@@ -2750,9 +2716,7 @@ export class WorkLaneManager {
 					? ["completeness", "reasons"]
 					: ["completeness", "text", "source", "provenance", "reasons"];
 			firstmateAssert(
-				evidence &&
-					Object.keys(evidence).length === evidenceFields.length &&
-					evidenceFields.every((key) => Object.hasOwn(evidence, key)) &&
+				hasExactKeys(evidence, evidenceFields) &&
 					(evidence.completeness === "unavailable"
 						? input.decision === "acknowledge_unavailable"
 						: input.decision === "accept_outcome" && (evidence.source === "retained" || evidence.source === "native")),
@@ -2827,16 +2791,7 @@ export class WorkLaneManager {
 				return { recorded: true, approval: recorded };
 			});
 		} catch (error) {
-			const detail = error instanceof ProtocolError ? workBindErrorRecord(error.detail) : undefined;
-			return {
-				recorded: false,
-				held: true,
-				reason: String(
-					detail?.reason ??
-						detail?.reasonCode ??
-						(error instanceof BrokerAuthorityError ? "broker_authority_unavailable" : "approval_state_unavailable"),
-				),
-			};
+			return { recorded: false, held: true, reason: heldReason(error, "approval_state_unavailable") };
 		}
 	}
 	/**
@@ -2846,9 +2801,8 @@ export class WorkLaneManager {
 	 */
 	async startFirstmate(assignment: FirstmateAssignment): Promise<WorkStartResult> {
 		this.#live();
-		assignment = structuredClone(assignment);
-		this.#assertFirstmateAdmission(assignment);
-		const admitted = assignment;
+		const admitted = structuredClone(assignment);
+		this.#assertFirstmateAdmission(admitted);
 		return this.#port.runExclusive(`work/firstmate/${admitted.worktree.path}`, async () => {
 			// An ordinary lane binds under `work/admission`, so its checkout is seen here or refused there.
 			await this.#port.runExclusive("work/admission", async () => {
@@ -2908,9 +2862,8 @@ export class WorkLaneManager {
 	}
 	/** A released or abandoned task takes no follow-up; refused before any session binds. */
 	#assertFollowUpOpen(name: string): void {
-		const owner = this.#db.work.firstmate;
-		const reason = owner.released(name) ? "task_released" : owner.abandoned(name) ? "task_abandoned" : undefined;
-		if (reason) firstmateAssert(false, reason);
+		const settled = this.#db.work.firstmate.settled(name);
+		firstmateAssert(!settled, `task_${settled}`);
 	}
 	/**
 	 * A caller bound to this task's pane must hold the owning FirstMate persona's recorded wake
@@ -2952,7 +2905,7 @@ export class WorkLaneManager {
 				assignment.thread.threadVisibility === input.thread.threadVisibility,
 			"correction_authority_mismatch",
 		);
-		const correctionCause = {
+		const cause = {
 			kind: "correction" as const,
 			priorOpRef: input.priorOpRef,
 			ownerId: input.ownerId,
@@ -2964,10 +2917,9 @@ export class WorkLaneManager {
 			input.messageId,
 			input.priorOpRef,
 			this.#firstmateCaller(caller),
-			() => owner.correction(assignment.taskId, correctionCause, input.text) !== undefined,
+			() => owner.correction(assignment.taskId, cause, input.text) !== undefined,
 		);
-		const evidence: FirstmatePrepare = { assignment, cause: correctionCause, text: input.text };
-		const cause = correctionCause;
+		const evidence: FirstmatePrepare = { assignment, cause, text: input.text };
 		this.#assertFollowUpOpen(assignment.name);
 		const sessionKey = workSessionKey(assignment.name);
 		const held = new Set(this.#heldSessionKeys.getStore());
@@ -3078,10 +3030,6 @@ export class WorkLaneManager {
 		const event = this.#db.monitors.eventGet(messageId.slice(MONITOR_REPORT_MESSAGE_ID_PREFIX.length));
 		return event !== undefined && this.#options.monitorReportTo?.(event.monitor_id) === pane;
 	}
-	/** The trailing attempts a session refused outright: they never reached it. */
-	#refusedTail(job: LaneJobRecord): readonly LaneJobRecord["attempts"][number][] {
-		return this.#db.work.firstmate.refusedTail(job.attempts);
-	}
 	/**
 	 * Spends the slot in the transaction that durably records the attempt, after its bind. A bind
 	 * or directive-read failure therefore spends nothing. A send the session then refuses outright
@@ -3123,7 +3071,7 @@ export class WorkLaneManager {
 		const job = this.#job(assignment.name);
 		// A correction the session refused outright never reached it, so it holds its ordinal but no
 		// lineage: the attempt it answers stays the predecessor, and no later correction is closed.
-		const refused = job === undefined ? [] : this.#refusedTail(job);
+		const refused = job === undefined ? [] : this.#db.work.firstmate.refusedTail(job.attempts);
 		const anchor = job === undefined ? -1 : job.attempts.length - refused.length - 1;
 		const tail = anchor < 0 ? undefined : job!.attempts[anchor];
 		const prior = this.#db.work.firstmate.attempt(cause.priorOpRef);
@@ -3407,7 +3355,7 @@ export class WorkLaneManager {
 			if (row.job_id === job?.jobId) continue;
 			// An abandoned or released lane no longer reserves its checkout.
 			const laneName = row.lane_key.replace(/^work-/, "");
-			if (this.#db.work.firstmate.abandoned(laneName) || this.#db.work.firstmate.released(laneName)) continue;
+			if (this.#db.work.firstmate.settled(laneName)) continue;
 			firstmateAssert(
 				realpathOfPossiblyMissing(row.worktree_path) !== assignment.worktree.path,
 				"worktree_already_owned",
@@ -3859,7 +3807,9 @@ export class WorkLaneManager {
 			// A correction held only by sends the session refused has nothing to reconcile: the
 			// predecessor it continues is settled, so the retry needs no operator resume.
 			const refused =
-				correction !== undefined && job.state === "awaiting_operator" && this.#refusedTail(job).length > 0;
+				correction !== undefined &&
+				job.state === "awaiting_operator" &&
+				this.#db.work.firstmate.refusedTail(job.attempts).length > 0;
 			// A queue entry retries its own failed-bind hold; it never acknowledges an unrelated operator hold.
 			const queueRetry =
 				job.state === "awaiting_operator" &&
@@ -3955,6 +3905,8 @@ export class WorkLaneManager {
 		// into, then whatever bind recorded there. A bind-wait retry continues only from it, and a
 		// refusal before send releases only it.
 		let correctionFresh: { sessionId: string; epoch: number } | undefined;
+		const releaseFresh = (fresh: { sessionId: string; epoch: number }) =>
+			this.#releaseFreshCorrectionSession(fresh, sessionKey, worktreePath, correction!.assignment.taskId);
 		let bindFailureCause: string | undefined;
 		try {
 			// Each try re-takes the admission lock and re-checks capacity, so a
@@ -4150,13 +4102,7 @@ export class WorkLaneManager {
 			});
 		} catch (error) {
 			// Nothing was prepared: a refusal after a fresh correction bind leaves that session unprompted.
-			if (correctionFresh)
-				await this.#releaseFreshCorrectionSession(
-					correctionFresh,
-					sessionKey,
-					worktreePath,
-					correction!.assignment.taskId,
-				);
+			if (correctionFresh) await releaseFresh(correctionFresh);
 			if (bindAttemptStarted)
 				this.#holdFailedBind(input.name, bindFailureCause ?? workBindFailureCause(error), context.authorizationOwner);
 			if (createdWorktree && bindAttemptStarted) {
@@ -4175,13 +4121,7 @@ export class WorkLaneManager {
 		this.#live();
 		if ("held" in prepared) {
 			// Nothing was prepared, so a fresh correction session is left unprompted.
-			if (correctionFresh)
-				await this.#releaseFreshCorrectionSession(
-					correctionFresh,
-					sessionKey,
-					worktreePath,
-					correction!.assignment.taskId,
-				);
+			if (correctionFresh) await releaseFresh(correctionFresh);
 			return prepared.held;
 		}
 		const { binding, runtime, notice, helperNotice } = prepared;
@@ -4205,13 +4145,7 @@ export class WorkLaneManager {
 					terminal: { kind: "local", observedAt: this.#at(), reasonCode: "send_rejected" },
 				});
 			this.#schedule(observer, 0);
-			if (correctionFresh)
-				await this.#releaseFreshCorrectionSession(
-					correctionFresh,
-					sessionKey,
-					worktreePath,
-					correction!.assignment.taskId,
-				);
+			if (correctionFresh) await releaseFresh(correctionFresh);
 			throw error;
 		}
 		return this.#sendPrepared(
@@ -8687,6 +8621,16 @@ function workBindErrorRecord(value: unknown): Record<string, unknown> | undefine
 	return typeof value === "object" && value !== null && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: undefined;
+}
+
+/** The reason a refused FirstMate verb reports, or `fallback` when the error names none. */
+function heldReason(error: unknown, fallback: string): string {
+	const detail = error instanceof ProtocolError ? workBindErrorRecord(error.detail) : undefined;
+	return String(
+		detail?.reason ??
+			detail?.reasonCode ??
+			(error instanceof BrokerAuthorityError ? "broker_authority_unavailable" : fallback),
+	);
 }
 
 function workBindFailureMessage(error: unknown): string {
