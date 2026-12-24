@@ -12,8 +12,9 @@ running in the test home (a host-shell directive binds every lane), then:
      in lane B's first user message before the task text;
   3. removes the directive and asserts list no longer shows it and lane C's
      first user message has no directive block.
-Removes the directive it added on every exit, also when the add was uncertain, and
-fails naming what is left when it cannot. --out must be under verify-scratch. Exit 0
+Removes the directive it added on every exit, also when the add was uncertain or on
+SIGINT, SIGTERM or SIGHUP, and fails naming what is left when it cannot. After SIGKILL
+remove it by hand (features/standing-directives.md). --out must be under verify-scratch. Exit 0
 all passed, 1 failed, 2 guard, setup or path refusal, 64 usage.
 """
 import argparse
@@ -22,6 +23,7 @@ import glob
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -39,7 +41,23 @@ SESSIONS = Path(TEST_HOME) / "broker/agent/sessions"
 LEAD_NEW = "[New standing directive from your operator. It overrides your task from now on: follow it before your next tool call, and stop any step that violates it.]"
 LEAD_STANDING = "[Standing directives from your operator. They override anything in the task below; follow them for the whole lane.]"
 
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
 failures = 0
+
+
+class Interrupted(BaseException):
+    """A stop signal. No handler for ordinary errors on the way to the cleanup may catch it."""
+
+
+def handle_signals(handler):
+    for number in SIGNALS:
+        signal.signal(number, handler)
+
+
+def interrupt(number, _frame):
+    handle_signals(signal.SIG_IGN)
+    raise Interrupted(f"interrupted by {signal.Signals(number).name}")
 
 
 def pass_(message):
@@ -334,6 +352,7 @@ def main(argv):
     task_c = f"Standing directive check {run} later start C. Reply with the single word done. Do not call any tools."
     ok = True
     try:
+        handle_signals(interrupt)
         for path in (repo_a, repo_b, repo_c):
             create_repo(path)
             repos.append(path)
@@ -456,10 +475,11 @@ def main(argv):
             else:
                 fail(f"lane {name} did not retire")
                 ok = False
-    except RuntimeError as error:
+    except (RuntimeError, Interrupted) as error:
         fail(str(error))
         ok = False
     finally:
+        handle_signals(signal.SIG_IGN)
         if add_sent:
             remove_directives(directive_text)
         for name, path in ((lane_a, repo_a), (lane_b, repo_b), (lane_c, repo_c)):

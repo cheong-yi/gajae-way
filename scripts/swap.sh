@@ -33,7 +33,8 @@
 #                  moves to backups/swap-<stamp>/gjc/<pin>
 #   --test         Promy's co-located home, gajaeway-test-broker and
 #                  gajaeway-test-gateway, gateway installed as gajaeway-gateway.new;
-#                  refused together with another --state or --bin
+#                  refused together with another --state or --bin, when a
+#                  folder of that home is a link, and required for that home
 #   --wait SEC     readiness wait after start (default 60)
 #
 # Exit codes: 0 swapped, 1 rollback restored, 2 refused before any change,
@@ -42,8 +43,16 @@ set -uo pipefail
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
 TEST_HOME=/home/cheongnet/gajaeway/test-state-firstmate-20261015
+# The header above, from its second line to its end.
+usage() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; }
+# True when either path is the other or lies inside it, links resolved (provision.ts pathsOverlap).
+overlaps() {
+	local a b
+	a=$(realpath -m -- "$1") b=$(realpath -m -- "$2")
+	[[ $a == "$b" || $a == "$b"/* || $b == "$a"/* ]]
+}
 unset BIN STATE
-RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GW_STARTED=0
+RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GJC_INSTALLING=0 RESTORE_OWED=0 MISSING=
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
@@ -52,7 +61,7 @@ while (($#)); do
 		--gjc) GJC=$2; shift 2 ;;
 		--test) TEST=1; shift ;;
 		--wait) WAIT=$2; shift 2 ;;
-		-h | --help) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h | --help) usage; exit 0 ;;
 		*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
@@ -64,9 +73,18 @@ if ((TEST)); then
 		exit 2
 	fi
 	STATE=$TEST_HOME BIN=$TEST_HOME/bin
+	for path in "$STATE" "$BIN" "$STATE"/{gjc,backups,broker,gateway.db}; do
+		[[ $(realpath -m -- "$path") == "$path" ]] && continue
+		echo "RESULT REFUSED reason=test-home-linked $path resolves to $(realpath -m -- "$path")" >&2
+		exit 2
+	done
 fi
 STATE=${STATE-/home/cheongnet/gajaeway/state}
 BIN=${BIN-/home/cheongnet/gajaeway/bin}
+if ((!TEST)) && { overlaps "$STATE" "$TEST_HOME" || overlaps "$BIN" "$TEST_HOME"; }; then
+	echo "RESULT REFUSED reason=test-home-without---test state=$STATE bin=$BIN; $TEST_HOME needs --test" >&2
+	exit 2
+fi
 
 UNITS=(gajaeway-broker gajaeway-gateway gajaeway-adapter-discord gajaeway-admin)
 FOLLOW=()
@@ -168,12 +186,6 @@ verify_gjc_stage() {
 	[[ -n $reported_version && $reported_version == "$PIN" ]] ||
 		refuse "gjc-version-mismatch expect=$PIN got=${reported_version:-unknown}"
 }
-# True when either path is the other or lies inside it (provision.ts pathsOverlap).
-overlaps() {
-	local a b
-	a=$(realpath -m -- "$1") b=$(realpath -m -- "$2")
-	[[ $a == "$b" || $a == "$b"/* || $b == "$a"/* ]]
-}
 # Decide before anything stops whether the installed broker manifest needs the
 # migration, and refuse a manifest whose source cannot be provisioned from.
 check_broker_manifest() {
@@ -258,13 +270,16 @@ check_lanes() {
 # never mentions the gjc pin or the current link.
 manual() {
 	log "manual: stop ${UNITS[*]}"
-	if ((INSTALLING)); then
+	[[ -z $MISSING ]] || log "manual: $MISSING is missing; find that old copy before the next steps"
+	if [[ -z $(ls -A -- "$B/bin") ]]; then
+		:
+	elif ((INSTALLING)); then
 		log "manual: move each file in $B/bin back to $BIN"
 	else
 		log "manual: move each file in $B/bin that is missing from $BIN back there"
 	fi
 	if [[ -n $GJC ]]; then
-		if [[ -e $B/gjc/$PIN ]]; then
+		if [[ -e $B/gjc/$PIN ]] && { ((GJC_INSTALLING)) || [[ ! -e $STATE/gjc/$PIN ]]; }; then
 			log "manual: move $STATE/gjc/$PIN aside and move $B/gjc/$PIN back"
 		elif ((!HAD_GJC)) && [[ -e $STATE/gjc/$PIN ]]; then
 			log "manual: move $STATE/gjc/$PIN aside (none existed before the swap)"
@@ -279,7 +294,7 @@ manual() {
 		log "manual: in $BROKER_AGENT replace each of [$BROKER_HAD ] still in $BS/agent with that copy; remove any other of [ ${BROKER_ENTRIES[*]} ]"
 		log "manual: replace $STATE/broker/provision with $BS/provision"
 	fi
-	((!GW_STARTED)) || log "manual: env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP"
+	((!RESTORE_OWED)) || log "manual: env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP"
 	log "manual: start ${UNITS[*]}"
 }
 rollback_failed() {
@@ -288,31 +303,36 @@ rollback_failed() {
 	exit 3
 }
 rollback() {
-	local reason=$1 entry u
+	local reason=$1 entry u path
 	# Once: a further signal must not cut the rollback short or start another.
 	trap '' INT TERM HUP
 	log "rolling back reason=$reason status=${S:-unreadable}"
 	for u in "${UNITS[@]}"; do systemctl --user stop "$u" || rollback_failed "stop $u"; done
 	stopped || rollback_failed still-active
+	# Until the new files start to move in, a file still in place is the old one
+	# and a copy beside it is a move that was cut short. After that only the kept
+	# copy is the old one. Every copy needed must exist before anything moves.
+	for path in "${DESTS[@]/#/bin/}" ${GJC:+"gjc/$PIN"}; do
+		if [[ $path == gjc/* ]]; then
+			((HAD_GJC)) || continue
+			((GJC_INSTALLING)) || [[ ! -e $STATE/$path ]] || continue
+		else
+			((INSTALLING)) || [[ ! -e $BIN/${path#bin/} ]] || continue
+		fi
+		[[ -e $B/$path ]] || { MISSING=$B/$path; rollback_failed "missing-backup $MISSING"; }
+	done
 	for entry in "${DESTS[@]}"; do
-		# Before the install a binary still in place is the old one; a copy beside
-		# it is a move that was cut short.
-		if [[ -e $B/bin/$entry ]] && { ((INSTALLING)) || [[ ! -e $BIN/$entry ]]; }; then
+		if ((INSTALLING)) || [[ ! -e $BIN/$entry ]]; then
 			mv -f "$B/bin/$entry" "$BIN/$entry" || rollback_failed "restore-bin $entry"
-		elif [[ ! -e $BIN/$entry ]]; then
-			rollback_failed "missing-bin $entry"
 		fi
 	done
 	if [[ -n $GJC ]]; then
-		# With the old prefix in the backup, or none before, a live one is the
-		# new one: park it, never delete it.
-		if [[ -e $STATE/gjc/$PIN ]] && { ((!HAD_GJC)) || [[ -e $B/gjc/$PIN ]]; }; then
+		# Park the new prefix, never delete it.
+		if ((GJC_INSTALLING)) && [[ -e $STATE/gjc/$PIN ]]; then
 			mv "$STATE/gjc/$PIN" "$B/gjc/failed-$PIN-$STAMP" || rollback_failed move-failed-gjc
 		fi
-		if [[ -e $B/gjc/$PIN ]]; then
+		if ((HAD_GJC)) && [[ ! -e $STATE/gjc/$PIN ]]; then
 			mv "$B/gjc/$PIN" "$STATE/gjc/$PIN" || rollback_failed "restore-gjc $PIN"
-		elif ((HAD_GJC)) && [[ ! -e $STATE/gjc/$PIN ]]; then
-			rollback_failed "missing-gjc $PIN"
 		fi
 		if [[ $CURRENT == "-" ]]; then
 			[[ -L $STATE/gjc/current ]] && { rm -f "$STATE/gjc/current" || rollback_failed remove-current; }
@@ -331,8 +351,10 @@ rollback() {
 	# A release may have migrated the schema; the previous binary refuses a
 	# newer one, so the database goes back with the binaries. Before the new
 	# gateway starts nothing has touched it, and it holds rows newer than the backup.
-	if ((GW_STARTED)); then
+	if ((RESTORE_OWED)); then
 		nex "$BIN/$GW" restore "$BACKUP" >>"$R" 2>&1 || rollback_failed restore-db
+		# The old gateway may write from here on; a second restore would lose that.
+		RESTORE_OWED=0
 	else
 		log "database kept: the new gateway was never started"
 	fi
@@ -346,7 +368,7 @@ fail() {
 	rollback "$1"
 }
 
-[[ -n $RELEASE ]] || { sed -n '2,29p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+[[ -n $RELEASE ]] || { usage >&2; exit 2; }
 RELEASE=$(realpath -m -- "$RELEASE")
 [[ -d $RELEASE ]] || refuse "release-missing $RELEASE"
 [[ -x $CLI ]] || refuse "cli-missing $CLI"
@@ -391,12 +413,19 @@ if [[ -n $GJC ]]; then
 	[[ $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || refuse "release-pin-invalid $PIN"
 	GJC=$(realpath -m -- "$GJC")
 	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
+	# The swap moves this folder away, so it may not be one that a gateway home runs.
+	[[ ! -e ${GJC%/*/*}/gateway.db ]] || refuse "gjc-installed-prefix $GJC"
 	verify_gjc_stage
 	# Only the shapes this swap knows how to move: a directory or nothing at the
 	# pin, and a symlink with a recordable target (or nothing) at current.
 	[[ -d $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN || ! -e $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN ]] ||
 		refuse "gjc-not-directory $STATE/gjc/$PIN"
-	[[ -d $STATE/gjc/$PIN ]] && HAD_GJC=1
+	if [[ -d $STATE/gjc/$PIN ]]; then
+		HAD_GJC=1
+		# Across filesystems mv copies and then deletes, so a cut would leave two half prefixes.
+		[[ $(stat -c %d "$STATE/gjc/$PIN") == "$(stat -c %d "$STATE/backups" 2>/dev/null || stat -c %d "$STATE")" ]] ||
+			refuse "gjc-other-filesystem $STATE/gjc/$PIN is not on the filesystem of $STATE/backups"
+	fi
 	if [[ -L $STATE/gjc/current ]]; then
 		# Capture the exact target (a trailing x keeps trailing newlines) and allow
 		# only plain names, so it never reads as absence ("-").
@@ -474,6 +503,7 @@ if [[ -n $GJC ]]; then
 		mv "$STATE/gjc/$PIN" "$B/gjc/$PIN" || fail "keep-gjc $PIN"
 	fi
 	mkdir -p "$STATE/gjc" || fail gjc-home
+	GJC_INSTALLING=1
 	mv "$GJC" "$STATE/gjc/$PIN" || fail "install-gjc $PIN"
 	if [[ $CURRENT != "$PIN" ]]; then
 		ln -sfn "$PIN" "$STATE/gjc/.current.swap" && mv -T "$STATE/gjc/.current.swap" "$STATE/gjc/current" ||
@@ -495,7 +525,7 @@ fi
 
 # 7. Start, then poll the units and the gateway readiness.
 for u in "${UNITS[@]}"; do
-	[[ $u != *-gateway ]] || GW_STARTED=1
+	[[ $u != *-gateway ]] || RESTORE_OWED=1
 	systemctl --user start "$u" && log "started $u"
 done
 

@@ -143,7 +143,7 @@ set -u
 here=$(dirname "$0")
 if [[ $1 == restore ]]; then
   echo "$2" >"$here/.restored"
-  cp "$2" "$GAJAEWAY_HOME/gateway.db"
+  cp "$2" "$GAJAEWAY_HOME/gateway.db" || exit 1
   exit 0
 fi
 if [[ $1 == broker-agent && $2 == provision ]]; then
@@ -619,6 +619,49 @@ describe("swap.sh", () => {
 		expectOldStack(h, swap(h, ["--gjc", h.stage]));
 	});
 
+	test("a half-written backup copy never replaces the prefix it was copied from", () => {
+		const h = makeHome();
+		h.env.MV_HOOK_SOURCE = join(h.state, "gjc", "0.23.3");
+		h.env.MV_HOOK = 'mkdir "$2"; printf partial >"$2/marker"; kill -TERM "$PPID"; exit 1';
+		expectOldStack(h, swap(h, ["--gjc", h.stage]));
+	});
+
+	test("an old prefix on another filesystem than the backups is refused before any stop", () => {
+		const h = makeHome();
+		const far = mkdtempSync("/dev/shm/swap-test-");
+		try {
+			expect(statSync(far).dev).not.toBe(statSync(h.state).dev);
+			Bun.spawnSync(["mv", join(h.state, "gjc"), join(far, "gjc")]);
+			symlinkSync(join(far, "gjc"), join(h.state, "gjc"));
+			const units = readFileSync(h.units, "utf8");
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(2);
+			expect(output(result)).toContain(`RESULT REFUSED reason=gjc-other-filesystem ${h.state}/gjc/0.23.3`);
+			expect(readFileSync(h.units, "utf8")).toBe(units);
+			expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+		} finally {
+			rmSync(far, { recursive: true, force: true });
+		}
+	});
+
+	for (const missing of ["bin/gajaeway-admin", "gjc/0.23.3"]) {
+		test(`a rollback without the old copy of ${missing} moves nothing and names it`, () => {
+			const h = makeHome({ releaseReady: "false" });
+			h.env.SYSTEMCTL_HOOK_AT = "start gajaeway-gateway";
+			h.env.SYSTEMCTL_HOOK = `rm -rf "$SWAP_STATE"/backups/swap-*/${missing}`;
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(3);
+			const text = output(result);
+			const path = join(backupDir(h), missing);
+			expect(text).toContain(`RESULT ROLLBACK_FAILED stage=missing-backup ${path}`);
+			expect(text).toContain(`manual: ${path} is missing; find that old copy before the next steps`);
+			expect(text).not.toContain("ROLLED_BACK");
+			expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("new-discord\n");
+			expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("new-gjc\n");
+			expect(readFileSync(h.units, "utf8")).not.toContain("active");
+		});
+	}
+
 	test("an interrupted swap whose rollback fails prints the recovery steps", () => {
 		const h = makeHome({ binReady: "false" });
 		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway-admin");
@@ -717,15 +760,43 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
 	});
 
-	test("manual steps name the database restore only when the new gateway was started", () => {
-		for (const started of [false, true]) {
+	// `owed` is whether the database still has to go back when the rollback stops.
+	for (const [when, owed, arrange] of [
+		["before the new gateway was started", false, (h: Home) => ({ FAIL_MV_SOURCE: join(h.bin, "gajaeway") })],
+		[
+			"before the restore",
+			true,
+			() => ({
+				SYSTEMCTL_HOOK_AT: "start gajaeway-gateway",
+				SYSTEMCTL_HOOK: 'rm "$SWAP_STATE"/backups/swap-*/bin/gajaeway-admin',
+			}),
+		],
+		[
+			"during the restore",
+			true,
+			() => ({ SYSTEMCTL_HOOK_AT: "start gajaeway-gateway", SYSTEMCTL_HOOK: 'rm "$SWAP_STATE"/backups/swap-*.db' }),
+		],
+		[
+			"after the restore, at a unit start",
+			false,
+			(h: Home) => ({
+				SYSTEMCTL_HOOK_AT: "start gajaeway-broker",
+				SYSTEMCTL_HOOK: `[ -e "${h.bin}/.restored" ] && exit 1`,
+			}),
+		],
+		["after the restore, at the health check", false, () => ({})],
+	] as const) {
+		test(`a rollback that fails ${when} ${owed ? "names" : "does not name"} the database restore`, () => {
 			const h = makeHome({ binReady: "false", releaseReady: "false" });
-			if (!started) h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway");
+			Object.assign(h.env, arrange(h));
 			const result = swap(h, ["--gjc", h.stage]);
 			expect(result.exitCode).toBe(3);
-			expect(/manual: env .* restore /.test(output(result))).toBe(started);
-		}
-	});
+			const text = output(result);
+			expect(text).toContain("RESULT ROLLBACK_FAILED");
+			expect(/manual: env .* restore /.test(text)).toBe(owed);
+			expect(/manual: move each file in/.test(text)).toBe(when === "before the restore");
+		});
+	}
 
 	test("a lane waiting for checks does not block the swap", () => {
 		const h = makeHome({ jobs: "checks awaiting_checks session=abc accepted=x op=- prewalk=on last=- head=- /w\n" });
@@ -845,6 +916,81 @@ describe("swap.sh", () => {
 			}
 		}
 	}
+
+	/** Refused with exit 2 before any CLI call, lock, backup or unit change in `homes`. */
+	function expectUntouched(result: ReturnType<typeof swap>, reason: string, homes: Home[], units: string): void {
+		expect(output(result)).toContain(`RESULT REFUSED reason=${reason}`);
+		expect(result.exitCode).toBe(2);
+		expect(readFileSync(homes[0].units, "utf8")).toBe(units);
+		for (const home of homes) {
+			expect(readFileSync(join(home.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+			expect(readdirSync(join(home.state, "backups"))).toHaveLength(0);
+			expect(existsSync(join(home.bin, ".envs"))).toBe(false);
+			expect(existsSync(join(home.bin, ".swap.lock"))).toBe(false);
+		}
+	}
+
+	for (const part of ["", "bin", "gjc", "backups"]) {
+		test(`--test refuses Promy's home when ${part || "the home itself"} is a link to another home`, () => {
+			const { h, other, run } = testModeHome();
+			const units = readFileSync(h.units, "utf8");
+			rmSync(join(h.state, part), { recursive: true });
+			symlinkSync(join(other.state, part), join(h.state, part));
+			expectUntouched(run(["--test"]), "test-home-linked", [other], readFileSync(other.units, "utf8"));
+			expect(readFileSync(h.units, "utf8")).toBe(units);
+		});
+	}
+
+	for (const [name, args] of [
+		["home and bin", (h: Home) => ["--state", h.state, "--bin", h.bin]],
+		["home", (h: Home, other: Home) => ["--state", h.state, "--bin", other.bin]],
+		["bin", (h: Home, other: Home) => ["--state", other.state, "--bin", h.bin]],
+		["home through a link", (h: Home, other: Home) => ["--state", join(other.root, "to-promy"), "--bin", other.bin]],
+	] as const) {
+		test(`Promy's ${name} without --test is refused before anything runs`, () => {
+			const { h, other, run } = testModeHome();
+			symlinkSync(h.state, join(other.root, "to-promy"));
+			expectUntouched(run([...args(h, other)]), "test-home-without---test", [h, other], readFileSync(h.units, "utf8"));
+		});
+	}
+
+	for (const link of [false, true]) {
+		test(`a prefix installed in another home is refused as --gjc${link ? " through a link" : ""}`, () => {
+			const { h, other, run } = testModeHome();
+			Bun.spawnSync(["cp", "-a", `${h.stage}/.`, join(other.state, "gjc", "0.23.3")]);
+			const installed = join(other.state, "gjc", "0.23.3");
+			symlinkSync(installed, join(other.root, "linked-stage"));
+			const units = readFileSync(h.units, "utf8");
+			const result = run(["--test", "--gjc", link ? join(other.root, "linked-stage") : installed]);
+			expect(output(result)).toContain(`RESULT REFUSED reason=gjc-installed-prefix ${installed}`);
+			expect(result.exitCode).toBe(2);
+			expect(readFileSync(h.units, "utf8")).toBe(units);
+			expect(existsSync(join(installed, "bin", "gjc"))).toBe(true);
+		});
+	}
+
+	test("a prefix staged in a gjc folder that is no gateway home is accepted", () => {
+		const h = makeHome();
+		const staged = join(h.root, "gjc-home", "gjc", "0.23.3");
+		mkdirSync(join(staged, ".."), { recursive: true });
+		Bun.spawnSync(["mv", h.stage, staged]);
+		symlinkSync("0.23.3", join(staged, "..", "current"));
+		expect(swap(h, ["--gjc", staged]).exitCode).toBe(0);
+	});
+
+	test("--help and a missing --release print every option and the exit codes", () => {
+		const options = [...readFileSync(SWAP, "utf8").matchAll(/^\t\t(--[a-z]+)\)/gm)].map((match) => match[1]);
+		expect(options).toContain("--wait");
+		for (const args of [["--help"], []]) {
+			const result = Bun.spawnSync(["bash", SWAP, ...args], { stdout: "pipe", stderr: "pipe" });
+			expect(result.exitCode).toBe(args.length ? 0 : 2);
+			const text = `${result.stdout}${result.stderr}`;
+			for (const option of options) expect(text).toMatch(new RegExp(`^  ${option} `, "m"));
+			expect(text).toContain("3 rollback failed (manual steps printed).");
+			expect(text).not.toContain("set -uo");
+			expect(text).not.toMatch(/^#/m);
+		}
+	});
 
 	test("a rollback that cannot stop a unit fails loudly with the manual steps", () => {
 		const h = makeHome({ releaseReady: "false", sticky: true });

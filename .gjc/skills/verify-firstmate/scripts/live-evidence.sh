@@ -13,19 +13,21 @@
 #   1  the attempt ended with no lane_model_switch line, or with more than one
 #   2  a lane_model_switch warn line exists
 #   3  no worker session JSONL since --since
-#   4  the attempt ended, and the public end is missing or before the switch
+#   4  the attempt ended, and the public end is missing, before the switch or from another session
 #   5  a worker exists and the attempt is still open. Not a result.
 #   6  no successful edit-type result came before the switch, or
-#      the first successful edit-type result was not from the planning model after a successful
-#      todo_write, a later result before the switch came from the switch model, or a result
-#      after the switch came from the planning model. Results before the switch line are the
-#      first batch: the switch is recorded after that turn finishes.
+#      the first successful edit-type result was not after a successful todo_write, a result
+#      before the switch was not from the planning model, or a result after the switch was not
+#      from the switch model. The planning model is the one the last model_change before the
+#      reply recorded. Results before the switch line are the first batch: the switch is
+#      recorded after that turn finishes.
 #   7  the switch's model_change thinkingLevel is missing or differs from the level that switch
-#      applied, the level suffix on the next default configured_model_chain entry
+#      applied, the level suffix on the next default configured_model_chain entry, or that
+#      entry names another model
 #   8  --expect-continue only: the plan nudge, the continue nudge, the first successful
 #      todo_write and the switch are not all present in that order. The text-only shape of
 #      the replies before them is read from the session order by hand.
-#   9  a session file or the gjc logs could not be read, or there are no gjc logs
+#   9  a session file, the gjc logs or a warn line in them could not be read, or there are no gjc logs
 #  64  usage
 set -uo pipefail
 
@@ -73,6 +75,7 @@ for file in "$SESSIONS"/*/*.jsonl; do
 	}
 	[[ -n $header && ( $header == "$LANES"/* || $header == "$SCRATCH_ROOT"/* ) ]] || continue
 	workers=$((workers + 1))
+	session=$(head -n 1 -- "$file" | jq -r '.id // "unknown"')
 	switches=$(jq -c 'select(.type == "model_change" and ((.reason // "") | startswith("lane_model_switch ")))
 		| {timestamp, model, reason, thinkingLevel}' -- "$file" 2>/dev/null)
 	count=$(grep -c . <<<"$switches")
@@ -128,6 +131,8 @@ for file in "$SESSIONS"/*/*.jsonl; do
 		| ((($chain.value.entries[0] // "") | capture(":(?<level>minimal|low|medium|high|xhigh|max|off)$") | .level) // null) as $applied
 		| if $chain == null then "FAIL switch thinking level: no default configured_model_chain after the switch"
 			elif $marker != $applied then "FAIL switch thinking level marker=\($marker) applied=\($applied)"
+			elif ($chain.value.entries[0] | sub(":(minimal|low|medium|high|xhigh|max|off)$"; "")) != $switch.value.model
+			then "FAIL switch model marker=\($switch.value.model) applied=\($chain.value.entries[0])"
 			else "PASS switch thinking level \($marker) matches the applied chain \($chain.value.entries[0])" end
 	' -- "$file" 2>/dev/null)
 	echo "$thinking_report"
@@ -137,6 +142,8 @@ for file in "$SESSIONS"/*/*.jsonl; do
 		| def on_switch($assistant; $switch_model):
 			($assistant != null)
 			and (($assistant.model == $switch_model) or ($switch_model | startswith($assistant.model + ":")));
+		def planner($assistant): [$entries[:$assistant.index][]
+			| select(.type == "model_change" and (.role // "default" | IN("default", "temporary"))) | .model] | last;
 		([$entries | to_entries[]
 			| select(.value.type == "model_change" and ((.value.reason // "") | startswith("lane_model_switch ")))]
 			| first) as $switch
@@ -176,6 +183,8 @@ for file in "$SESSIONS"/*/*.jsonl; do
 						then "FAIL first edit has no assistant message tool=\($first.tool) toolCallId=\($first.toolCallId)"
 						elif on_switch($first.assistant; $switch_model)
 						then "FAIL first edit came from the switch model tool=\($first.tool) assistant_model=\($first.assistant.model)"
+						elif $first.assistant.model != planner($first.assistant)
+						then "FAIL first edit did not come from the planning model tool=\($first.tool) assistant_model=\($first.assistant.model) planning_model=\(planner($first.assistant))"
 						else empty end),
 					(if ([$todos[] | select(. < $first.index)] | length) == 0
 						then "FAIL first edit came before a successful todo_write tool=\($first.tool) result_index=\($first.index)"
@@ -183,10 +192,10 @@ for file in "$SESSIONS"/*/*.jsonl; do
 					($later[]
 						| if .assistant == null
 							then "FAIL later edit has no assistant message tool=\(.tool) toolCallId=\(.toolCallId) result_index=\(.index)"
-							elif ((.index < $switch_index) or (.assistant.index < $switch_index)) and on_switch(.assistant; $switch_model)
-							then "FAIL later edit came from the switch model before the lane_model_switch tool=\(.tool) result_index=\(.index) switch_index=\($switch_index)"
+							elif ((.index < $switch_index) or (.assistant.index < $switch_index)) and .assistant.model != planner(.assistant)
+							then "FAIL later edit before the lane_model_switch did not come from the planning model tool=\(.tool) result_index=\(.index) switch_index=\($switch_index)"
 							elif ((.index < $switch_index) or (.assistant.index < $switch_index) | not) and (on_switch(.assistant; $switch_model) | not)
-							then "FAIL later edit came from the planning model tool=\(.tool) assistant_model=\(.assistant.model) switch_model=\($switch_model)"
+							then "FAIL later edit after the switch did not come from the switch model tool=\(.tool) assistant_model=\(.assistant.model) switch_model=\($switch_model)"
 							else empty end)
 				]) as $violations
 				| if ($violations | length) > 0 then $violations[]
@@ -209,6 +218,17 @@ for file in "$SESSIONS"/*/*.jsonl; do
 		continue
 	fi
 	echo "public status $status"
+	owner=$(jq -r '.sessionId // empty' <<<"$status")
+	# A released lane has no session. The journal's release line stands in, as in correction-evidence.sh.
+	if [[ -z $owner ]] && journalctl --user -u gajaeway-test-gateway --since "@$since" --no-pager -o cat 2>/dev/null |
+		grep -F "lane_retired name=$job session=$session reason=firstmate_released" >/dev/null; then
+		owner=$session
+	fi
+	if [[ $owner != "$session" ]]; then
+		echo "FAIL public end: work status $job names session ${owner:-none}, not $session"
+		late=$((late + 1))
+		continue
+	fi
 	switch_ts=$(jq -r '.timestamp' <<<"$switches")
 	ended=$(jq -r '.attempt.endedAt // empty' <<<"$status")
 	receipt=$(jq -r '.op.receiptState // empty' <<<"$status")
@@ -262,10 +282,13 @@ else
 		unreadable=1
 	fi
 fi
-warns=$(jq -R -c --argjson since "$since" '
-	fromjson?
-	| select(((.timestamp // "") | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601? // 0) >= $since)
-	| {timestamp, pid, message}' <<<"$matches")
+warns=""
+if [[ -n $matches ]] && ! warns=$(jq -c --argjson since "$since" '
+	select((.timestamp | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) >= $since)
+	| {timestamp, pid, message}' <<<"$matches" 2>/dev/null); then
+	echo "FAIL could not read a lane_model_switch warn line in $LOG_DIR"
+	unreadable=1
+fi
 if [[ -n $warns ]]; then
 	echo "FAIL lane_model_switch warn line(s); the strong model stayed:"
 	echo "$warns"

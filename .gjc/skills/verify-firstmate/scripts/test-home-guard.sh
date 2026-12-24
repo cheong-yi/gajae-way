@@ -8,7 +8,7 @@
 #
 # Refuses (exit 2) when the home is not exactly
 # /home/cheongnet/gajaeway/test-state-firstmate-20261015, when it or its socket
-# resolves to the production home, or when gajaeway-test-gateway and
+# resolves to the production home, when that home or its bin is a link, or when gajaeway-test-gateway and
 # gajaeway-test-broker do not both run with GAJAEWAY_HOME set to that home.
 # An inherited GAJAEWAY_HOME or GAJAEWAY_SOCKET is overwritten with the test
 # home and socket so it cannot redirect the check. Prints one `guard: ok ...`
@@ -28,6 +28,10 @@ vfm_guard() {
 	fi
 	if [[ $home != "$want" ]]; then
 		echo "guard: refusing $home; only $want is a test home for these checks" >&2
+		return 2
+	fi
+	if [[ $want != "$VFM_TEST_HOME" || $(realpath -m -- "$want/bin") != "$want/bin" ]]; then
+		echo "guard: refusing $VFM_TEST_HOME; it or its bin is a link" >&2
 		return 2
 	fi
 	if [[ $want/gateway.sock -ef $VFM_PROD_HOME/gateway.sock ]]; then

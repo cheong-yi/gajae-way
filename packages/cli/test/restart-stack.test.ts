@@ -1999,7 +1999,7 @@ test("update restart flips gjc pin before broker step and restores on failure", 
 	for (const version of [oldVersion, newVersion]) {
 		const versionDir = join(gjcPrefix, version, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+		await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 	}
 
 	// Point current symlink to old version initially
@@ -2054,10 +2054,11 @@ for (const drainFails of [false, true]) {
 		const { home, cleanup } = await tempHome();
 		const version = "0.23.3";
 		const executable = join(home, "gjc", "current", "bin", "gjc");
+		const newGjc = `#!/bin/sh\necho gjc/${version}\n`;
 		const runner: GjcInstallRunner = async (command, cwd) => {
 			if (command[0] === "bun") {
 				await mkdir(join(cwd, "node_modules", ".bin"), { recursive: true });
-				await writeFile(join(cwd, "node_modules", ".bin", "gjc"), "new gjc");
+				await writeFile(join(cwd, "node_modules", ".bin", "gjc"), newGjc, { mode: 0o755 });
 			}
 			return { exitCode: 0, stdout: `gjc/${version}`, stderr: "" };
 		};
@@ -2096,13 +2097,59 @@ for (const drainFails of [false, true]) {
 				verifyTimeoutMs: 100,
 				sleep: async () => {},
 			});
-			expect(new Set(seenByBroker)).toEqual(new Set(drainFails ? [] : ["new gjc"]));
-			expect(await readFile(executable, "utf8")).toBe(drainFails ? "old gjc" : "new gjc");
+			expect(new Set(seenByBroker)).toEqual(new Set(drainFails ? [] : [newGjc]));
+			expect(await readFile(executable, "utf8")).toBe(drainFails ? "old gjc" : newGjc);
 		} finally {
 			await cleanup();
 		}
 	});
 }
+
+test("update restart restores the old copy of the same gjc version when the broker start fails", async () => {
+	const { home, cleanup } = await tempHome();
+	const version = "0.23.3";
+	const executable = join(home, "gjc", "current", "bin", "gjc");
+	const runner: GjcInstallRunner = async (command, cwd) => {
+		if (command[0] === "bun") {
+			await mkdir(join(cwd, "node_modules", ".bin"), { recursive: true });
+			await writeFile(join(cwd, "node_modules", ".bin", "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
+		}
+		return { exitCode: 0, stdout: `gjc/${version}`, stderr: "" };
+	};
+	const seenByBroker: string[] = [];
+	try {
+		await mkdir(join(home, "gjc", version, "bin"), { recursive: true });
+		await writeFile(join(home, "gjc", version, "bin", "gjc"), "old gjc");
+		await symlink(version, join(home, "gjc", "current"), "dir");
+		await installPinnedGjcWithoutFlip({ home, version, runner });
+		const receipt = await runRestartStack({
+			home,
+			id: "update-same-version-start-failure",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: join(home, "bin"),
+			gjcVersionToPinAfterBrokerRestart: version,
+			env: { HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				if (!command.join(" ").includes("dev.gajaeway.broker")) return 0;
+				seenByBroker.push(await readFile(executable, "utf8"));
+				return command[1] === "bootout" ? 0 : 1;
+			},
+			probe: async () => undefined,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			binaryModifiedAt: async () => Date.now() - 1000,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+		});
+		expect(receipt.state).toBe("failed");
+		expect(seenByBroker[0]).toContain("echo gjc/");
+		expect(await readFile(executable, "utf8")).toBe("old gjc");
+	} finally {
+		await cleanup();
+	}
+});
 
 test("update restart with pin flip restores pin on drain failure", async () => {
 	const { home, cleanup } = await tempHome();
@@ -2118,7 +2165,7 @@ test("update restart with pin flip restores pin on drain failure", async () => {
 	for (const version of [oldVersion, newVersion]) {
 		const versionDir = join(gjcPrefix, version, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+		await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 	}
 
 	// Point current symlink to old version initially
@@ -2167,7 +2214,7 @@ test("update restart keeps the flipped pin when the broker restarts and a later 
 	for (const version of [oldVersion, newVersion]) {
 		const versionDir = join(gjcPrefix, version, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+		await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 	}
 
 	// Point current symlink to old version initially
@@ -2246,7 +2293,7 @@ test("update restart restores the pin when the broker start command fails", asyn
 	for (const version of [oldVersion, newVersion]) {
 		const versionDir = join(gjcPrefix, version, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+		await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 	}
 
 	// Point current symlink to old version initially
@@ -2303,7 +2350,7 @@ test("manual restart after failed drain flips the pin if it differs from current
 	for (const version of [oldVersion, newVersion]) {
 		const versionDir = join(gjcPrefix, version, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+		await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 	}
 
 	// Point current symlink to old version (from before the failed update)
@@ -2381,7 +2428,7 @@ test("manual restart fails if pinned version is not installed", async () => {
 	// Only install the old version
 	const versionDir = join(gjcPrefix, oldVersion, "bin");
 	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${oldVersion}`);
+	await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${oldVersion}\n`, { mode: 0o755 });
 
 	// Point current symlink to old version
 	const currentLink = join(gjcPrefix, "current");
@@ -2434,7 +2481,7 @@ test("manual restart does not roll back the pin when broker verification fails a
 	for (const version of [oldVersion, newVersion]) {
 		const versionDir = join(gjcPrefix, version, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+		await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 	}
 
 	// Point current symlink to old version initially
@@ -2494,7 +2541,7 @@ test("broker restart restores and verifies the broker when drain fails after a s
 
 	const versionDir = join(gjcPrefix, version, "bin");
 	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+	await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(version, currentLink, "dir");
@@ -2620,7 +2667,7 @@ test("post-stop provision assertion timeout recovers the broker and finishes the
 	for (const version of [oldVersion, newVersion]) {
 		const versionDir = join(gjcPrefix, version, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+		await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 	}
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(oldVersion, currentLink, "dir");
@@ -2742,7 +2789,7 @@ async function runLinuxPostStopProvisionTimeout(
 	for (const version of [oldVersion, newVersion]) {
 		const versionDir = join(gjcPrefix, version, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+		await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 	}
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(oldVersion, currentLink, "dir");
@@ -3405,7 +3452,7 @@ test.each([
 
 	const versionDir = join(gjcPrefix, version, "bin");
 	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+	await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(version, currentLink, "dir");
@@ -3523,7 +3570,7 @@ test("drain recovery starts and keeps the gjc pin required by the installed brok
 	for (const v of [oldVersion, newVersion]) {
 		const versionDir = join(gjcPrefix, v, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${v}`);
+		await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${v}\n`, { mode: 0o755 });
 	}
 
 	const currentLink = join(gjcPrefix, "current");
@@ -3640,7 +3687,7 @@ test("broker restore command failure records recovery_required state", async () 
 
 	const versionDir = join(gjcPrefix, version, "bin");
 	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+	await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(version, currentLink, "dir");
@@ -3747,7 +3794,7 @@ test("broker restore succeeds but verification fails records recovery_required s
 
 	const versionDir = join(gjcPrefix, version, "bin");
 	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+	await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(version, currentLink, "dir");
@@ -3861,7 +3908,7 @@ test("non-zero provision exit after successful stop does not attempt drain-path 
 
 	const versionDir = join(gjcPrefix, version, "bin");
 	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+	await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(version, currentLink, "dir");
@@ -3974,7 +4021,7 @@ test("provision spawn error after successful stop does not attempt drain-path re
 
 	const versionDir = join(gjcPrefix, version, "bin");
 	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+	await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(version, currentLink, "dir");
@@ -4087,7 +4134,7 @@ test("broker restart on linux systemd with drain failure after stop", async () =
 
 	const versionDir = join(gjcPrefix, version, "bin");
 	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+	await writeFile(join(versionDir, "gjc"), `#!/bin/sh\necho gjc/${version}\n`, { mode: 0o755 });
 
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(version, currentLink, "dir");
