@@ -66,8 +66,8 @@ esac
 
 /**
  * A fake CLI: `work jobs`, `ops backup`, `status`. Readiness is baked into the
- * script so the installed copy carries its own answer, and every call records
- * the home and socket it saw.
+ * script so the installed copy carries its own answer, every call records the
+ * home and socket it saw, and `BACKUP_HOOK` runs during `ops backup`.
  */
 function fakeCli(path: string, ready: string, jobs: string): void {
 	writeFileSync(
@@ -85,6 +85,7 @@ case $1 in
   ops)
     [[ $2 == backup ]] || exit 1
     printf 'backup-db\\n' >"$3"
+    eval "\${BACKUP_HOOK:-}"
     ;;
   status)
     [ -n "\${FAKE_STICKY:-}" ] && touch "$FAKE_STICKY" 2>/dev/null
@@ -674,6 +675,58 @@ describe("swap.sh", () => {
 		expect(readdirSync(join(h.state, "backups")).filter((name) => name.endsWith(".db"))).toHaveLength(0);
 	});
 
+	test("refuses a lane admitted during the backup and stops nothing", () => {
+		const h = makeHome();
+		h.env.BACKUP_HOOK = 'echo "beta running session=abc accepted=x op=- prewalk=on last=- head=- /w" >"$here/.jobs"';
+		const units = readFileSync(h.units, "utf8");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("RESULT REFUSED reason=lanes-running beta");
+		expect(readFileSync(h.units, "utf8")).toBe(units);
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("live-db-after-swap\n");
+		expect(readdirSync(h.bin).filter((name) => name.startsWith(".swap-staging-"))).toEqual([]);
+	});
+
+	for (const [when, env] of [
+		["the old binaries move", (h: Home) => ({ FAIL_MV_SOURCE: join(h.bin, "gajaeway") })],
+		["the new binaries install", (h: Home) => ({ FAIL_INSTALL_DEST: join(h.bin, "gajaeway-admin") })],
+		[
+			"the new broker starts",
+			() => ({ SYSTEMCTL_HOOK_AT: "start gajaeway-broker", SYSTEMCTL_HOOK: 'kill -TERM "$PPID"' }),
+		],
+	] as const) {
+		test(`a failure while ${when} keeps rows written after the backup`, () => {
+			const h = makeHome();
+			Object.assign(h.env, env(h));
+			h.env.BACKUP_HOOK = 'echo "row after backup" >>"$GAJAEWAY_HOME/gateway.db"';
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(1);
+			expect(output(result)).toContain("RESULT ROLLED_BACK");
+			expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("live-db-after-swap\nrow after backup\n");
+			expect(existsSync(join(h.bin, ".restored"))).toBe(false);
+			expect(readFileSync(h.units, "utf8")).toContain("gajaeway-gateway active");
+		});
+	}
+
+	test("a failure once the new gateway was started restores the backup", () => {
+		const h = makeHome();
+		h.env.SYSTEMCTL_HOOK_AT = "start gajaeway-gateway";
+		h.env.SYSTEMCTL_HOOK = 'kill -TERM "$PPID"';
+		expect(swap(h, ["--gjc", h.stage]).exitCode).toBe(1);
+		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
+	});
+
+	test("manual steps name the database restore only when the new gateway was started", () => {
+		for (const started of [false, true]) {
+			const h = makeHome({ binReady: "false", releaseReady: "false" });
+			if (!started) h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway");
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(3);
+			expect(/manual: env .* restore /.test(output(result))).toBe(started);
+		}
+	});
+
 	test("a lane waiting for checks does not block the swap", () => {
 		const h = makeHome({ jobs: "checks awaiting_checks session=abc accepted=x op=- prewalk=on last=- head=- /w\n" });
 		expect(swap(h, ["--gjc", h.stage]).exitCode).toBe(0);
@@ -949,7 +1002,8 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(provision, "manifest.json"), "utf8")).toBe(before);
 		expect(readFileSync(join(h.state, "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
 		expect(existsSync(join(h.state, "broker", "agent", "model-presets"))).toBe(false);
-		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
+		// The new gateway never started, so the live database stays.
+		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("live-db-after-swap\n");
 	});
 
 	test("a v2 manifest whose source overlaps the broker home is refused before any stop", () => {

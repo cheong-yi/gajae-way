@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Swap the installed binaries for a release and roll back if the new stack is
-# not healthy. Upgrades run only while no lane is running; anything written
-# between the backup and a rollback is lost.
+# not healthy. Upgrades run only while no lane is running. Once the new gateway
+# was started, a rollback loses anything written after the backup.
 #
 # The database backup is `gajaeway ops backup`, taken from the running gateway
-# before it stops: consistent, integrity-checked and self-contained. A rollback
+# before it stops: consistent, integrity-checked and self-contained. That rollback
 # restores it with `gajaeway-gateway restore`, which journals the restore and
 # keeps the failed database under backups/pre-restore-<id>/.
 #
@@ -43,7 +43,7 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
 TEST_HOME=/home/cheongnet/gajaeway/test-state-firstmate-20261015
 unset BIN STATE
-RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0
+RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GW_STARTED=0
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
@@ -233,11 +233,36 @@ restore_broker() {
 	rm -rf -- "$STATE/broker/provision" || return 1
 	mv -- "$BS/provision" "$STATE/broker/provision" || return 1
 }
+# No lane may be running. A job is running while its state is running and it
+# has a stored session id; parked, stalled and checks-waiting lanes hold no
+# process, and rows with no session are reported, not treated as running.
+check_lanes() {
+	local jobs offset page running stale parked
+	jobs=$(
+		offset=0
+		while :; do
+			page=$(nex "$CLI" work jobs --limit 100 --offset "$offset" 2>/dev/null) || exit 1
+			[[ -z $page ]] && break
+			printf '%s\n' "$page"
+			offset=$((offset + 100))
+		done
+	) || refuse gateway-unreachable
+	running=$(awk '$2=="running" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
+	stale=$(awk '$2=="running" { if (!match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
+	parked=$(awk '$2=="awaiting_operator"||$2=="stalled"||$2=="awaiting_checks" { print $1 }' <<<"$jobs")
+	[[ -z $running ]] || refuse "lanes-running ${running//$'\n'/ }"
+	[[ -z $stale ]] || log "rows with no session are not running: ${stale//$'\n'/ }"
+	[[ -z $parked ]] || log "lanes that hold no process: ${parked//$'\n'/ }"
+}
 # Lists only work that may still be in the failed state: a binary-only swap
 # never mentions the gjc pin or the current link.
 manual() {
 	log "manual: stop ${UNITS[*]}"
-	log "manual: move each file in $B/bin back to $BIN"
+	if ((INSTALLING)); then
+		log "manual: move each file in $B/bin back to $BIN"
+	else
+		log "manual: move each file in $B/bin that is missing from $BIN back there"
+	fi
 	if [[ -n $GJC ]]; then
 		if [[ -e $B/gjc/$PIN ]]; then
 			log "manual: move $STATE/gjc/$PIN aside and move $B/gjc/$PIN back"
@@ -254,7 +279,7 @@ manual() {
 		log "manual: in $BROKER_AGENT replace each of [$BROKER_HAD ] still in $BS/agent with that copy; remove any other of [ ${BROKER_ENTRIES[*]} ]"
 		log "manual: replace $STATE/broker/provision with $BS/provision"
 	fi
-	log "manual: env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP"
+	((!GW_STARTED)) || log "manual: env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP"
 	log "manual: start ${UNITS[*]}"
 }
 rollback_failed() {
@@ -304,8 +329,13 @@ rollback() {
 	fi
 	rm -rf -- "$BS"
 	# A release may have migrated the schema; the previous binary refuses a
-	# newer one, so the database goes back with the binaries.
-	nex "$BIN/$GW" restore "$BACKUP" >>"$R" 2>&1 || rollback_failed restore-db
+	# newer one, so the database goes back with the binaries. Before the new
+	# gateway starts nothing has touched it, and it holds rows newer than the backup.
+	if ((GW_STARTED)); then
+		nex "$BIN/$GW" restore "$BACKUP" >>"$R" 2>&1 || rollback_failed restore-db
+	else
+		log "database kept: the new gateway was never started"
+	fi
 	for u in "${UNITS[@]}"; do systemctl --user start "$u" || rollback_failed "start $u"; done
 	health || rollback_failed health-after-rollback
 	log "RESULT ROLLED_BACK backup=$BACKUP status=$S"
@@ -406,25 +436,8 @@ if ((!TEST)); then
 	fi
 fi
 
-# 2. No lane may be running. A job is running while its state is running and it
-# has a stored session id; parked, stalled and checks-waiting lanes hold no
-# process, and rows with no session are reported, not treated as running.
-jobs=$(
-	offset=0
-	while :; do
-		page=$(nex "$CLI" work jobs --limit 100 --offset "$offset" 2>/dev/null) || exit 1
-		[[ -z $page ]] && break
-		printf '%s\n' "$page"
-		offset=$((offset + 100))
-	done
-) || refuse gateway-unreachable
-running=$(awk '$2=="running" { if (match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
-stale=$(awk '$2=="running" { if (!match($0, / session=[^-][^ ]*/)) print $1 }' <<<"$jobs")
-parked=$(awk '$2=="awaiting_operator"||$2=="stalled"||$2=="awaiting_checks" { print $1 }' <<<"$jobs")
-[[ -z $running ]] || refuse "lanes-running ${running//$'\n'/ }"
-[[ -z $stale ]] || log "rows with no session are not running: ${stale//$'\n'/ }"
-[[ -z $parked ]] || log "lanes that hold no process: ${parked//$'\n'/ }"
-
+# 2. No lane may be running; checked again after the backup.
+check_lanes
 check_broker_manifest
 
 # 3. Take the restore point from the running gateway.
@@ -432,6 +445,9 @@ mkdir -p "$B/bin" || refuse "backup-dir $B"
 : >"$R"
 nex "$CLI" ops backup "$BACKUP" >>"$R" 2>&1 || refuse "ops-backup-failed"
 log "backup $BACKUP"
+
+# A lane admitted while the backup ran would be stopped with the units.
+check_lanes
 
 # 4. The rollback acts on what this process holds: DESTS, HAD_GJC, CURRENT and
 # BROKER_HAD. The log line is for a person recovering from a killed swap.
@@ -478,7 +494,10 @@ if ((BROKER_PROVISION)); then
 fi
 
 # 7. Start, then poll the units and the gateway readiness.
-for u in "${UNITS[@]}"; do systemctl --user start "$u" && log "started $u"; done
+for u in "${UNITS[@]}"; do
+	[[ $u != *-gateway ]] || GW_STARTED=1
+	systemctl --user start "$u" && log "started $u"
+done
 
 health && {
 	trap '' INT TERM HUP
