@@ -15,7 +15,6 @@ Usage:
 """
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -71,20 +70,6 @@ def gh_api_items(endpoint, jq):
 
 def failed_names(checks):
     return sorted(item["name"] for item in checks if item["conclusion"] in FAILED)
-
-
-def fingerprint(body):
-    signal = {
-        "state": body["state"],
-        "draft": body["draft"],
-        "head": body["head"],
-        "review": body["review"],
-        "failed": failed_names(body["checks"]),
-        "reviews": sorted((item.get("id"), item.get("state")) for item in body["reviews"]),
-        "review_comments": sorted(item.get("id") for item in body["review_comments"]),
-        "issue_comments": sorted(item.get("id") for item in body["issue_comments"]),
-    }
-    return hashlib.sha256(json.dumps(signal, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def snapshot(repo, pr):
@@ -161,11 +146,9 @@ def note(kind, body, previous):
 def decide(state, body):
     if body["state"] in ("CLOSED", "MERGED"):
         return "closed"
-    if "fingerprint" not in state:
+    if "reviews" not in state:
         return "started"
-    if state["fingerprint"] == fingerprint(body) or not needs_note(state, body):
-        return "quiet"
-    return "changed"
+    return "changed" if needs_note(state, body) else "quiet"
 
 
 def main(argv):
@@ -197,7 +180,6 @@ def main(argv):
     if kind == "closed":
         state["stopped"] = kind
     state.update(
-        fingerprint=fingerprint(body),
         reviews=body["reviews"],
         review_comments=body["review_comments"],
         failed=failed_names(body["checks"]),
