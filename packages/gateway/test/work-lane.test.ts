@@ -21537,6 +21537,39 @@ test("a FirstMate correction carries the unknown-helper warning, as a resume doe
 	expect(preamble).not.toContain("Live helper jobs");
 });
 
+test("a correction refused busy, then retried and approved, does not hold the release", async () => {
+	const f = await approvalFixture();
+	const input = correctionInput(f, f.start.opRef);
+	await refuseCorrectionBusy(f, input);
+	const retry = await f.manager.startFirstmateCorrection(input);
+	if (!retry.started) throw new Error("the retry was refused after a busy send");
+	f.port.complete(retry.opRef, "corrected");
+	await until(() => Boolean(f.db.work.workAttemptGet(retry.opRef)?.settledAt));
+	await f.port.runExclusive(retry.sessionKey, async () => {});
+	const approval = await approvalInput(f, retry.opRef);
+	const approved = await f.manager.approveFirstmate(approval);
+	if (!approved.recorded) throw new Error(approved.reason);
+	const refused = f.owner.attemptsForTask(f.assignment.taskId)[1]!.opRef;
+	const { decision: _decision, evidence: _evidence, ...binding } = approval;
+	const request: WorkFirstmateRetireParams = {
+		firstmate: {
+			...binding,
+			messageId: "release-message",
+			approvalId: approved.approval.approvalId,
+			action: "release_session_preserve_work",
+		},
+	};
+	settleReportDelivery(f, f.start.opRef);
+	settleReportDelivery(f, retry.opRef);
+	// The refused attempt still owes its own report; only its missing acceptance is exempt.
+	const held = await f.manager.retireFirstmate(request);
+	expect(held).toMatchObject({ retired: false, reason: "release_obligations_unsettled" });
+	expect(JSON.stringify(held)).not.toContain("attempt_unsettled");
+	settleReportDelivery(f, refused);
+	expect(await f.manager.retireFirstmate(request)).toMatchObject({ retired: true });
+	expect(f.owner.released(f.assignment.name)).toBe(true);
+});
+
 test("FirstMate abandonment still refuses a lane-backed task before its attempt settles", async () => {
 	const f = await firstmateFixture();
 	await startWorker(f);

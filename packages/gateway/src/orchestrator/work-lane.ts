@@ -2603,7 +2603,8 @@ export class WorkLaneManager {
 				continue;
 			}
 			if (
-				!hasAcceptanceEvidence(runtime) ||
+				// A send proven never submitted has no acceptance to wait for; its report is still owed.
+				!(hasAcceptanceEvidence(runtime) || this.#db.work.firstmate.attemptNeverSubmitted(attempt.opRef)) ||
 				!runtime.settledAt ||
 				!runtime.terminal ||
 				runtime.output.disposition === "pending" ||
