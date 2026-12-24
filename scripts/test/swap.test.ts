@@ -99,7 +99,8 @@ esac
 }
 
 /**
- * A fake `mv`: fails for `FAIL_MV_SOURCE`, runs the `MV_HOOK` snippet before the
+ * A fake `mv`: fails for `FAIL_MV_SOURCE` and for the install onto
+ * `FAIL_INSTALL_DEST`, runs the `MV_HOOK` snippet before the
  * move of `MV_HOOK_SOURCE`, and can make the moved-file manifest unwritable
  * before a chosen move so the append after it fails.
  */
@@ -112,6 +113,10 @@ set -u
 if [[ -n "\${MV_HOOK:-}" && "\${1:-}" == "$MV_HOOK_SOURCE" ]]; then eval "$MV_HOOK"; fi
 if [[ -n "\${FAIL_MV_SOURCE:-}" && "\${1:-}" == "$FAIL_MV_SOURCE" ]]; then
   echo "injected mv failure" >&2
+  exit 1
+fi
+if [[ -n "\${FAIL_INSTALL_DEST:-}" && "$*" == *"/.swap-staging-"*" $FAIL_INSTALL_DEST" ]]; then
+  echo "injected install failure" >&2
   exit 1
 fi
 if [[ -n "\${BREAK_APPEND_SOURCE:-}" && "\${1:-}" == "$BREAK_APPEND_SOURCE" ]]; then
@@ -683,19 +688,45 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
 	});
 
+	test("a release file that cannot be read is refused before any stop", () => {
+		const h = makeHome({ prefix: false });
+		chmodSync(join(h.release, "gajaeway-admin"), 0o000);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		const text = output(result);
+		expect(text).toContain("RESULT REFUSED reason=stage-file gajaeway-admin");
+		expect(text).not.toContain("rolling back");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-gateway active");
+		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+		expect(readdirSync(h.bin).filter((name) => name.startsWith(".swap-staging-"))).toEqual([]);
+	});
+
 	test("an install failure after the stop rolls back instead of refusing", () => {
 		const h = makeHome({ prefix: false });
-		// Inventory sees the file; install cannot read it once the units are stopped.
-		chmodSync(join(h.release, "gajaeway-admin"), 0o000);
+		h.env.FAIL_INSTALL_DEST = join(h.bin, "gajaeway-admin");
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(1);
 		const text = output(result);
+		expect(text).toContain("swap failed stage=install-bin gajaeway-admin");
 		expect(text).toContain("RESULT ROLLED_BACK");
 		expect(text).not.toContain("REFUSED");
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
-		// No prefix existed before, so the failed one is removed and no link is left.
+		// No prefix existed before, so the new one is moved out and no link is left.
 		expect(existsSync(join(h.state, "gjc", "0.23.3"))).toBe(false);
 		expect(existsSync(join(h.state, "gjc", "current"))).toBe(false);
+	});
+
+	test("a release rebuilt during the swap does not change what is installed", () => {
+		const h = makeHome();
+		const files = ["gajaeway", "gajaeway-gateway", "gajaeway-admin", "gajaeway-discord", "package.json"];
+		const tested = files.map((file) => readFileSync(join(h.release, file), "utf8"));
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway");
+		h.env.MV_HOOK = `for f in ${files.join(" ")}; do echo "# rebuilt" >>"${h.release}/$f"; done`;
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		expect(readFileSync(join(h.release, "gajaeway"), "utf8")).toContain("# rebuilt");
+		expect(files.map((file) => readFileSync(join(h.bin, file), "utf8"))).toEqual(tested);
 	});
 
 	test("a rollback that cannot stop a unit fails loudly with the manual steps", () => {

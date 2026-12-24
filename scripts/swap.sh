@@ -317,7 +317,6 @@ RELEASE=$(realpath -m -- "$RELEASE")
 
 # 1. Every binary the units run, plus the CLI and the pinned manifest, must be
 # in the release and installed under its own name before anything is stopped.
-PIN=$(jq -r '.gjc.version // empty' "$RELEASE/package.json" 2>/dev/null)
 FILES=() DESTS=()
 for name in gajaeway gajaeway-gateway gajaeway-discord gajaeway-admin package.json; do
 	[[ -f $RELEASE/$name ]] || refuse "release-file-missing $name"
@@ -335,6 +334,21 @@ while IFS= read -r name; do
 		DESTS+=("$name")
 	fi
 done < <(cd "$RELEASE" && find . -maxdepth 1 -type f -printf '%f\n' | sort)
+
+# 1a. Serialize the swap and copy the release next to the installed files. Every
+# later check reads these copies and the install renames them, so a release
+# rebuilt in the meantime changes nothing.
+command -v flock >/dev/null 2>&1 || refuse flock-missing
+: >>"$BIN/.swap.lock" || refuse "swap-lock $BIN/.swap.lock"
+exec 9>>"$BIN/.swap.lock" || refuse "swap-lock $BIN/.swap.lock"
+flock -n 9 || refuse swap-locked
+reclaim_stage
+STAGE=$(mktemp -d "$BIN/.swap-staging-XXXXXX") || refuse "staging-dir $BIN"
+printf '%s\n' "$$" >"$STAGE/.owner" || refuse "staging-owner $STAGE"
+for i in "${!DESTS[@]}"; do
+	install -m 0755 "${FILES[i]}" "$STAGE/${DESTS[i]}" || refuse "stage-file ${DESTS[i]}"
+done
+PIN=$(jq -r '.gjc.version // empty' "$STAGE/package.json" 2>/dev/null)
 if [[ -n $GJC ]]; then
 	[[ -n $PIN ]] || refuse "release-pin-missing $RELEASE/package.json"
 	[[ $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || refuse "release-pin-invalid $PIN"
@@ -358,7 +372,7 @@ if [[ -n $GJC ]]; then
 fi
 
 # 1b. Production may only take a build Promy has already run: the release's
-# gateway and CLI must be byte-identical to the ones the test install runs.
+# staged gateway and CLI must be byte-identical to the ones the test install runs.
 # PROMY_STATE and PROMY_GATEWAY_EXE exist so tests can point at fixtures; they
 # are ignored when either the state or the bin folder is production's, where the gateway hash comes from the
 # running process image and MainPID must be positive.
@@ -376,7 +390,7 @@ if ((!TEST)); then
 		promy_gw=/proc/$pid/exe
 	fi
 	hash() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
-	want_gw=$(hash "$RELEASE/gajaeway-gateway") want_cli=$(hash "$RELEASE/gajaeway")
+	want_gw=$(hash "$STAGE/$GW") want_cli=$(hash "$STAGE/gajaeway")
 	has_gw=$(hash "$promy_gw") has_cli=$(hash "$PROMY/bin/gajaeway")
 	if [[ -z $has_gw || -z $has_cli || $has_gw != "$want_gw" || $has_cli != "$want_cli" ]]; then
 		log "build-not-tested gateway release=${want_gw} promy=${has_gw:-missing}"
@@ -406,16 +420,9 @@ parked=$(awk '$2=="awaiting_operator"||$2=="stalled"||$2=="awaiting_checks" { pr
 
 check_broker_manifest
 
-# 3. Serialize the swap, then take the restore point from the running gateway.
-command -v flock >/dev/null 2>&1 || refuse flock-missing
-: >>"$BIN/.swap.lock" || refuse "swap-lock $BIN/.swap.lock"
-exec 9>>"$BIN/.swap.lock" || refuse "swap-lock $BIN/.swap.lock"
-flock -n 9 || refuse swap-locked
+# 3. Take the restore point from the running gateway.
 mkdir -p "$B/bin" || refuse "backup-dir $B"
 : >"$R"
-reclaim_stage
-STAGE=$(mktemp -d "$BIN/.swap-staging-XXXXXX") || refuse "staging-dir $BIN"
-printf '%s\n' "$$" >"$STAGE/.owner" || refuse "staging-owner $STAGE"
 nex "$CLI" ops backup "$BACKUP" >>"$R" 2>&1 || refuse "ops-backup-failed"
 log "backup $BACKUP"
 
@@ -452,9 +459,8 @@ if [[ -n $GJC ]]; then
 	log "gjc prefix $PIN replaced; previous under $B/gjc"
 fi
 INSTALLING=1
-for i in "${!DESTS[@]}"; do
-	install -m 0755 "${FILES[i]}" "$STAGE/${DESTS[i]}" && mv -f -- "$STAGE/${DESTS[i]}" "$BIN/${DESTS[i]}" ||
-		fail "install-bin ${DESTS[i]}"
+for dest in "${DESTS[@]}"; do
+	mv -f -- "$STAGE/$dest" "$BIN/$dest" || fail "install-bin $dest"
 done
 log "installed ${DESTS[*]}"
 
