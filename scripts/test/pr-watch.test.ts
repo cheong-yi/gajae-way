@@ -261,6 +261,28 @@ test("a slow GitHub ends in one error line inside the gateway's 30 second limit"
 	}
 }, 60_000);
 
+test("a large change prints counts, the first items and the link", () => {
+	const w = setup("OPEN");
+	try {
+		w.tick();
+		const long = "deep/".repeat(200);
+		for (let id = 1; id <= 600; id++) {
+			w.add("review_comments", { id, user: "reviewer-a", path: `${long}${id}.ts` });
+			w.add("reviews", { id, user: `reviewer-${id}`, state: "CHANGES_REQUESTED" });
+		}
+		w.checks(Array.from({ length: 100 }, (_, n) => run(`check-${n}-${"x".repeat(300)}`, "FAILURE")));
+		const line = w.tick();
+		expect(line).toStartWith("PR https://github.com/o/r/pull/7 changed.");
+		expect(line).toContain("Failed checks: 100 (check-0-");
+		expect(line).toContain("New reviews: 600 (reviewer-1 CHANGES_REQUESTED, ");
+		expect(line).toContain("New review comments: 600 (reviewer-a deep/");
+		expect(line.length).toBeLessThan(4096);
+		expect(w.tick()).toBe("");
+	} finally {
+		w.cleanup();
+	}
+});
+
 test("a state file for another pull request stops the watch and is left untouched", () => {
 	for (const stale of [
 		{ repo: "o/other", pr: 7 },

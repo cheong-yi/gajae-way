@@ -814,6 +814,46 @@ test("a blank script result does not submit an event", async () => {
 	}
 });
 
+test("a script that fails, times out or prints too much reports the failure once and never its output", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-script-failure-"));
+	try {
+		const script = join(root, "poll.sh");
+		for (const [command, reason] of [
+			["exit 1", "exit code 1"],
+			["echo partial; exit 1", "exit code 1"],
+			// The child keeps stdout open after the shell is killed.
+			["echo partial; sleep 3; echo late", "no result after 0.3 seconds"],
+			["echo partial; printf '%65536s' ''", "more than 65536 characters"],
+		] as const) {
+			await writeFile(script, `#!/bin/sh\n[ -e ${root}/ok ] && { echo fine; exit 0; }\n${command}\n`, { mode: 0o755 });
+			const results: [string, boolean][] = [];
+			const stop = await startScript([script], 50, root, (text, complete) => results.push([text, complete]), 300);
+			await Bun.sleep(1_000);
+			expect(results).toHaveLength(1);
+			expect(results[0]?.[0]).toContain(reason);
+			expect(results[0]?.[0]).not.toContain("partial");
+			expect(results[0]?.[1]).toBe(false);
+			// After a success the same failure is news again.
+			await writeFile(join(root, "ok"), "");
+			for (let i = 0; i < 100 && results.length < 2; i++) await Bun.sleep(20);
+			await rm(join(root, "ok"));
+			for (let i = 0; i < 100 && results.at(-1)?.[1] !== false; i++) await Bun.sleep(20);
+			await stop();
+			expect(results[1]).toEqual(["fine\n", true]);
+			expect(results.at(-1)?.[0]).toBe(results[0]?.[0]);
+		}
+		await writeFile(script, "#!/bin/sh\necho fine\n", { mode: 0o755 });
+		const results: string[] = [];
+		const stop = await startScript([script], 50, root, (text) => results.push(text));
+		await rm(script);
+		for (let i = 0; i < 100 && !results.some((text) => text.includes("failed")); i++) await Bun.sleep(20);
+		await stop();
+		expect(results.at(-1)).toContain("failed");
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+}, 30_000);
+
 test("startup disables a persisted script monitor refused by the guard instead of failing", async () => {
 	const root = await mkdtemp(join(tmpdir(), "gajaeway-runtime-refused-"));
 	const originalError = console.error;

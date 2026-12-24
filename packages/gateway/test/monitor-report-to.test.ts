@@ -9,6 +9,7 @@ import { DeliveryService } from "../src/delivery/delivery";
 import { FunctionalReadiness } from "../src/functional-readiness";
 import { MONITOR_AUTHORING_HEADER, MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
+import { MonitorRuntime } from "../src/monitors/runtime";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder, sessionPortFromScript } from "./session-port.fake";
@@ -842,6 +843,53 @@ test("a script monitor with publication none and explicit reportTo delivers stdo
 		expect(event).toBeDefined();
 		expect(registry.get(event!.monitor_id)?.reportTo).toEqual(target);
 	} finally {
+		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a failed script reaches its explicit reportTo as a failure without its partial output", async () => {
+	const { home, database } = await openTestStore();
+	let propagator: MonitorPropagator | undefined;
+	let runtime: MonitorRuntime | undefined;
+	try {
+		for (const [name, body] of [
+			["silent", "exit 1"],
+			["partial", "echo half; exit 1"],
+		] as const)
+			writeFileSync(join(home, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+		const registry = new MonitorRegistry(database);
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		runtime = new MonitorRuntime({ scriptRoot: home } as never, registry, propagator);
+		const origins = ["silent", "partial"].map((name) => {
+			const reportTo = { ...target, conversationId: name };
+			registry.add({
+				name,
+				trigger: { kind: "script", command: [join(home, name)], intervalMs: 60_000 },
+				eventTypes: ["pr.changed"],
+				burstPolicy: "serialize",
+				reportTo,
+				publication: { kind: "none" },
+			});
+			return originKey(reportTo);
+		});
+		await runtime.start();
+		for (const origin of origins) {
+			for (let i = 0; i < 100 && !database.inbox.pendingOldest(origin); i++) await Bun.sleep(20);
+			const report = database.inbox.pendingOldest(origin);
+			expect(report?.body).toContain("The monitor script failed: exit code 1.");
+			expect(report?.body).not.toContain("half");
+		}
+	} finally {
+		await runtime?.stop();
 		await propagator?.drain();
 		database.close();
 		await rm(home, { recursive: true, force: true });

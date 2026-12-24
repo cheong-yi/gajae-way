@@ -125,8 +125,14 @@ def needs_note(previous, body):
     return bool(set(body["failed"]) - set(known or []))
 
 
+def listed(items):
+    """The count and the first items, so a note stays short. The note's link has the rest."""
+    more = ", ..." if len(items) > 8 else ""
+    return f"{len(items)} ({', '.join(item[:120] for item in items[:8])}{more})" if items else "none"
+
+
 def note(kind, body, previous):
-    failed = ", ".join(body["failed"][:8]) or "none"
+    failed = listed(body["failed"])
     if kind == "closed":
         return (
             f"PR {body['url']} is {body['state'].lower()}. "
@@ -140,12 +146,12 @@ def note(kind, body, previous):
         )
     old_reviews = {item.get("id") for item in previous.get("reviews") or []}
     old_comments = {item.get("id") for item in previous.get("review_comments") or []}
-    new_reviews = ", ".join(
+    new_reviews = listed([
         f"{item.get('user')} {item.get('state')}" for item in body["reviews"] if item.get("id") not in old_reviews
-    ) or "none"
-    new_comments = ", ".join(
+    ])
+    new_comments = listed([
         f"{item.get('user')} {item.get('path')}" for item in body["review_comments"] if item.get("id") not in old_comments
-    ) or "none"
+    ])
     return (
         f"PR {body['url']} changed. Head {body['head']}. State {body['state']}, draft {body['draft']}. "
         f"Failed checks: {failed}. New reviews: {new_reviews}. New review comments: {new_comments}."
