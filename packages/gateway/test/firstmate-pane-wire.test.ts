@@ -1289,3 +1289,39 @@ test("a pane whose provenance is damaged takes no edit or preflight, like chat.s
 		await g.cleanup();
 	}
 }, 30_000);
+
+test("no enabled monitor can be pointed at a closed pane", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const spec = {
+			name: "late-watch",
+			trigger: { kind: "cron", schedule: "0 0 1 1 *" },
+			eventTypes: ["pr.review"],
+		};
+		const disabled = await g.request<{ monitorId: string }>("monitor.add", {
+			...spec,
+			reportTo: paneChild,
+			enabled: false,
+		});
+		const elsewhere = await g.request<{ monitorId: string }>("monitor.add", { ...spec, reportTo: g.assignment.thread });
+		expect(await g.abandon()).toEqual({ abandoned: true, name: "pane" });
+		const refused = { code: "invalid_params", message: expect.stringContaining("closed FirstMate pane") };
+		for (const [verb, params] of [
+			["monitor.add", { ...spec, reportTo: paneChild }],
+			// With no reportTo the report follows the channel target.
+			["monitor.add", { ...spec, channelTarget: { origin: paneChild } }],
+			["monitor.update", { monitorId: disabled.monitorId, enabled: true }],
+			["monitor.update", { monitorId: elsewhere.monitorId, reportTo: paneChild }],
+		] as const)
+			await expect(g.request(verb, params)).rejects.toMatchObject(refused);
+		const registry = new MonitorRegistry(g.db);
+		expect(registry.reportingTo(g.childKey)).toEqual([]);
+		expect(registry.get(elsewhere.monitorId)?.reportTo).toEqual(g.assignment.thread);
+		// A disabled monitor reports nowhere, so it can still be edited.
+		await g.request("monitor.update", { monitorId: disabled.monitorId, name: "renamed" });
+		expect(registry.get(disabled.monitorId)?.name).toBe("renamed");
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);

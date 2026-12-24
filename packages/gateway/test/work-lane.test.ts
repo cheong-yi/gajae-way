@@ -7518,6 +7518,41 @@ test("FirstMate idle sweep leaves a watched pane and resumes after the monitor i
 	expect(pane.closes).toEqual(["a"]);
 });
 
+test("a monitor added while the idle sweep closes the pane keeps the task; an explicit abandonment still ends it", async () => {
+	const wired = monitorReportWiring();
+	const { pane, closePane } = scriptedPane();
+	pane.busy = false;
+	let watch = () => {};
+	const f = await releaseFixture(true, false, true, {
+		...wired.options,
+		closePane: async (name) => {
+			const close = await closePane(name);
+			watch();
+			return close;
+		},
+	});
+	const registry = wired.attach(f.db);
+	const targetKey = originKey(workerParent(f.assignment));
+	watch = () => {
+		registry.add({
+			name: "late-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["pr.review"],
+			reportTo: workerParent(f.assignment),
+		});
+	};
+	ageWorker(f);
+	await f.manager.sweepFirstmate();
+	expect(f.owner.abandoned("a")).toBe(false);
+	expect(registry.reportingTo(targetKey)).toHaveLength(1);
+	expect(pane).toMatchObject({ closes: ["a"], commits: 0, releases: 1 });
+	// The watch now reserves the task, so the next sweep does not even try.
+	await quietFirstmateSweep(f);
+	expect(pane.closes).toEqual(["a"]);
+	expect(await f.manager.abandonFirstmate("a")).toEqual({ abandoned: true, name: "a" });
+	expect(pane.commits).toBe(1);
+});
+
 test("FirstMate check-driven corrections stop at the hard bound", async () => {
 	const checks = scriptedChecks({ prNumber: 612, status: "pending", failingChecks: [] });
 	const f = await firstmateFixture({ checkStatusClient: checks.client });

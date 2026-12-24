@@ -2171,9 +2171,7 @@ export class WorkLaneManager {
 	 * The abandonment re-proves every nomination under the lock.
 	 */
 	#firstmateSweepDue(name: string, now: number): SweepNomination | undefined {
-		// An enabled monitor reporting into the pane keeps the task reserved until it is removed.
-		const pane = readLanePane(this.#db, name);
-		if (pane && this.#options.monitorsReportingTo?.(originKey(pane.childOrigin)).length) return undefined;
+		if (this.#paneWatched(name)) return undefined;
 		const lane = this.#options.lanes.activeLanes(now).find((candidate) => candidate.name === name);
 		if (lane) {
 			const reason = this.#options.lanes.boundSweepReason(name, now);
@@ -2196,6 +2194,12 @@ export class WorkLaneManager {
 		return Number.isFinite(at) && now - at >= this.#options.lanes.idleRetireMs
 			? { sessionId: "", reason: "idle", now }
 			: undefined;
+	}
+
+	/** An enabled monitor reporting into the pane keeps the task reserved until it is removed. */
+	#paneWatched(name: string): boolean {
+		const pane = readLanePane(this.#db, name);
+		return pane !== undefined && !!this.#options.monitorsReportingTo?.(originKey(pane.childOrigin)).length;
 	}
 
 	/**
@@ -2259,7 +2263,11 @@ export class WorkLaneManager {
 					pane = await this.#closePane(name);
 					return pane ? undefined : PANE_BUSY;
 				},
-				closed: () => (pane?.interrupted() ? PANE_BUSY : undefined),
+				closed: () => {
+					if (pane?.interrupted()) return PANE_BUSY;
+					// A watch added while the sessions closed holds the sweep, as it would have before.
+					return nomination && this.#paneWatched(name) ? "reservation no longer qualifies for abandonment" : undefined;
+				},
 				commit: (tx) => {
 					pane?.commit(tx);
 					const at = this.#at();

@@ -17,6 +17,7 @@ import {
 	type TriggerSpec,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
+import { paneKeyClosed } from "../orchestrator/firstmate-pane";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
@@ -288,6 +289,7 @@ export class MonitorRegistry {
 			reportTo,
 			publication,
 		};
+		this.#assertReportTarget(record);
 		const publicationJson = spec.publication ? JSON.stringify(spec.publication) : null;
 		// Slot admission clamps to the persisted timestamp, including the first millisecond.
 		const persistedCreatedAt = this.#database.transaction((tx) => {
@@ -338,6 +340,11 @@ export class MonitorRegistry {
 			return insertedAt;
 		});
 		return { ...record, createdAt: persistedCreatedAt };
+	}
+	/** A closed pane answers nothing, so no enabled monitor may report to it. */
+	#assertReportTarget(monitor: Pick<MonitorRecord, "enabled" | "reportTo">): void {
+		if (monitor.enabled && monitor.reportTo && paneKeyClosed(this.#database, originKey(monitor.reportTo)))
+			throw new Error("reportTo is a closed FirstMate pane");
 	}
 	list(): MonitorRecord[] {
 		return this.#scan().records;
@@ -542,6 +549,7 @@ export class MonitorRegistry {
 			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			this.#assertReportTarget(updated);
 			// Never persist the inferred mode as an explicit publication on unrelated edits.
 			const publicationJson =
 				patch.publication !== undefined
