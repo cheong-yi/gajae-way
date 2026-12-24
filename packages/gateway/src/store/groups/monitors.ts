@@ -1933,6 +1933,17 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.all(monitorId) as MonitorEventDbRow[];
 	}
 
+	/** Whether an event has neither a stored result, which is reported in the same transaction, nor a terminal end. */
+	eventInFlight(monitorId: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					`SELECT 1 FROM monitor_events WHERE monitor_id = ? AND stage IN (${IN_FLIGHT_MONITOR_STAGES}) AND ${REPLAYABLE_MONITOR} LIMIT 1`,
+				)
+				.get(monitorId) !== null
+		);
+	}
+
 	slotsDelete(tx: WriteTx, monitorId: string): number {
 		return this.#db.prepare("DELETE FROM monitor_slots WHERE monitor_id = ?").run(tx, monitorId).changes;
 	}

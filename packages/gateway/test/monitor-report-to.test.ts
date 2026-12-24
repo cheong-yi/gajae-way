@@ -977,6 +977,10 @@ test("a merged PR ends its watch without an answer from the conversation it repo
 		});
 		expect(registry.reportingTo(originKey(target))).toHaveLength(1);
 		await runtime.start();
+		// The watch ends before its report is written, and it reserves the conversation until then.
+		for (let i = 0; i < 1_000 && registry.get(monitorId)?.enabled; i++) await Bun.sleep(5);
+		expect(database.inbox.pendingOldest(originKey(target))).toBeUndefined();
+		expect(registry.reportingTo(originKey(target))).toHaveLength(1);
 		for (let i = 0; i < 250 && !database.inbox.pendingOldest(originKey(target)); i++) await Bun.sleep(20);
 		expect(database.inbox.pendingOldest(originKey(target))?.body).toContain("pull/7 is merged.");
 		// Nobody answered the report, and the conversation is no longer reserved by the watch.

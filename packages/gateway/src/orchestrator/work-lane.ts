@@ -695,7 +695,7 @@ export interface WorkLaneManagerOptions {
 	/** Closes a FirstMate lane's pane before its owner decision reaches the native retire. */
 	/** One idle-fenced pane close attempt, held until the task's end commits. Undefined when the pane is busy. */
 	readonly closePane?: (name: string) => Promise<PaneClose | undefined>;
-	/** Enabled monitor ids whose `reportTo` is this conversation origin key. */
+	/** Ids of the monitors that can still report to this conversation origin key. */
 	readonly monitorsReportingTo?: (targetKey: string) => readonly string[];
 	/** `reportTo` origin key of a monitor, or undefined when the monitor is unknown. */
 	readonly monitorReportTo?: (monitorId: string) => string | undefined;
@@ -2196,7 +2196,7 @@ export class WorkLaneManager {
 			: undefined;
 	}
 
-	/** An enabled monitor reporting into the pane keeps the task reserved until it is removed. */
+	/** A monitor that can still report into the pane keeps the task reserved. */
 	#paneWatched(name: string): boolean {
 		const pane = readLanePane(this.#db, name);
 		return pane !== undefined && !!this.#options.monitorsReportingTo?.(originKey(pane.childOrigin)).length;

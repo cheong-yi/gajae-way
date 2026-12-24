@@ -7553,6 +7553,39 @@ test("a monitor added while the idle sweep closes the pane keeps the task; an ex
 	expect(pane.commits).toBe(1);
 });
 
+test("the sweep waits for the final report of a watch that already ended", async () => {
+	const wired = monitorReportWiring();
+	const { pane, closePane } = scriptedPane();
+	pane.busy = false;
+	const f = await releaseFixture(true, false, true, { ...wired.options, closePane });
+	const registry = wired.attach(f.db);
+	const { monitorId } = registry.add({
+		name: "ended-watch",
+		trigger: { kind: "cron", schedule: "*/5 * * * *" },
+		eventTypes: ["pr.changed"],
+		reportTo: workerParent(f.assignment),
+	});
+	// The final line is stored and the watch is disabled, but its report is not in the pane's inbox yet.
+	const eventId = crypto.randomUUID();
+	f.db.transaction((tx) => {
+		f.db.monitors.eventCreate(tx, {
+			eventId,
+			monitorId,
+			eventType: "pr.changed",
+			payloadJson: "{}",
+			firedAt: new Date().toISOString(),
+		});
+		f.db.monitors.disable(tx, monitorId);
+	});
+	ageWorker(f);
+	await quietFirstmateSweep(f);
+	expect(pane.closes).toEqual([]);
+	f.db.transaction((tx) => f.db.monitors.eventTerminalFail(tx, eventId, "monitor_removed", "ended"));
+	await f.manager.sweepFirstmate();
+	expect(f.owner.abandoned("a")).toBe(true);
+	expect(registry.get(monitorId)).toBeDefined();
+});
+
 test("FirstMate check-driven corrections stop at the hard bound", async () => {
 	const checks = scriptedChecks({ prNumber: 612, status: "pending", failingChecks: [] });
 	const f = await firstmateFixture({ checkStatusClient: checks.client });
