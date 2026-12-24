@@ -21524,6 +21524,19 @@ test("a new FirstMate task on an abandoned lane name is refused before any write
 	expect(f.owner.assignment("b")).toEqual(renamed);
 });
 
+test("a FirstMate correction carries the unknown-helper warning, as a resume does", async () => {
+	const f = await firstmateFixture();
+	const original = await startWorker(f);
+	await settleFirstmateSetup(f, original.opRef);
+	f.port.hostJobs.set(original.sessionId, new Error("runtime.jobs.list timed out"));
+	const corrected = await f.manager.startFirstmateCorrection(correctionInput(f, original.opRef));
+	expect(corrected).toMatchObject({ started: true, sessionId: original.sessionId });
+	const preamble = f.port.sends.at(-1)?.systemPreamble ?? "";
+	expect(preamble).toContain("could not be verified");
+	expect(preamble).toContain("Do not assume they exited or start duplicate work");
+	expect(preamble).not.toContain("Live helper jobs");
+});
+
 test("FirstMate abandonment still refuses a lane-backed task before its attempt settles", async () => {
 	const f = await firstmateFixture();
 	await startWorker(f);

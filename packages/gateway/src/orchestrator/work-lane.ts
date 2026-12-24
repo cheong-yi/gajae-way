@@ -3790,14 +3790,15 @@ export class WorkLaneManager {
 				state: job.state,
 				reason: `the job was aborted and is not resumed${job.escalations.length > 0 ? ` (${job.escalations.at(-1)})` : ""}`,
 			};
+		// A FirstMate correction is an explicit continuation by the secondmate, like resume=true.
+		const explicitContinuation = input.resume || correction !== undefined;
 		let helperJobs: HelperJobsProbe = { outcome: "known", jobs: [] };
 		const lastRecordedAttempt = job?.attempts.at(-1);
 		if (job && lastRecordedAttempt) {
 			const previousSessionId =
 				lastRecordedAttempt.sessionId || this.#db.bindings.getSessionRecord(sessionKey)?.sessionId;
 			helperJobs = await this.#runningHelperJobs(previousSessionId, job.lane.worktreePath);
-			// A FirstMate correction is an explicit continuation by the secondmate, like resume=true.
-			if (!input.resume && !correction) {
+			if (!explicitContinuation) {
 				if (helperJobs.outcome === "known" && helperJobs.jobs.length > 0)
 					return {
 						started: false,
@@ -4057,7 +4058,7 @@ export class WorkLaneManager {
 						const helperNotice =
 							helperJobs.outcome === "known" && helperJobs.jobs.length > 0
 								? runningHelperJobsNotice(helperJobs.jobs)
-								: input.resume && lastRecordedAttempt && helperJobs.outcome === "unknown"
+								: explicitContinuation && lastRecordedAttempt && helperJobs.outcome === "unknown"
 									? runningHelperJobsUnknownNotice()
 									: undefined;
 						if (helperNotice) {
