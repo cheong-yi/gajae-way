@@ -2829,11 +2829,15 @@ export class WorkLaneManager {
 		this.#assertFirstmateAdmission(assignment);
 		const admitted = assignment;
 		return this.#port.runExclusive(`work/firstmate/${admitted.worktree.path}`, async () => {
-			this.#db.work.firstmate.assertNotAbandoned(admitted);
-			this.#assertFirstmateAdmission(admitted);
-			// A repeated submission is a read-only replay, never a second write or Discord open.
-			if (this.#db.work.firstmate.assignment(admitted.name) === undefined)
-				this.#db.transaction((tx) => this.#db.work.firstmate.recordAssignment(tx, admitted));
+			// An ordinary lane binds under `work/admission`, so its checkout is seen here or refused there.
+			await this.#port.runExclusive("work/admission", async () => {
+				this.#live();
+				this.#db.work.firstmate.assertNotAbandoned(admitted);
+				this.#assertFirstmateAdmission(admitted);
+				// A repeated submission is a read-only replay, never a second write or Discord open.
+				if (this.#db.work.firstmate.assignment(admitted.name) === undefined)
+					this.#db.transaction((tx) => this.#db.work.firstmate.recordAssignment(tx, admitted));
+			});
 			return {
 				started: false as const,
 				personaOpened: true as const,

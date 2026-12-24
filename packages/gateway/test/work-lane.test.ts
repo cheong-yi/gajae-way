@@ -89,6 +89,7 @@ import { BrokerAuthorityError, type FirstmateAssignment, FirstmateStore, Store }
 import { validateWorkRuntime, WorkAttemptStateError, workAttemptReportId } from "../src/store/groups/work";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 import {
+	attachTestBrokerOwnership,
 	createOwnedSessionFixture,
 	initializeTestBrokerAuthority,
 	noRelay,
@@ -8504,6 +8505,61 @@ test("FirstMate shared admission reserves worktree before a competing native bin
 	expect(f.port.binds).toHaveLength(1);
 	expect(f.port.sendAttempts).toHaveLength(1);
 	expect(f.owner.assignment("a")).toEqual(f.assignment);
+});
+
+/** Binds record gateway ownership the way the broker port does, instead of the fixture's bare binding. */
+function ownDurably(f: Awaited<ReturnType<typeof firstmateFixture>>): void {
+	f.port.bind = async (input) => {
+		f.port.binds.push(input);
+		const sessionId = crypto.randomUUID();
+		f.port.setSessionState(sessionId, { repo: input.repo, live: true });
+		return { sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+	};
+	attachTestBrokerOwnership(f.db, f.port, join(f.directory, "agent"));
+}
+
+test("an assignment that arrives while an ordinary lane binds its checkout waits and is refused", async () => {
+	const f = await firstmateFixture();
+	ownDurably(f);
+	const entered = deferred<void>();
+	const release = deferred<void>();
+	const bind = f.port.bind;
+	f.port.bind = async (input) => {
+		entered.resolve();
+		await release.promise;
+		return await bind(input);
+	};
+	const native = f.manager.start({ name: "other", text: "ordinary", cwd: f.assignment.worktree.path }).then(
+		(result) => result,
+		(error: unknown) => error,
+	);
+	await entered.promise;
+	const assigning = f.manager.startFirstmate(f.assignment).then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+	await Bun.sleep(50);
+	release.resolve();
+	// The lane that was admitted first runs; the assignment is refused and records nothing.
+	expect(await native).toMatchObject({ started: true });
+	expect(f.port.sendAttempts).toHaveLength(1);
+	expect(await assigning).toMatchObject({ detail: { reason: "worktree_already_owned" } });
+	expect(f.owner.assignment(f.assignment.name)).toBeUndefined();
+});
+
+test("an ordinary lane on a checkout assigned first is refused before it binds a host", async () => {
+	const f = await firstmateFixture();
+	ownDurably(f);
+	const [assigned, native] = await Promise.allSettled([
+		f.manager.startFirstmate(f.assignment),
+		f.manager.start({ name: "other", text: "ordinary", cwd: f.assignment.worktree.path }),
+	]);
+	expect(assigned).toMatchObject({ status: "fulfilled", value: { personaOpened: true } });
+	expect(native).toMatchObject({ status: "rejected", reason: { detail: { reason: "worktree_already_assigned" } } });
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.db.bindings.getSessionRecord(workSessionKey("other"))?.sessionId ?? "").toBe("");
+	// The assignment stays usable: its replay is not blocked by a leftover host.
+	expect(await f.manager.startFirstmate(f.assignment)).toMatchObject({ personaOpened: true });
 });
 
 test("bind failures map causes and emit one redacted diagnostic each", async () => {
