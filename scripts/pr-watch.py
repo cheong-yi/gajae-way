@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Quiet pull request watch for a gateway script monitor.
 
-Prints only when the review signal changes, so the script trigger submits an event only then and the
-persona delivers it. A quiet tick prints nothing and calls no model.
+Writes a new line only when the review signal changes and saves it with the state it reports. Every run prints
+the saved line and exits with code 78. The gateway stores each line once, so a line it missed arrives on the next
+run and a quiet tick calls no model. The time in a line keeps two lines from being the same.
 
-Prints on: the first run, a new change request, a new inline review comment, a check or commit status that
+Writes a line on: the first run, a new change request, a new inline review comment, a check or commit status that
 newly failed or failed again on a new head, and the close or merge. A head change alone, a dismissal, an
 approval or an issue comment only updates the state file. There is no age limit: the watch ends only when
 the PR merges or closes, or when its monitor is removed. The close or merge prints the final line and exits
 with code 79, and the gateway then disables the monitor. Until it does, each run prints that line again. A
-GitHub error prints once per distinct error, and again only after a success.
+GitHub error is one line per distinct error, and again only after a success. It does not replace the saved line.
 
 Usage:
   pr-watch.py --repo OWNER/NAME --pr N --state /path/to/state.json
@@ -30,6 +31,8 @@ sys.dont_write_bytecode = True
 DEADLINE = time.monotonic() + 20
 # Tells the gateway that the watch is over: FINISHED_EXIT_CODE in packages/gateway/src/monitors/triggers/script.ts.
 FINISHED = 79
+# Tells the gateway that the line may be a repeat: REPEATED_EXIT_CODE in the same file.
+REPEATED = 78
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # One rule with packages/gateway/src/orchestrator/gh-checks.ts. ERROR is a commit status, the rest are check runs.
 FAILED = ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")
@@ -194,16 +197,18 @@ def main(argv):
         body = snapshot(args.repo, args.pr)
     except WatchError as error:
         if state.get("error") != str(error):
-            print(f"PR {args.repo}#{args.pr} watch cannot read GitHub: {error}.")
             state["error"] = str(error)
+            state["error_line"] = stamped(f"PR {args.repo}#{args.pr} watch cannot read GitHub: {error}.")
             save(path, state)
-        return
+        return repeat(state.get("error_line"))
     state.pop("error", None)
+    state.pop("error_line", None)
     kind = decide(state, body)
-    if kind != "quiet":
-        print(note(kind, body, state))
     if kind == "closed":
+        print(note(kind, body, state))
         sys.exit(FINISHED)
+    if kind != "quiet":
+        state["line"] = stamped(note(kind, body, state))
     state.pop("failed", None)
     state.update(
         reviews=body["reviews"],
@@ -212,6 +217,18 @@ def main(argv):
         head=body["head"],
     )
     save(path, state)
+    repeat(state.get("line"))
+
+
+def stamped(line):
+    return f"{line} Noted {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}."
+
+
+def repeat(line):
+    """Prints a saved line. A state file from an earlier version has none."""
+    if line:
+        print(line)
+        sys.exit(REPEATED)
 
 
 def save(path, state):

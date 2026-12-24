@@ -2,12 +2,12 @@
 
 ## What it is (user POV)
 
-A script monitor watches one pull request and prints a line only when the review signal changes. The gateway turns that line into one event, and the persona writes one short note. Every note pings the review bot only, never the owner and never a human. A quiet tick prints nothing, submits no event and calls no model. The watch has no age limit: it ends when the pull request merges or closes, when the owner says to give up, or when someone takes the pull request over. On the merge or close the script prints its final line, the gateway disables the monitor, and the persona removes it.
+A script monitor watches one pull request and writes a new line only when the review signal changes. The gateway turns that line into one event, and the persona writes one short note. Every note pings the review bot only, never the owner and never a human. A quiet tick prints the last line again with exit code 78, submits no event and calls no model. The watch has no age limit: it ends when the pull request merges or closes, when the owner says to give up, or when someone takes the pull request over. On the merge or close the script prints its final line, the gateway disables the monitor, and the persona removes it.
 
 ## Sub-features
 
 - `watch-first-note` posts the first note through the persona, mentioning the review bot only.
-- `watch-quiet` prints nothing on an unchanged tick and submits no event.
+- `watch-quiet` submits no event on an unchanged tick.
 - `watch-final` prints one final line on merge or close, and the gateway disables the monitor even when nobody answers.
 - `watch-remove` removes the monitor after that final line, or when the owner gives up or someone takes over.
 - `watch-no-age` keeps watching an old open pull request; no one-day limit ends it.

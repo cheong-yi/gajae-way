@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { expect, spyOn, test } from "bun:test";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -992,6 +992,206 @@ test("a merged PR ends its watch without an answer from the conversation it repo
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+async function scriptWatch(body: string, options: { overlap?: "queue" | "skip"; intervalMs?: number } = {}) {
+	const { home, database } = await openTestStore();
+	const registry = new MonitorRegistry(database);
+	const script = join(home, "watch.sh");
+	writeFileSync(script, `#!/bin/sh\n${body.replaceAll("HOME_DIR", home)}\n`, { mode: 0o755 });
+	const trigger = { kind: "script" as const, command: [script], intervalMs: options.intervalMs ?? 50 };
+	const { monitorId } = registry.add({
+		name: "watch",
+		trigger,
+		eventTypes: ["changed"],
+		overlap: options.overlap ?? "queue",
+		reportTo: target,
+		publication: { kind: "none" },
+	});
+	const open = () => {
+		const propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		return { propagator, runtime: new MonitorRuntime({ scriptRoot: home } as never, registry, propagator) };
+	};
+	let gateway = open();
+	const stop = async () => {
+		await gateway.runtime.stop();
+		await gateway.propagator.drain();
+	};
+	return {
+		home,
+		database,
+		registry,
+		trigger,
+		monitorId,
+		get runtime() {
+			return gateway.runtime;
+		},
+		get propagator() {
+			return gateway.propagator;
+		},
+		restart: async () => {
+			await stop();
+			gateway = open();
+			await gateway.runtime.start();
+		},
+		/** The lines the gateway holds, oldest first. */
+		held: () =>
+			database.monitors
+				.eventRows(monitorId, "oldest")
+				.filter((row) => row.stage !== "skipped")
+				.map((row) => (JSON.parse(row.payload_json) as { stdout: string }).stdout.trim()),
+		/** An event still in flight, and the call that ends it. */
+		block: () => {
+			const eventId = crypto.randomUUID();
+			database.transaction((tx) =>
+				database.monitors.eventCreate(tx, {
+					eventId,
+					monitorId,
+					eventType: "changed",
+					payloadJson: JSON.stringify({ stdout: "earlier" }),
+					firedAt: new Date().toISOString(),
+				}),
+			);
+			return () =>
+				database.transaction((tx) => database.monitors.eventTerminalFail(tx, eventId, "monitor_removed", "ended"));
+		},
+		until: async (done: () => boolean) => {
+			for (let i = 0; i < 250 && !done(); i++) await Bun.sleep(20);
+			expect(done()).toBe(true);
+		},
+		cleanup: async () => {
+			await stop();
+			database.close();
+			await rm(home, { recursive: true, force: true });
+		},
+	};
+}
+
+test("a final line is stored once and ends its watch, even when only the interval changed during the poll", async () => {
+	const w = await scriptWatch(
+		"echo x >>HOME_DIR/starts\nwhile [ ! -e HOME_DIR/gate ]; do sleep 0.02; done\necho final; exit 79",
+	);
+	try {
+		await w.runtime.start();
+		await w.until(() => existsSync(join(w.home, "starts")));
+		w.registry.update({ monitorId: w.monitorId, trigger: { ...w.trigger, intervalMs: 60 } });
+		const refreshed = w.runtime.refresh();
+		writeFileSync(join(w.home, "gate"), "");
+		await refreshed;
+		await Bun.sleep(300);
+		expect(w.held()).toEqual(["final"]);
+		expect(w.registry.get(w.monitorId)?.enabled).toBe(false);
+		// The owner turns the same watch on again: the same words are a new end.
+		w.registry.update({ monitorId: w.monitorId, enabled: true });
+		await w.runtime.refresh();
+		await w.until(() => w.registry.get(w.monitorId)?.enabled === false);
+		expect(w.held()).toEqual(["final", "final"]);
+	} finally {
+		await w.cleanup();
+	}
+});
+
+test("a gateway that dies right after it stored a final line does not store it again", async () => {
+	const w = await scriptWatch("echo final; exit 79");
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	// The process ends after the admission commits: nothing the runtime does next happens.
+	const died = spyOn(w.registry, "update").mockImplementation(() => {
+		throw new Error("died");
+	});
+	try {
+		await w.runtime.start();
+		await w.until(() => w.held().length > 0);
+		await w.runtime.stop();
+		died.mockRestore();
+		await w.restart();
+		await Bun.sleep(300);
+		expect(w.held()).toEqual(["final"]);
+		expect(w.registry.get(w.monitorId)?.enabled).toBe(false);
+	} finally {
+		died.mockRestore();
+		errors.mockRestore();
+		await w.cleanup();
+	}
+});
+
+test("a final line or a failure skipped behind an earlier event is submitted again", async () => {
+	for (const [body, line] of [
+		["echo final; exit 79", "final"],
+		["exit 1", "The monitor script failed: exit code 1."],
+	] as const) {
+		const w = await scriptWatch(body, { overlap: "skip" });
+		const errors = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const end = w.block();
+			await w.runtime.start();
+			await w.until(() => w.database.monitors.eventRows(w.monitorId).some((row) => row.stage === "skipped"));
+			expect(w.registry.get(w.monitorId)?.enabled).toBe(true);
+			end();
+			await w.until(() => w.held().length === 2);
+			expect(w.held()[1]).toContain(line);
+			await Bun.sleep(300);
+			expect(w.held()).toHaveLength(2);
+			expect(w.registry.get(w.monitorId)?.enabled).toBe(body === "exit 1");
+		} finally {
+			errors.mockRestore();
+			await w.cleanup();
+		}
+	}
+});
+
+test("a changed line the script saved but the gateway never stored arrives on a later poll, once", async () => {
+	const w = await scriptWatch("true", { overlap: "skip", intervalMs: 200 });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	const path = process.env.PATH;
+	try {
+		const view = (failed: boolean) =>
+			writeFileSync(
+				join(w.home, "view.json"),
+				JSON.stringify({
+					state: "OPEN",
+					headRefOid: "abc",
+					url: "https://github.com/o/r/pull/7",
+					statusCheckRollup: failed ? [{ __typename: "StatusContext", context: "ci", state: "FAILURE" }] : [],
+				}),
+			);
+		writeFileSync(join(w.home, "gh"), `#!/bin/sh\n[ "$1" = pr ] && cat ${w.home}/view.json\nexit 0\n`, { mode: 0o755 });
+		process.env.PATH = `${w.home}:${path}`;
+		const command = [
+			join(w.home, "pr-watch.py"),
+			...["--repo", "o/r", "--pr", "7", "--state", join(w.home, "pr-watch", "7.json")],
+		];
+		copyFileSync(join(import.meta.dir, "../../../scripts/pr-watch.py"), command[0] as string);
+		w.registry.update({ monitorId: w.monitorId, trigger: { ...w.trigger, command } });
+		view(false);
+		await w.runtime.start();
+		await w.until(() => w.database.inbox.pendingOldest(originKey(target)) !== undefined);
+		expect(w.held()).toHaveLength(1);
+		await w.runtime.stop();
+		// The script saves the change, and the gateway dies before it stores the line.
+		view(true);
+		Bun.spawnSync(command, { env: { PATH: process.env.PATH, HOME: w.home } });
+		const end = w.block();
+		await w.restart();
+		await w.until(() => w.database.monitors.eventRows(w.monitorId).some((row) => row.stage === "skipped"));
+		end();
+		await w.until(() => w.held().length === 3);
+		expect(w.held()[2]).toContain("Failed checks: 1 (ci).");
+		await Bun.sleep(600);
+		await w.restart();
+		await Bun.sleep(600);
+		expect(w.held()).toHaveLength(3);
+	} finally {
+		process.env.PATH = path;
+		errors.mockRestore();
+		await w.cleanup();
+	}
+}, 15_000);
 
 test("a channelTarget script monitor still runs an authoring session", async () => {
 	const { home, database } = await openTestStore();

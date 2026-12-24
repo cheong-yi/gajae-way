@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -814,6 +815,22 @@ export class MonitorPropagator {
 	}
 
 	/**
+	 * Submits a line of a script and returns whether the gateway now holds it, that is, an event that was not
+	 * skipped. A `once` line is known by its text and stored once. A `last` line disables its monitor in the
+	 * transaction that stores it, so no restart or refresh can store it again.
+	 */
+	submitLine(
+		monitorId: string,
+		eventType: string,
+		stdout: string,
+		{ once, last }: { readonly once: boolean; readonly last: boolean },
+	): boolean {
+		const key = createHash("sha256").update(stdout).digest("hex");
+		const eventId = this.#submit(monitorId, eventType, { stdout }, once ? { scope: "script", key } : undefined, last);
+		return this.#database.monitors.eventGet(eventId)?.stage !== "skipped";
+	}
+
+	/**
 	 * Admits a callback event idempotently by its stable source id and records any
 	 * callback context in the same transaction. A retried source event returns the
 	 * already-admitted event id without emitting or dispatching a second event.
@@ -838,11 +855,12 @@ export class MonitorPropagator {
 		payload: unknown,
 		idempotency?:
 			| {
-					readonly scope: "webhook" | "callback" | "native";
+					readonly scope: "webhook" | "callback" | "native" | "script";
 					readonly key: string;
 					readonly recordContext?: (tx: WriteTx) => void;
 			  }
 			| undefined,
+		last = false,
 	): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
@@ -865,9 +883,12 @@ export class MonitorPropagator {
 					? this.#database.monitors.callbackAdmit(tx, idempotency.key, row)
 					: idempotency.scope === "native"
 						? this.#database.monitors.nativeAdmit(tx, idempotency.key, row)
-						: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
+						: idempotency.scope === "script"
+							? this.#database.monitors.scriptAdmit(tx, idempotency.key, row)
+							: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
 				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
 			idempotency?.recordContext?.(tx);
+			if (last && !admitted.skippedBy) this.#database.monitors.disable(tx, monitorId);
 			return admitted;
 		});
 		if (!admission.created) return admission.eventId;

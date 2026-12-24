@@ -62,14 +62,19 @@ function setup(state: string) {
 	const add = (file: string, item: object) => appendFileSync(join(dir, `${file}.jsonl`), `${JSON.stringify(item)}\n`);
 	view(state);
 	for (const name of ["reviews.jsonl", "review_comments.jsonl"]) writeFileSync(join(dir, name), "");
-	const tick = (exitCode = 0) => {
+	const stored = new Set<string>();
+	/** One run as the gateway sees it: a line it already holds, printed again with exit code 78, is nothing new. */
+	const tick = (exitCode?: number) => {
 		const result = Bun.spawnSync(["python3", WATCH, "--repo", "o/r", "--pr", "7", "--state", join(dir, "state.json")], {
 			env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir, PR_DIR: dir },
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		expect(result.exitCode).toBe(exitCode);
-		return result.stdout.toString();
+		const line = result.stdout.toString();
+		expect(result.exitCode).toBe(exitCode ?? (line ? 78 : 0));
+		if (exitCode === undefined && stored.has(line)) return "";
+		stored.add(line);
+		return line;
 	};
 	const calls = () =>
 		existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").split("\n").length - 1 : 0;
@@ -307,7 +312,7 @@ test("a slow GitHub ends in one error line inside the gateway's 30 second limit"
 		// No single call is slow enough to fail; together they pass the limit.
 		writeFileSync(join(w.dir, "slow"), "11");
 		const started = Date.now();
-		expect(w.tick()).toBe("PR o/r#7 watch cannot read GitHub: TimeoutExpired.\n");
+		expect(w.tick()).toStartWith("PR o/r#7 watch cannot read GitHub: TimeoutExpired. Noted ");
 		expect(Date.now() - started).toBeLessThan(25_000);
 		rmSync(join(w.dir, "slow"));
 		expect(w.tick()).toStartWith("Watching PR https://github.com/o/r/pull/7.");

@@ -33,7 +33,7 @@ export class WebhookIdempotencyConflict extends Error {
 	}
 }
 
-function receiptKey(scope: "webhook" | "callback" | "native", monitorId: string, key: string): string {
+function receiptKey(scope: "webhook" | "callback" | "native" | "script", monitorId: string, key: string): string {
 	return `monitor_${scope}_receipt:${JSON.stringify([monitorId, key])}`;
 }
 
@@ -731,6 +731,10 @@ export class MonitorsGroup {
 		);
 	}
 
+	disable(tx: WriteTx, id: string): void {
+		this.#db.prepare("UPDATE monitors SET enabled = 0 WHERE monitor_id = ?").run(tx, id);
+	}
+
 	delete(tx: WriteTx, id: string): boolean {
 		this.reconcileCoverage(tx, id);
 		const state = this.coverage(id);
@@ -780,9 +784,18 @@ export class MonitorsGroup {
 		return this.#admit(tx, "native", key, row, true);
 	}
 
+	/** Admission of a script line that later runs print again. A skipped event keeps no receipt, so the next run retries. */
+	scriptAdmit(
+		tx: WriteTx,
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+	): { eventId: string; created: boolean; skippedBy?: string } {
+		return this.#admit(tx, "script", key, row, false);
+	}
+
 	#admit(
 		tx: WriteTx,
-		scope: "webhook" | "callback" | "native",
+		scope: "webhook" | "callback" | "native" | "script",
 		key: string,
 		row: Parameters<MonitorsGroup["eventCreate"]>[1],
 		conflictOnPayload: boolean,
@@ -803,7 +816,7 @@ export class MonitorsGroup {
 			return { eventId: receipt.eventId, created: false };
 		}
 		const skippedBy = this.eventCreate(tx, row);
-		this.#core.metaSet(metaKey, JSON.stringify({ eventId: row.eventId, hash }));
+		if (scope !== "script" || !skippedBy) this.#core.metaSet(metaKey, JSON.stringify({ eventId: row.eventId, hash }));
 		return { eventId: row.eventId, created: true, skippedBy };
 	}
 

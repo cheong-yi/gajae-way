@@ -899,6 +899,11 @@ async function gatedScripts(prefix: string) {
 			if (refuse.delete(monitorId)) throw new Error("refused");
 			submitted.push([monitorId, payload]);
 		},
+		submitLine: (monitorId: string, _type: string, stdout: string) => {
+			if (refuse.delete(monitorId)) throw new Error("refused");
+			submitted.push([monitorId, { stdout }]);
+			return true;
+		},
 	} as never);
 	const lines = (file: string) =>
 		nodeFs.existsSync(join(root, file)) ? nodeFs.readFileSync(join(root, file), "utf8").split("\n").length - 1 : 0;
