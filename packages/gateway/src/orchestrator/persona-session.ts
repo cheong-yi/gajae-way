@@ -3538,6 +3538,9 @@ class OriginActor {
 	 */
 	async applyModel(selection: GjcModelSelection, commit: () => void): Promise<ModelApplyResult> {
 		const selectionLabel = sanitizeDiagnosticDetail(describeModel(selection), 120);
+		// A pane close must see this command before the host it closed is up again.
+		if (this.#closing)
+			this.#touchHost(this.#manager.database.bindings.getSessionRecord(this.originKey)?.sessionId || undefined);
 		let binding: SessionBinding;
 		try {
 			binding = await this.#ensureSession(this.#epoch());

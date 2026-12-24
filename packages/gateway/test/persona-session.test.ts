@@ -9617,6 +9617,31 @@ test("an idle-fenced pane close refused with an unanswerable liveness probe stay
 	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
 });
 
+test("a /model command that is still resuming the closed host interrupts the pane close", async () => {
+	const resuming = Promise.withResolvers<void>();
+	const resumed = Promise.withResolvers<void>();
+	class GatedResumePort extends ScriptedSessionPort {
+		override async resume(input: Parameters<ScriptedSessionPort["resume"]>[0]) {
+			resuming.resolve();
+			await resumed.promise;
+			return await super.resume(input);
+		}
+	}
+	const port = new GatedResumePort();
+	await harness(port, {});
+	const send = await bindIdleSession(port);
+	const close = await manager!.closeIfIdle(KEY);
+	expect(close!.interrupted()).toBe(false);
+	port.setSessionState(send.sessionId, { live: false, deleted: false });
+	const command = manager!.runModelCommand(KEY, async (apply) => await apply("provider/model", () => {}));
+	await resuming.promise;
+	expect(close!.interrupted()).toBe(true);
+	resumed.resolve();
+	await command;
+	await close!.release();
+	expect(database!.bindings.getSessionRecord(KEY)?.sessionId).toBe(send.sessionId);
+});
+
 test("a pending message refuses the idle pane close and is answered once the fence drops", async () => {
 	const port = new ScriptedSessionPort();
 	await harness(port, {});
