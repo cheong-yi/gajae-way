@@ -56,29 +56,9 @@ function approvalRequest(approval: FirstmateApproval) {
 	return request;
 }
 
-/**
- * An approval hold names the one settled attempt an owner's approval may resolve. Opened when
- * a FirstMate attempt settles; a later settled attempt supersedes it.
- */
-export interface FirstmateApprovalHold {
-	readonly kind: "approval";
-	readonly key: string;
-	readonly taskId: string;
-	readonly opRef: string;
-	readonly ordinal: number;
-	readonly sessionId: string;
-	readonly epoch: number;
-	readonly state: "open" | "resolved" | "superseded";
-	readonly approvalId?: string;
-	readonly messageId?: string;
-}
-
 /** Lanes with a confirmed preserving release: the one definition every released-lane read uses. */
 const RELEASED_LANES =
 	"SELECT a.lane_name FROM firstmate_release_receipts r JOIN firstmate_release_intents i ON i.release_id = r.release_id JOIN firstmate_attempts a ON a.op_ref = i.op_ref";
-
-const HOLD_PREFIX = "firstmate-hold/";
-const holdPrefix = (name: string) => `${HOLD_PREFIX}approval/${name}/`;
 
 /** Why the task's checks cycle ended red, for the correction that answers it. */
 export interface FirstmateChecksRed {
@@ -134,42 +114,6 @@ export class FirstmateStore {
 		this.#db = core.groupDb("work");
 		this.#work = work;
 		this.#bindings = new BindingsGroup(core);
-	}
-
-	#holds(name: string): FirstmateApprovalHold[] {
-		const prefix = holdPrefix(name);
-		return this.#core.metaKeysInRange(prefix, `${prefix}\uffff`).map((key) => {
-			const hold = JSON.parse(this.#core.metaGet(key)!) as FirstmateApprovalHold;
-			firstmateAssert(hold.kind === "approval" && hold.key === key, "hold_corrupt");
-			return hold;
-		});
-	}
-
-	#putHold(tx: WriteTx, hold: FirstmateApprovalHold): void {
-		this.#core.assertActive(tx);
-		this.#core.metaSet(hold.key, receiptJson(hold));
-	}
-
-	approvalHolds(name: string): FirstmateApprovalHold[] {
-		return this.#holds(name);
-	}
-
-	/** Records the settled attempt as the lane's one open approval hold; earlier open holds are superseded. */
-	openApprovalHold(tx: WriteTx, name: string, attempt: FirstmateAttempt): void {
-		const key = `${holdPrefix(name)}${String(attempt.ordinal).padStart(10, "0")}`;
-		if (this.#core.metaGet(key) !== undefined) return;
-		for (const hold of this.approvalHolds(name))
-			if (hold.state === "open") this.#putHold(tx, { ...hold, state: "superseded" });
-		this.#putHold(tx, {
-			kind: "approval",
-			key,
-			taskId: attempt.taskId,
-			opRef: attempt.opRef,
-			ordinal: attempt.ordinal,
-			sessionId: attempt.sessionId,
-			epoch: attempt.epoch,
-			state: "open",
-		});
 	}
 
 	/** A confirmed preserving release: the lane keeps its records but no longer reserves its checkout or thread. */
@@ -394,15 +338,6 @@ export class FirstmateStore {
 				approval.messageId,
 				receiptJson(approval),
 			);
-		// The approval answers its attempt's hold; an outcome approval opens the one finish hold.
-		for (const hold of this.approvalHolds(approval.name))
-			if (hold.state === "open" && hold.opRef === approval.identity.opRef)
-				this.#putHold(tx, {
-					...hold,
-					state: "resolved",
-					approvalId: approval.approvalId,
-					messageId: approval.messageId,
-				});
 	}
 
 	releaseIntent(releaseId: string): FirstmateReleaseIntent | undefined {

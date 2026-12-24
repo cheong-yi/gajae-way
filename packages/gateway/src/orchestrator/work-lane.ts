@@ -1113,10 +1113,6 @@ export class WorkLaneManager {
 			}
 			const settled = this.#db.work.workAttemptSettle(tx, opRef, expectedVersion, record, patch, admission, checks);
 			if (!settled) return undefined;
-			// A settled FirstMate attempt is the one answer an owner approval may resolve. A close
-			// that never settled the receipt (force retirement with output still pending) opens none.
-			if (attribution && current.output.disposition !== "pending")
-				this.#db.work.firstmate.openApprovalHold(tx, current.sessionKey.slice("work/task/".length), attribution);
 			if (attribution && firstmatePointer !== undefined)
 				firstmate = this.#copyToFirstmate(
 					tx,
@@ -5987,7 +5983,7 @@ export class WorkLaneManager {
 			if (runtime.output.nextReadAt && this.#now() < Date.parse(runtime.output.nextReadAt)) return;
 			// FirstMate policy seam, upstream #827's rule for an unaccounted receipt: an uncertain
 			// read (reply record missing, read timeout) is not output loss. The attempt stays open
-			// and is re-read at a slow bounded rate, so no approval hold opens on an outcome nobody
+			// and is re-read at a slow bounded rate, so nobody approves an outcome nobody
 			// saw and a late receipt still settles it. Only a definitive answer ends the reads.
 			const holdUncertain = this.#db.work.firstmate.attempt(runtime.opRef) !== undefined;
 			if ((runtime.output.reads >= 3 && !holdUncertain) || runtime.terminal?.kind === "local") {

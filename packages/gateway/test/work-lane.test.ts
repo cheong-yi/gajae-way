@@ -4199,8 +4199,6 @@ test("pane silent terminal retains native silence evidence and posts nothing bes
 	expect(runtime.decision).toBe("suppressed");
 	expect(f.db.outbox.get(runtime.deliveryId)).toBeUndefined();
 	expect(f.db.outbox.rows().filter((row) => row.origin_key === workerParentKey(f.assignment))).toEqual([]);
-	// The settled result is still the one answer an owner approval may resolve.
-	expect(f.owner.approvalHolds(f.assignment.name).map((hold) => hold.state)).toEqual(["open"]);
 	expect(f.db.inbox.messageDisposition(workerParentKey(f.assignment), runtime.reportId)).toBeUndefined();
 	const before = f.notices.filter((payload) => payload.deliveryId === runtime.deliveryId).length;
 	await f.manager.recover();
@@ -4231,7 +4229,6 @@ for (const code of ["output_pending", "transport_error"] as const) {
 		// The fast budget is spent; the attempt stays open with only a slow recheck scheduled.
 		expect(runtime()).toMatchObject({ settledAt: null, output: { disposition: "pending", reads: 3 } });
 		expect(Date.parse(runtime().output.nextReadAt!) - clock).toBeGreaterThan(50_000);
-		expect(f.owner.approvalHolds(f.assignment.name)).toEqual([]);
 		expect(f.job().attempts.at(-1)?.endedAt).toBeUndefined();
 		expect(reads).toBe(3);
 		// A restart resumes the same open attempt on the durable slow clock.
@@ -4248,7 +4245,6 @@ for (const code of ["output_pending", "transport_error"] as const) {
 		await until(() => reads === 4);
 		await Bun.sleep(50);
 		expect(runtime()).toMatchObject({ settledAt: null, output: { disposition: "pending", reads: 3 } });
-		expect(f.owner.approvalHolds(f.assignment.name)).toEqual([]);
 		// The late receipt reconciles the attempt; the prompt was sent once.
 		late = true;
 		clock += 60_001;
@@ -4258,15 +4254,12 @@ for (const code of ["output_pending", "transport_error"] as const) {
 			output: { disposition: "available", excerpt: "late original" },
 		});
 		expect(f.job().attempts.at(-1)).toMatchObject({ endState: "completed" });
-		expect(f.owner.approvalHolds(f.assignment.name).map((hold) => [hold.state, hold.opRef])).toEqual([
-			["open", start.opRef],
-		]);
 		expect(f.port.sends.filter((send) => send.opRef === start.opRef)).toHaveLength(1);
 		expect(f.port.sends).toHaveLength(1);
 	});
 }
 
-test("FirstMate force retirement with a never-settled receipt opens no approval hold", async () => {
+test("FirstMate force retirement with a never-settled receipt settles its output as unavailable", async () => {
 	const f = await firstmateFixture();
 	const start = await startWorker(f);
 	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
@@ -4276,7 +4269,6 @@ test("FirstMate force retirement with a never-settled receipt opens no approval 
 	expect(await f.lanes.forceRetire(f.assignment.name)).toMatchObject({ retired: true });
 	expect(f.db.work.workAttemptGet(start.opRef)).toMatchObject({ output: { disposition: "unavailable" } });
 	expect(f.db.work.workAttemptGet(start.opRef)!.settledAt).not.toBeNull();
-	expect(f.owner.approvalHolds(f.assignment.name)).toEqual([]);
 });
 
 test("pane checks terminal event has its own replay identity and confirmed outcome release debt", async () => {
