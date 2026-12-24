@@ -43,7 +43,7 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
 TEST_HOME=/home/cheongnet/gajaeway/test-state-firstmate-20261015
 unset BIN STATE
-RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GJC_INSTALLING=0 GW_STARTED=0 MISSING=
+RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GJC_INSTALLING=0 RESTORE_OWED=0 MISSING=
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
@@ -259,7 +259,9 @@ check_lanes() {
 manual() {
 	log "manual: stop ${UNITS[*]}"
 	[[ -z $MISSING ]] || log "manual: $MISSING is missing; find that old copy before the next steps"
-	if ((INSTALLING)); then
+	if [[ -z $(ls -A -- "$B/bin") ]]; then
+		:
+	elif ((INSTALLING)); then
 		log "manual: move each file in $B/bin back to $BIN"
 	else
 		log "manual: move each file in $B/bin that is missing from $BIN back there"
@@ -280,7 +282,7 @@ manual() {
 		log "manual: in $BROKER_AGENT replace each of [$BROKER_HAD ] still in $BS/agent with that copy; remove any other of [ ${BROKER_ENTRIES[*]} ]"
 		log "manual: replace $STATE/broker/provision with $BS/provision"
 	fi
-	((!GW_STARTED)) || log "manual: env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP"
+	((!RESTORE_OWED)) || log "manual: env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP"
 	log "manual: start ${UNITS[*]}"
 }
 rollback_failed() {
@@ -337,8 +339,10 @@ rollback() {
 	# A release may have migrated the schema; the previous binary refuses a
 	# newer one, so the database goes back with the binaries. Before the new
 	# gateway starts nothing has touched it, and it holds rows newer than the backup.
-	if ((GW_STARTED)); then
+	if ((RESTORE_OWED)); then
 		nex "$BIN/$GW" restore "$BACKUP" >>"$R" 2>&1 || rollback_failed restore-db
+		# The old gateway may write from here on; a second restore would lose that.
+		RESTORE_OWED=0
 	else
 		log "database kept: the new gateway was never started"
 	fi
@@ -507,7 +511,7 @@ fi
 
 # 7. Start, then poll the units and the gateway readiness.
 for u in "${UNITS[@]}"; do
-	[[ $u != *-gateway ]] || GW_STARTED=1
+	[[ $u != *-gateway ]] || RESTORE_OWED=1
 	systemctl --user start "$u" && log "started $u"
 done
 

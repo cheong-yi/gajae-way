@@ -143,7 +143,7 @@ set -u
 here=$(dirname "$0")
 if [[ $1 == restore ]]; then
   echo "$2" >"$here/.restored"
-  cp "$2" "$GAJAEWAY_HOME/gateway.db"
+  cp "$2" "$GAJAEWAY_HOME/gateway.db" || exit 1
   exit 0
 fi
 if [[ $1 == broker-agent && $2 == provision ]]; then
@@ -760,15 +760,43 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
 	});
 
-	test("manual steps name the database restore only when the new gateway was started", () => {
-		for (const started of [false, true]) {
+	// `owed` is whether the database still has to go back when the rollback stops.
+	for (const [when, owed, arrange] of [
+		["before the new gateway was started", false, (h: Home) => ({ FAIL_MV_SOURCE: join(h.bin, "gajaeway") })],
+		[
+			"before the restore",
+			true,
+			() => ({
+				SYSTEMCTL_HOOK_AT: "start gajaeway-gateway",
+				SYSTEMCTL_HOOK: 'rm "$SWAP_STATE"/backups/swap-*/bin/gajaeway-admin',
+			}),
+		],
+		[
+			"during the restore",
+			true,
+			() => ({ SYSTEMCTL_HOOK_AT: "start gajaeway-gateway", SYSTEMCTL_HOOK: 'rm "$SWAP_STATE"/backups/swap-*.db' }),
+		],
+		[
+			"after the restore, at a unit start",
+			false,
+			(h: Home) => ({
+				SYSTEMCTL_HOOK_AT: "start gajaeway-broker",
+				SYSTEMCTL_HOOK: `[ -e "${h.bin}/.restored" ] && exit 1`,
+			}),
+		],
+		["after the restore, at the health check", false, () => ({})],
+	] as const) {
+		test(`a rollback that fails ${when} ${owed ? "names" : "does not name"} the database restore`, () => {
 			const h = makeHome({ binReady: "false", releaseReady: "false" });
-			if (!started) h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway");
+			Object.assign(h.env, arrange(h));
 			const result = swap(h, ["--gjc", h.stage]);
 			expect(result.exitCode).toBe(3);
-			expect(/manual: env .* restore /.test(output(result))).toBe(started);
-		}
-	});
+			const text = output(result);
+			expect(text).toContain("RESULT ROLLBACK_FAILED");
+			expect(/manual: env .* restore /.test(text)).toBe(owed);
+			expect(/manual: move each file in/.test(text)).toBe(when === "before the restore");
+		});
+	}
 
 	test("a lane waiting for checks does not block the swap", () => {
 		const h = makeHome({ jobs: "checks awaiting_checks session=abc accepted=x op=- prewalk=on last=- head=- /w\n" });

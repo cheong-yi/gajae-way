@@ -86,3 +86,15 @@ test("the operator documents keep the fork's swap section and FirstMate evidence
 		"\n- **Mapped FirstMate evidence is partial or unavailable:**",
 	);
 });
+
+test("the swap section describes the state and the restore that swap.sh has", () => {
+	const section = read("docs/deployment.md").split("\n## Swapping a release\n")[1]?.split("\n## ")[0] ?? "";
+	const script = read("scripts/swap.sh");
+	expect(section).not.toContain("swap-<stamp>/prior");
+	expect(section).toContain("only if the script had begun to start the new gateway");
+	// Each message the section quotes is one the script prints.
+	for (const quoted of ["RESULT ROLLED_BACK", "RESULT ROLLBACK_FAILED", "database kept", "before:", "swap.log"]) {
+		expect(section).toContain(quoted);
+		expect(script).toContain(quoted);
+	}
+});
