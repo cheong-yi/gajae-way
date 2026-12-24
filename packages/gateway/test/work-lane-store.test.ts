@@ -2124,6 +2124,26 @@ describe("work attempt durable transactions", () => {
 			);
 		});
 	}
+	test("a deadline named by only one of error and outcome is still recorded as the deadline", () => {
+		const failed = (errorCode: string | undefined, outcomeCode: string) => ({
+			status: "failed" as const,
+			receiptState: "missing" as const,
+			...(errorCode === undefined ? {} : { error: { code: errorCode } }),
+			outcome: {
+				kind: "failed",
+				code: outcomeCode,
+				phase: "post_start",
+				provenance: "deadline",
+				category: "deadline",
+			},
+		});
+		const reason = (errorCode: string | undefined, outcomeCode: string) =>
+			terminalEvidence(failed(errorCode, outcomeCode), END)?.reasonCode;
+		for (const other of ["agent_error", "sdk_failed", "agent_busy_handoff", undefined])
+			expect(reason(other, "prompt_deadline_exceeded")).toBe("prompt_deadline_exceeded");
+		expect(reason("prompt_deadline_exceeded", "prompt_failed")).toBe("prompt_deadline_exceeded");
+		expect(reason("agent_error", "prompt_failed")).toBe("sdk_failed");
+	});
 	test("#promy-wedge a stuck submit names the session transition in the lane record", () => {
 		const failed = (code: string) => ({
 			status: "failed" as const,

@@ -1123,9 +1123,9 @@ export function terminalEvidence(
 	if (status.status !== "terminal_ok" && status.status !== "failed") return undefined;
 	let reasonCode: string;
 	if (status.status === "failed") {
-		const code = status.error?.code ?? status.outcome?.code;
+		const code = status.error?.code;
 		reasonCode =
-			code === "prompt_deadline_exceeded"
+			code === "prompt_deadline_exceeded" || status.outcome?.code === "prompt_deadline_exceeded"
 				? "prompt_deadline_exceeded"
 				: status.outcome?.category === "provider_transport"
 					? "provider_transport"
