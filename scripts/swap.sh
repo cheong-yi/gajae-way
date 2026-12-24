@@ -343,13 +343,11 @@ for name in gajaeway gajaeway-gateway gajaeway-discord gajaeway-admin package.js
 	DESTS+=("$dest")
 done
 while IFS= read -r name; do
-	dest=$name
-	[[ $name == gajaeway-gateway ]] && dest=$GW
 	case $name in gajaeway | gajaeway-gateway | gajaeway-discord | gajaeway-admin | package.json) continue ;; esac
-	if [[ -f $RELEASE/$name && -e $BIN/$dest ]]; then
-		[[ -f $BIN/$dest && ! -L $BIN/$dest ]] || refuse "bin-not-regular $BIN/$dest"
+	if [[ -f $RELEASE/$name && -e $BIN/$name ]]; then
+		[[ -f $BIN/$name && ! -L $BIN/$name ]] || refuse "bin-not-regular $BIN/$name"
 		FILES+=("$RELEASE/$name")
-		DESTS+=("$dest")
+		DESTS+=("$name")
 	fi
 done < <(cd "$RELEASE" && find . -maxdepth 1 -type f -printf '%f\n' | sort)
 if [[ -n $GJC ]]; then
