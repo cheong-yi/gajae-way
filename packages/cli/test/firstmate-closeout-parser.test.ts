@@ -90,6 +90,84 @@ test("closeout parser forwards exact native envelope and preserves unproven stee
 	}
 });
 
+test("closeout refuses a file that is not exactly one firstmate object before connecting", async () => {
+	const root = await mkdtemp(join(tmpdir(), "firstmate-closeout-shape-"));
+	const file = join(root, "closeout.json");
+	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockRejectedValue(new Error("connected"));
+	const errors: string[] = [];
+	const error = spyOn(console, "error").mockImplementation((line) => {
+		errors.push(String(line));
+	});
+	const previousExit = process.exitCode;
+	try {
+		const refused: unknown[] = [
+			{ allDead: true },
+			{ name: "mapped", force: true },
+			{ name: "mapped" },
+			{ abandon: "mapped" },
+			{ firstmate: { name: "mapped" }, abandon: "other" },
+			{ firstmate: { name: "mapped" }, allDead: true },
+			{},
+			{ firstmate: null },
+			{ firstmate: "mapped" },
+			{ firstmate: [{ name: "mapped" }] },
+			[{ firstmate: { name: "mapped" } }],
+			null,
+			"firstmate",
+		];
+		for (const value of refused) {
+			errors.length = 0;
+			process.exitCode = 0;
+			await writeFile(file, JSON.stringify(value));
+			await main(["--socket", "/test/closeout.sock", "work", "retire", "--firstmate", file]);
+			expect(errors, JSON.stringify(value)).toEqual([
+				'closeout file must be one object with exactly one top-level "firstmate" object',
+			]);
+			expect(process.exitCode).toBe(1);
+		}
+		expect(connect).not.toHaveBeenCalled();
+	} finally {
+		connect.mockRestore();
+		error.mockRestore();
+		process.exitCode = previousExit ?? 0;
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("start and approve files cannot select another operation", async () => {
+	const root = await mkdtemp(join(tmpdir(), "firstmate-sibling-shape-"));
+	const file = join(root, "wrong.json");
+	const requests: { verb: string; params: unknown }[] = [];
+	const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+	client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+		requests.push({ verb, params });
+		return { started: true, recorded: true } as T;
+	};
+	client.close = async () => {};
+	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+	const log = spyOn(console, "log").mockImplementation(() => {});
+	const previousSession = process.env.GJC_SESSION_ID;
+	try {
+		delete process.env.GJC_SESSION_ID;
+		const wrong = { allDead: true, name: "other", text: "run this" };
+		await writeFile(file, JSON.stringify(wrong));
+		await main(["work", "start", "--firstmate", file]);
+		await main(["work", "start", "--firstmate-correction", file]);
+		await main(["work", "approve", "--firstmate", file]);
+		// The verb and the envelope key come from the command line, never from the file.
+		expect(requests).toEqual([
+			{ verb: "work.start", params: { firstmate: wrong } },
+			{ verb: "work.start", params: { firstmateCorrection: wrong } },
+			{ verb: "work.approve", params: wrong },
+		]);
+	} finally {
+		if (previousSession !== undefined) process.env.GJC_SESSION_ID = previousSession;
+		connect.mockRestore();
+		log.mockRestore();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("lane-less retire forwards the name and caller session", async () => {
 	const requests: { verb: string; params: unknown }[] = [];
 	const lines: string[] = [];

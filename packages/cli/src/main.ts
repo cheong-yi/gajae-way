@@ -1878,6 +1878,16 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						throw new Error(usage);
 					// Forward exact authority; only the native closeout can prove obligations fulfilled.
 					const params: WorkFirstmateRetireParams = JSON.parse(await Bun.file(file).text());
+					// work.retire also carries force, all-dead and abandon requests; this file may name none of them.
+					if (
+						typeof params !== "object" ||
+						params === null ||
+						Object.keys(params).join() !== "firstmate" ||
+						typeof params.firstmate !== "object" ||
+						params.firstmate === null ||
+						Array.isArray(params.firstmate)
+					)
+						throw new Error('closeout file must be one object with exactly one top-level "firstmate" object');
 					const client = await connectGatewaySocket(parsed.socket, { requestTimeoutMs: 120_000 });
 					try {
 						const result = await client.request<WorkFirstmateRetireResult>("work.retire", params);
