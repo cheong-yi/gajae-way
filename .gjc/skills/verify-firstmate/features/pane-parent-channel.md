@@ -1,11 +1,12 @@
 # Pane parent channel
 
-A FirstMate pane thread is opened under the matched repo channel, and the gateway records that channel as the pane's child parent. `--firstmate` still creates no lane. For this checkout the origin name is `gajae-way`, so the match is channel `1570682840037728449`, named `repo-gajae-way`, under ACTIVE REPOS. That hit is the expected live parent. Channel `1511673764574793798` is the fallback only when the slug is missing or no `repo-<slug>` channel exists. Passed live on 2026-12-09, run `pane-parent-20261209T201240Z`.
+A FirstMate pane thread is opened under the matched repo channel, and the gateway records that channel as the pane's child parent. `--firstmate` still creates no lane. For this checkout the origin name is `gajae-way`, so the match is channel `1570682840037728449`, named `repo-gajae-way`, under ACTIVE REPOS. That hit is the expected live parent. When the slug is missing or no `repo-<slug>` channel exists in that Discord server, the pane opens under the assignment conversation's own channel. Passed live on 2026-12-09, run `pane-parent-20261209T201240Z`.
 
 ## Sub-features
 
 - `matched-parent` opens this checkout's pane under channel `1570682840037728449`. A hit on `repo-gajae-way` is the expected live result, not a false pass.
-- `fallback-parent` opens the pane under channel `1511673764574793798` only when the slug is missing or no `repo-<slug>` channel exists.
+- `fallback-parent` opens the pane under the assignment conversation's own channel only when the slug is missing or no `repo-<slug>` channel exists. For a mention in the test channel that is `1511208447939706972`.
+- `no-parent-refused` opens no pane when that fallback is needed and the assignment thread names no parent channel. The submission is a hold. Unit-tested only.
 - `recorded-parent` records that channel id as `childOrigin.parentId`. A thread id without it records no pane.
 
 ## How to get to it (user POV)
@@ -23,7 +24,7 @@ Preconditions:
 - Do not add a unit test that treats channel `1570682840037728449` as a pass. The live check is the Discord thread `parent_id`.
 
 - **Local check.** Run `.gjc/skills/verify-firstmate/scripts/pane-order-check.sh`. Exit 0 proves the adapter match and that the gateway records the channel the adapter reports. It does not prove Discord placed the thread there.
-- **Repository.** Run `.gjc/skills/verify-firstmate/scripts/disposable-repo.sh create --local-origin $SCRATCH/gajae-way`. The origin is `$SCRATCH/gajae-way.origin/gajae-way.git`, so the gateway reads the slug `gajae-way`. A repository with no origin has no slug and opens the pane under the fallback channel; that is not this check.
+- **Repository.** Run `.gjc/skills/verify-firstmate/scripts/disposable-repo.sh create --local-origin $SCRATCH/gajae-way`. The origin is `$SCRATCH/gajae-way.origin/gajae-way.git`, so the gateway reads the slug `gajae-way`. A repository with no origin has no slug and opens the pane under the assignment's own channel; that is not this check.
 - **Start the assignment.** Post the text below with `scripts/operator-post.py thread $RUN <file>`. An operator-bot post is a stand-in for a human mention; say so in the evidence.
 - **Read Discord.** Find the pane thread id in the first mate's reply (`scripts/operator-post.py read <thread-id>`), then run `scripts/operator-post.py channel <pane-thread-id>` and save it as `$SCRATCH/pane-channel.txt`.
 - **Evidence.** Quote the pane thread id and its `parent_id` from Discord. The live check is that value, not a unit test. Do not use `gateway.db` or `bun test` as the live evidence.
@@ -57,7 +58,7 @@ Add NOTES.md with the exact line "pane-parent: <run>". Commit it. Stop after tha
 - A hit on `repo-gajae-way` for origin `gajae-way` is the expected live result for this checkout. Do not call that hit a false pass, and do not invent a unit test that passes by naming channel `1570682840037728449`.
 - The recorded pane child parent is the channel the adapter fetched, not the assignment thread's parent.
 - Driven on `pane-parent-20261113T062237Z` by an operator-bot stand-in, before this channel was the expected match and while the test adapter still lacked the new id. Pane thread `1570688678936842280` has `parent_id` `1511208447939706972`, not `1570682840037728449`. Not a pass.
-- On 2026-11-19 the no-remote plan-and-switch drive opened pane thread `1572822853169184789` under fallback channel `1511673764574793798`. That is the missing-slug parent, not the matched `repo-gajae-way` proof.
+- On 2026-11-19 the no-remote plan-and-switch drive opened pane thread `1572822853169184789` under fallback channel `1511673764574793798`. That build used a fixed fallback channel, which the code no longer has.
 
 ## Observed in the full sweep 2026-12-17
 

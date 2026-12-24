@@ -31,7 +31,7 @@ Steps:
 - The first tick prints the first note. Read the Discord message: one mention, the review bot's id, and no other mention. `scripts/gw.sh monitors inspect <id>` shows the event authored once.
 - Wait one more interval with no change. The state file's mtime may move, but no event is admitted and no new message appears.
 - Close or merge the pull request (a throwaway pull request is fine). One final line arrives and the next tick makes no GitHub call.
-- Remove the monitor with `scripts/gw.sh monitors remove <id>`.
+- Remove the monitor with `scripts/gw.sh monitors remove <id>`. The gateway deletes the `--state` file with it when that file is directly inside a `pr-watch` folder.
 - A note with an owner mention, a second final line, or an event on a quiet tick is not a pass. Record the monitor id, the pull request, the event count and the final line.
 
 ## Gotchas

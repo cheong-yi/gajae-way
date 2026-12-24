@@ -21,23 +21,22 @@ Preconditions:
 
 - `doctor-test-home.sh` exits 0.
 - A disposable repository created with `--local-origin`, so it has an `origin` and can push. Create it with `scripts/disposable-repo.sh create --local-origin <path>`.
-- The stubbed check client, installed as the test home's `bin/gh`: `.gjc/skills/verify-firstmate/scripts/gh-stub.sh install green "$RUN" && trap '.gjc/skills/verify-firstmate/scripts/gh-stub.sh remove "$RUN"' EXIT`. It refuses an occupied `bin/gh`. Put the marker in the repository's common git dir: `: > "$(git -C <repo> rev-parse --absolute-git-dir)/verify-gajaeway-fake-green-checks"`, and the same for `verify-gajaeway-fake-red-checks` when a red cycle is wanted. The fake answers one open pull request #1 at the worktree's HEAD, so no real pull request is needed.
+- The stubbed check client, installed as the test home's `bin/gh`: `.gjc/skills/verify-firstmate/scripts/gh-stub.sh install green "$RUN" && trap '.gjc/skills/verify-firstmate/scripts/gh-stub.sh remove "$RUN"' EXIT`. It refuses an occupied `bin/gh`. Put the marker in the repository's common git dir: `: > "$(git -C <repo> rev-parse --absolute-git-dir)/verify-gajaeway-fake-green-checks"`. For a red cycle install `red` instead and make the marker as in `red-report-correction.md`; the green stub never answers red. Either fake answers one open pull request #1 at the worktree's HEAD, so no real pull request is needed.
 - A model whose providers have credentials on the test home; pass `--model` when the default cannot create a session.
 
 Steps:
 
 - Start one lane on that repository with a mandate that edits, commits and pushes. It reaches public `awaiting_checks` with a PR number from the stub.
 - `checks-green`: the stub answers green; poll `scripts/gw.sh work status NAME` until the job is `done`. The log has `awaiting_checks_settled ... outcome=passed`.
-- `checks-red-firstmate`: with the red marker, the report to the pane carries `pr=1`, the full head sha, the failing check name and the sanitized log tail; the attempt settles `attempt_ended` and no successor attempt is started.
-- `checks-red` ordinary lane: without a FirstMate pane, red re-steers the same lane once and then stops at the bound.
-- `checks-correction-bound`: spend the two corrections a task allows from the red report's `messageId`, then the next one is refused with `checks_correction_bound`.
-- **Do not weaken.** Do not treat `awaiting_checks` on a no-remote repository as a passing checks cycle. Do not treat the red report as an approval or a pass.
+- `checks-red-firstmate`: with the red stub, the report to the pane carries `pr=1`, the full head sha, the failing check name and the sanitized log tail; the attempt settles `attempt_ended` and no successor attempt is started.
+- `checks-red` ordinary lane: without a FirstMate pane, red re-steers the same lane twice, then the job ends `awaiting_operator`. The red stub answers green for any new head, so the re-steered attempts must commit nothing.
+- `checks-correction-bound`: send two corrections that commit nothing, so the head stays red. Each red settlement makes a new report, and each correction uses the newest report's `messageId` and `priorOpRef`. The third is refused with `checks_correction_bound`.
+- **Do not weaken.** Do not treat the red report as an approval or a pass.
 
 ## Gotchas
 
-- The plan-and-switch run can sit in `awaiting_checks` with no pull request. That state is not this feature.
-- A missing `origin` is still a confirmed bug, not this feature. Rechecked on 2026-11-19 in this checkout and in upstream `dev` at `abfa7d07c`. `git remote get-url --push --all origin` fails when origin is absent, the lookup sets `pushed` to null, and null is not `pushed=false`, so a completed attempt with a check client still enters `awaiting_checks` with no pull request. It can sit until the 60-minute timeout. `work start`, including resume, is held while that wait is open. Issue https://github.com/Yeachan-Heo/gajae-way/issues/794 is still open. GJC 0.22.0 has no `awaiting_checks` state, so this is not a GJC fix. Observed again on `plan-switch-20261119T0353Z`: no remotes, public state `awaiting_checks`.
-- A later dead-session sweep can end that wait. The log line `reason=operator_force` is the sweep label in `forceRetire`, not a checks result and not a scoped closeout. Observed on `smoke-live-20261111T085741Z` at 09:31:42 UTC, with `awaiting_checks_settled` reason `lane force-retired before checks settled`.
+- A repository with no remotes never enters this wait. Its completed attempt settles `attempt_ended` (#794, #795).
+- A dead-session sweep can end a checks wait. The log line `reason=operator_force` is the sweep label in `forceRetire`, not a checks result and not a scoped closeout. Observed on `smoke-live-20261111T085741Z` at 09:31:42 UTC, with `awaiting_checks_settled` reason `lane force-retired before checks settled`.
 - A FirstMate red settlement is `attempt_ended`, and its report says `checks=failed`. That state is not success and not approval. The report carries the PR number, the full head sha, the failing check names and the sanitized log tail.
 - The check-driven correction bound is per task, not per cycle, and it survives a settled cycle. Two corrections are the cap (`AWAITING_CHECKS_RETRY_LIMIT`). After that the next correction is refused with `checks_correction_bound`; the secondmate reports the red cycle instead.
 - `mandate.checkRetries` was removed. An old assignment JSON in the database still loads, and so does a stored checks-cause attempt; neither new input nor a new prepare can create one.

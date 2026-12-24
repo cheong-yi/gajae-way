@@ -4,7 +4,6 @@
 
 ### Features
 - **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored in a durable key that a rolled-back binary cannot erase, so resumes, `--firstmate-correction`, restarts, config edits and a rollback/reinstall keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, a post-commit checklist failure is reported without claiming the switch was kept, and the hidden continue nudge is sent at most once per session.
-- **gateway**: Run an optional `work.completionCheck` command for explicitly trusted local worktrees. Exit 1 re-steers within `maxResteers`, exit 3 reports waiting, and execution errors fail open with a status (#803).
 
 ### Fixes
 - **gateway**: Start a new `awaiting_checks` cycle only after the lane's HEAD moves past its admission head, and bind a discovered PR only when its head is that commit, so a lane on a shared checkout no longer adopts the branch's existing PR (#727)

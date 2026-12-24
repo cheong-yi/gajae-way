@@ -53,13 +53,13 @@ Once a log exists, this command summarizes it:
 
 ```sh
 python3 -c 'import collections,csv,sys
-d=collections.defaultdict(lambda:[0,0,0])
+d=collections.defaultdict(collections.Counter)
 for r in csv.reader(open(".gjc/shift-left/log.tsv"),delimiter="\t"):
     if not r or r[0].startswith("utc_iso"): continue
     if len(r)<5: continue
-    k=r[3]; d[k][0 if r[4]=="fire" else 1 if r[4]=="override" else 2]+=1
-for k,(f,o,p) in sorted(d.items()):
-    print(f"{k}\tfires={f}\toverrides={o}\tpasses={p}")'
+    d[r[3]][r[4]]+=1
+for k,c in sorted(d.items()):
+    print(k,*(f"{n}={c[n]}" for n in ("fire","override","pass","reviewer-miss")),sep="\t")'
 ```
 
 A check with too few fires stays where it is. A guide entry with two or more reviewer misses becomes a candidate for a coded warning, subject to a fires and false-alarm count over the next batch.
