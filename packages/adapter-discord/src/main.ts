@@ -1286,15 +1286,23 @@ interface PaneChannel {
 }
 
 /**
- * Every channel the client has cached, with its category name. A category is the
- * parent channel object when discord.js resolved one, otherwise the parent id
- * matched against the same list.
+ * The cached channels of the server that lists the owner conversation, with their
+ * category names; empty when no cached server lists it. A category is the parent
+ * channel object when discord.js resolved one, otherwise the parent id matched
+ * against the same list.
  */
-function listedPaneChannels(discord: DiscordClientLike): readonly PaneChannel[] {
+function ownerServerChannels(discord: DiscordClientLike, owner: OriginRef): readonly PaneChannel[] {
 	const raw: Array<{ id: string; name: string; parentId?: string; parentName?: string }> = [];
 	for (const guild of collectionValues(discord.guilds?.cache)) {
-		const cache = (guild as { readonly channels?: { readonly cache?: unknown } } | null)?.channels?.cache;
-		for (const entry of collectionValues(cache)) {
+		const entries = collectionValues(
+			(guild as { readonly channels?: { readonly cache?: unknown } } | null)?.channels?.cache,
+		);
+		const listsOwner = entries.some((entry) => {
+			const id = (entry as { readonly id?: unknown } | null)?.id;
+			return id !== undefined && (id === owner.conversationId || id === owner.parentId);
+		});
+		if (!listsOwner) continue;
+		for (const entry of entries) {
 			if (typeof entry !== "object" || entry === null) continue;
 			const candidate = entry as {
 				readonly id?: unknown;
@@ -1335,20 +1343,21 @@ function ownerPaneChannelId(owner: OriginRef): string | undefined {
 }
 
 /**
- * ACTIVE REPOS `repo-<slug>` first, then INACTIVE-REPOS, then the channel of the
- * FirstMate conversation that owns the assignment. Never a guessed channel.
+ * ACTIVE REPOS `repo-<slug>` in the owner conversation's server first, then its
+ * INACTIVE-REPOS, then the channel of the FirstMate conversation that owns the
+ * assignment. Never another server's channel, and never a guessed one.
  */
 function paneParentChannelId(discord: DiscordClientLike, repoSlug: string | undefined, owner: OriginRef): string {
-	const repoChannel = repoSlug ? repoPaneChannelId(discord, repoSlug) : undefined;
+	const repoChannel = repoSlug ? repoPaneChannelId(discord, repoSlug, owner) : undefined;
 	if (repoChannel !== undefined) return repoChannel;
 	const ownerChannel = ownerPaneChannelId(owner);
 	if (ownerChannel !== undefined) return ownerChannel;
 	throw new Error("pane open refused: no repo channel matches and the owner thread names no parent channel");
 }
 
-function repoPaneChannelId(discord: DiscordClientLike, repoSlug: string): string | undefined {
+function repoPaneChannelId(discord: DiscordClientLike, repoSlug: string, owner: OriginRef): string | undefined {
 	const wanted = `repo-${repoSlug}`.toLowerCase();
-	const channels = listedPaneChannels(discord);
+	const channels = ownerServerChannels(discord, owner);
 	for (const category of [PANE_ACTIVE_CATEGORY, PANE_INACTIVE_CATEGORY]) {
 		const matches = channels.filter(
 			(channel) => channel.categoryName === category && channel.name.toLowerCase() === wanted,
