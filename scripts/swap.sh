@@ -33,7 +33,8 @@
 #                  moves to backups/swap-<stamp>/gjc/<pin>
 #   --test         Promy's co-located home, gajaeway-test-broker and
 #                  gajaeway-test-gateway, gateway installed as gajaeway-gateway.new;
-#                  refused together with another --state or --bin
+#                  refused together with another --state or --bin, when a
+#                  folder of that home is a link, and required for that home
 #   --wait SEC     readiness wait after start (default 60)
 #
 # Exit codes: 0 swapped, 1 rollback restored, 2 refused before any change,
@@ -42,6 +43,14 @@ set -uo pipefail
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
 TEST_HOME=/home/cheongnet/gajaeway/test-state-firstmate-20261015
+# The header above, from its second line to its end.
+usage() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; }
+# True when either path is the other or lies inside it, links resolved (provision.ts pathsOverlap).
+overlaps() {
+	local a b
+	a=$(realpath -m -- "$1") b=$(realpath -m -- "$2")
+	[[ $a == "$b" || $a == "$b"/* || $b == "$a"/* ]]
+}
 unset BIN STATE
 RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GJC_INSTALLING=0 RESTORE_OWED=0 MISSING=
 while (($#)); do
@@ -52,7 +61,7 @@ while (($#)); do
 		--gjc) GJC=$2; shift 2 ;;
 		--test) TEST=1; shift ;;
 		--wait) WAIT=$2; shift 2 ;;
-		-h | --help) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h | --help) usage; exit 0 ;;
 		*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
@@ -64,9 +73,18 @@ if ((TEST)); then
 		exit 2
 	fi
 	STATE=$TEST_HOME BIN=$TEST_HOME/bin
+	for path in "$STATE" "$BIN" "$STATE"/{gjc,backups,broker,gateway.db}; do
+		[[ $(realpath -m -- "$path") == "$path" ]] && continue
+		echo "RESULT REFUSED reason=test-home-linked $path resolves to $(realpath -m -- "$path")" >&2
+		exit 2
+	done
 fi
 STATE=${STATE-/home/cheongnet/gajaeway/state}
 BIN=${BIN-/home/cheongnet/gajaeway/bin}
+if ((!TEST)) && { overlaps "$STATE" "$TEST_HOME" || overlaps "$BIN" "$TEST_HOME"; }; then
+	echo "RESULT REFUSED reason=test-home-without---test state=$STATE bin=$BIN; $TEST_HOME needs --test" >&2
+	exit 2
+fi
 
 UNITS=(gajaeway-broker gajaeway-gateway gajaeway-adapter-discord gajaeway-admin)
 FOLLOW=()
@@ -167,12 +185,6 @@ verify_gjc_stage() {
 	reported_version=$(printf '%s\n' "$reported" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?' | head -n 1) || reported_version=
 	[[ -n $reported_version && $reported_version == "$PIN" ]] ||
 		refuse "gjc-version-mismatch expect=$PIN got=${reported_version:-unknown}"
-}
-# True when either path is the other or lies inside it (provision.ts pathsOverlap).
-overlaps() {
-	local a b
-	a=$(realpath -m -- "$1") b=$(realpath -m -- "$2")
-	[[ $a == "$b" || $a == "$b"/* || $b == "$a"/* ]]
 }
 # Decide before anything stops whether the installed broker manifest needs the
 # migration, and refuse a manifest whose source cannot be provisioned from.
@@ -356,7 +368,7 @@ fail() {
 	rollback "$1"
 }
 
-[[ -n $RELEASE ]] || { sed -n '2,29p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+[[ -n $RELEASE ]] || { usage >&2; exit 2; }
 RELEASE=$(realpath -m -- "$RELEASE")
 [[ -d $RELEASE ]] || refuse "release-missing $RELEASE"
 [[ -x $CLI ]] || refuse "cli-missing $CLI"
@@ -401,6 +413,8 @@ if [[ -n $GJC ]]; then
 	[[ $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || refuse "release-pin-invalid $PIN"
 	GJC=$(realpath -m -- "$GJC")
 	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
+	# The swap moves this folder away, so it may not be one that a gateway home runs.
+	[[ ! -e ${GJC%/*/*}/gateway.db ]] || refuse "gjc-installed-prefix $GJC"
 	verify_gjc_stage
 	# Only the shapes this swap knows how to move: a directory or nothing at the
 	# pin, and a symlink with a recordable target (or nothing) at current.
