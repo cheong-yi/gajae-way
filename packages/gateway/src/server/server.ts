@@ -3853,84 +3853,6 @@ function isInternalReportMessageId(messageId: string): boolean {
 	);
 }
 
-function claimInboundWatches(
-	store: Store,
-	tx: WriteTx,
-	origin: OriginRef,
-	messageId: string,
-	sourceAt?: string,
-	engagement?: {
-		authorId?: string;
-		authorName?: unknown;
-		authorHandle?: string;
-		authorServerTag?: string;
-		channelLabel?: string;
-		serverLabel?: string;
-	},
-) {
-	const key = originKey(origin);
-	const matchedAt = new Date().toISOString();
-	const watchSender = composeSpeakerLabel({
-		authorId: engagement?.authorId,
-		authorName: typeof engagement?.authorName === "string" ? engagement.authorName : undefined,
-		authorHandle: engagement?.authorHandle,
-		authorServerTag: engagement?.authorServerTag,
-	});
-	const watchWakeOrigins: string[] = [];
-	const memoryIntentIds: string[] = [];
-	for (const watch of store.inbox.claimWatchesForOrigin(tx, key, messageId, matchedAt)) {
-		const watcherOrigin = validateOriginRef(JSON.parse(watch.watcher_origin_ref_json) as OriginRef);
-		if (originKey(watcherOrigin) !== watch.watcher_origin_key)
-			throw new Error(`watch ${watch.watch_id} origin key does not match its origin reference`);
-		const chain = JSON.parse(watch.handoff_chain_json) as unknown;
-		if (!Array.isArray(chain) || !chain.every((entry) => typeof entry === "string"))
-			throw new Error(`watch ${watch.watch_id} has invalid handoff provenance`);
-		const provenance: HandoffProvenance = {
-			chain: chain as string[],
-			sourceOriginKey: key,
-			sourceMessageId: messageId,
-			...(engagement?.authorId ? { requesterId: engagement.authorId } : {}),
-			...(watchSender ? { requesterName: watchSender } : {}),
-			at: sourceAt ?? matchedAt,
-		};
-		const wakeId = watchWakeMessageId(watch.watch_id, messageId);
-		const accepted = store.inbox.enqueue(tx, {
-			messageId: wakeId,
-			originKey: watch.watcher_origin_key,
-			originRefJson: watch.watcher_origin_ref_json,
-			body: renderWatchedInputTurn({
-				provenance,
-				sourcePlace:
-					[engagement?.channelLabel, engagement?.serverLabel].filter(Boolean).join(" | ") ||
-					`${origin.platform} ${origin.kind} ${origin.conversationId}`,
-				sender: watchSender ?? "unknown sender",
-			}),
-			engagementJson: JSON.stringify({
-				mentioned: false,
-				group: watcherOrigin.kind !== "dm",
-				handoff: provenance,
-				internalWatchWake: true,
-			}),
-			receivedAt: matchedAt,
-		});
-		if (!accepted) throw new Error(`watch wake ${wakeId} already exists before watch ${watch.watch_id} fired`);
-		const intentId = `watch-audit:fired:${watch.watch_id}`;
-		store.memory.createIntent(tx, {
-			id: intentId,
-			kind: "daily_capture",
-			payloadJson: JSON.stringify({
-				kind: "daily_capture",
-				originRefJson: JSON.stringify(origin),
-				userText: `Cross-session watch ${watch.watch_id} matched msg:${messageId} from ${watchSender ?? "unknown sender"}`,
-				replyText: `An information-only wake was enqueued for ${watch.watcher_origin_key}. Message text, attachments, watch reason, and secrets were omitted.`,
-			}),
-		});
-		watchWakeOrigins.push(watch.watcher_origin_key);
-		memoryIntentIds.push(intentId);
-	}
-	return { watchWakeOrigins, memoryIntentIds };
-}
-
 /**
  * The persona already talks in this thread, or the gateway created it as a FirstMate pane.
  * Authorisation is unchanged: this only spares the pane's human a mention.
@@ -4852,7 +4774,67 @@ async function sendChat(
 			if (!nonLoopback || authorIsBot)
 				return { accepted, imageConflict: false, watchWakeOrigins: [] as string[], memoryIntentIds: [] as string[] };
 
-			return { accepted, ...claimInboundWatches(options.database, tx, origin, messageId, receivedAt, engagement) };
+			const matchedAt = new Date().toISOString();
+			const sourceAt = receivedAt ?? matchedAt;
+			const watchSender = composeSpeakerLabel({
+				authorId: engagement?.authorId,
+				authorName: typeof engagement?.authorName === "string" ? engagement.authorName : undefined,
+				authorHandle: engagement?.authorHandle,
+				authorServerTag: engagement?.authorServerTag,
+			});
+			const watchWakeOrigins: string[] = [];
+			const memoryIntentIds: string[] = [];
+			for (const watch of options.database.inbox.claimWatchesForOrigin(tx, key, messageId, matchedAt)) {
+				const watcherOrigin = validateOriginRef(JSON.parse(watch.watcher_origin_ref_json) as OriginRef);
+				if (originKey(watcherOrigin) !== watch.watcher_origin_key)
+					throw new Error(`watch ${watch.watch_id} origin key does not match its origin reference`);
+				const chain = JSON.parse(watch.handoff_chain_json) as unknown;
+				if (!Array.isArray(chain) || !chain.every((entry) => typeof entry === "string"))
+					throw new Error(`watch ${watch.watch_id} has invalid handoff provenance`);
+				const provenance: HandoffProvenance = {
+					chain: chain as string[],
+					sourceOriginKey: key,
+					sourceMessageId: messageId,
+					...(engagement?.authorId ? { requesterId: engagement.authorId } : {}),
+					...(watchSender ? { requesterName: watchSender } : {}),
+					at: sourceAt,
+				};
+				const wakeId = watchWakeMessageId(watch.watch_id, messageId);
+				const wakeAccepted = options.database.inbox.enqueue(tx, {
+					messageId: wakeId,
+					originKey: watch.watcher_origin_key,
+					originRefJson: watch.watcher_origin_ref_json,
+					body: renderWatchedInputTurn({
+						provenance,
+						sourcePlace:
+							[engagement?.channelLabel, engagement?.serverLabel].filter(Boolean).join(" | ") ||
+							`${origin.platform} ${origin.kind} ${origin.conversationId}`,
+						sender: watchSender ?? "unknown sender",
+					}),
+					engagementJson: JSON.stringify({
+						mentioned: false,
+						group: watcherOrigin.kind !== "dm",
+						handoff: provenance,
+						internalWatchWake: true,
+					}),
+					receivedAt: matchedAt,
+				});
+				if (!wakeAccepted) throw new Error(`watch wake ${wakeId} already exists before watch ${watch.watch_id} fired`);
+				const intentId = `watch-audit:fired:${watch.watch_id}`;
+				options.database.memory.createIntent(tx, {
+					id: intentId,
+					kind: "daily_capture",
+					payloadJson: JSON.stringify({
+						kind: "daily_capture",
+						originRefJson: JSON.stringify(origin),
+						userText: `Cross-session watch ${watch.watch_id} matched msg:${messageId} from ${watchSender ?? "unknown sender"}`,
+						replyText: `An information-only wake was enqueued for ${watch.watcher_origin_key}. Message text, attachments, watch reason, and secrets were omitted.`,
+					}),
+				});
+				watchWakeOrigins.push(watch.watcher_origin_key);
+				memoryIntentIds.push(intentId);
+			}
+			return { accepted, imageConflict: false, watchWakeOrigins, memoryIntentIds };
 		}),
 	);
 	if (admission.imageConflict)
