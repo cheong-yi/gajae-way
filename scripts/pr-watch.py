@@ -76,18 +76,18 @@ def gh_api_items(endpoint, jq):
         raise WatchError("github_invalid") from None
 
 
-def failed_names(rollup):
-    """Names of the checks and commit statuses whose latest run failed."""
+def failed_checks(rollup):
+    """The [type, workflow, name] of each check and commit status whose latest run failed."""
     latest = {}
     for item in rollup:
-        name = str(item.get("name") or item.get("context") or "unknown")[:120]
+        name = str(item.get("name") or item.get("context") or "unknown")
         started = item.get("startedAt") or ""
         # gh prints year 1 for a run that has not started; without a time the later entry is the newer run.
         started = "" if started.startswith("0001") else started
-        key = (item.get("__typename"), item.get("workflowName"), name)
+        key = (item.get("__typename") or "", item.get("workflowName") or "", name)
         if key not in latest or not started or started >= latest[key][0]:
-            latest[key] = (started, name, item.get("conclusion") or item.get("state"))
-    return sorted({name for _, name, result in latest.values() if result in FAILED})
+            latest[key] = (started, item.get("conclusion") or item.get("state"))
+    return sorted(list(key) for key, (_, result) in latest.items() if result in FAILED)
 
 
 def snapshot(repo, pr):
@@ -104,7 +104,7 @@ def snapshot(repo, pr):
         "draft": bool(view.get("isDraft")),
         "head": view.get("headRefOid"),
         "review": view.get("reviewDecision") or "",
-        "failed": failed_names(view.get("statusCheckRollup") or []),
+        "failed_checks": failed_checks(view.get("statusCheckRollup") or []),
         "reviews": reviews,
         "review_comments": comments,
         "url": view.get("url") or f"https://github.com/{repo}/pull/{pr}",
@@ -124,8 +124,14 @@ def needs_note(previous, body):
     if any(item.get("id") not in old_comments for item in body["review_comments"]):
         return True
     # A failure on a new head is a new failure. A state file without a head predates this rule.
-    known = previous.get("failed") if previous.get("head", body["head"]) == body["head"] else None
-    return bool(set(body["failed"]) - set(known or []))
+    if previous.get("head", body["head"]) != body["head"]:
+        return bool(body["failed_checks"])
+    known = previous.get("failed_checks")
+    if known is None:
+        # A state file from before the full identity was saved has names cut to 120 characters.
+        names = previous.get("failed") or []
+        return any(name[:120] not in names for _, _, name in body["failed_checks"])
+    return any(check not in known for check in body["failed_checks"])
 
 
 def listed(items):
@@ -135,7 +141,7 @@ def listed(items):
 
 
 def note(kind, body, previous):
-    failed = listed(body["failed"])
+    failed = listed([name for _, _, name in body["failed_checks"]])
     if kind == "closed":
         return (
             f"PR {body['url']} is {body['state'].lower()}. "
@@ -198,10 +204,11 @@ def main(argv):
         print(note(kind, body, state))
     if kind == "closed":
         sys.exit(FINISHED)
+    state.pop("failed", None)
     state.update(
         reviews=body["reviews"],
         review_comments=body["review_comments"],
-        failed=body["failed"],
+        failed_checks=body["failed_checks"],
         head=body["head"],
     )
     save(path, state)

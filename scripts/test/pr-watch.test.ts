@@ -223,6 +223,51 @@ test("a check that fails again on a new head prints again, and an old state file
 	}
 });
 
+test("checks that differ only past the printed name or in their workflow are different checks", () => {
+	const w = setup("OPEN");
+	try {
+		const long = "x".repeat(120);
+		w.tick();
+		w.checks([run(`${long}-a`, "FAILURE"), run(`${long}-b`, "SUCCESS")]);
+		expect(w.tick()).toContain(`Failed checks: 1 (${long}).`);
+		// The second one fails too: its printed name is the same, the check is not.
+		w.checks([run(`${long}-a`, "FAILURE"), run(`${long}-b`, "FAILURE")]);
+		expect(w.tick()).toContain("Failed checks: 2 (");
+		w.checks([run("test", "FAILURE", { workflowName: "a" })]);
+		expect(w.tick()).toContain("Failed checks: 1 (test).");
+		w.checks([run("test", "FAILURE", { workflowName: "a" }), run("test", "FAILURE", { workflowName: "b" })]);
+		expect(w.tick()).toContain("Failed checks: 2 (test, test).");
+		expect(w.tick()).toBe("");
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a state file with printed check names stays quiet once, then tells the checks apart", () => {
+	const w = setup("OPEN");
+	try {
+		const long = "x".repeat(130);
+		w.checks([run(long, "FAILURE"), run("test", "FAILURE", { workflowName: "a" }), status("ci/old", "FAILURE")]);
+		// The earlier script saved the cut names of the failed checks.
+		writeFileSync(
+			join(w.dir, "state.json"),
+			JSON.stringify({
+				repo: "o/r",
+				pr: 7,
+				reviews: [],
+				review_comments: [],
+				failed: ["ci/old", "test", long.slice(0, 120)],
+				head: "abc123",
+			}),
+		);
+		expect(w.tick()).toBe("");
+		w.checks([run(long, "FAILURE"), run("test", "FAILURE", { workflowName: "b" }), status("ci/old", "FAILURE")]);
+		expect(w.tick()).toContain("Failed checks: 3 (");
+	} finally {
+		w.cleanup();
+	}
+});
+
 test("reviews and review comments beyond the first API page are read", () => {
 	const w = setup("OPEN");
 	try {
