@@ -28,8 +28,7 @@ if [[ $1 == api ]]; then
   case "$endpoint" in
     */reviews) file="$PR_DIR/reviews.jsonl" ;;
     */pulls/*/comments) file="$PR_DIR/review_comments.jsonl" ;;
-    */issues/*/comments) file="$PR_DIR/issue_comments.jsonl" ;;
-    *) file=/dev/null ;;
+    *) exit 1 ;;
   esac
   if ((paginate)); then cat "$file"; else head -n 1 "$file" 2>/dev/null || true; fi
   exit 0
@@ -61,8 +60,7 @@ function setup(state: string) {
 	};
 	const add = (file: string, item: object) => appendFileSync(join(dir, `${file}.jsonl`), `${JSON.stringify(item)}\n`);
 	view(state);
-	for (const name of ["reviews.jsonl", "review_comments.jsonl", "issue_comments.jsonl"])
-		writeFileSync(join(dir, name), "");
+	for (const name of ["reviews.jsonl", "review_comments.jsonl"]) writeFileSync(join(dir, name), "");
 	const tick = () => {
 		const result = Bun.spawnSync(["python3", WATCH, "--repo", "o/r", "--pr", "7", "--state", join(dir, "state.json")], {
 			env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir, PR_DIR: dir },
@@ -81,6 +79,8 @@ test("an open PR watch prints once, then stays quiet with no age limit", () => {
 	const w = setup("OPEN");
 	try {
 		expect(w.tick()).toStartWith("Watching PR https://github.com/o/r/pull/7.");
+		// The view, the reviews and the review comments are the only reads.
+		expect(w.calls()).toBe(3);
 		expect(w.tick()).toBe("");
 		// A watch started long ago keeps going: there is no age limit to end it.
 		const path = join(w.dir, "state.json");

@@ -90,8 +90,7 @@ def snapshot(repo, pr):
     ])
     reviews = gh_api_items(f"repos/{repo}/pulls/{pr}/reviews", ".[] | {id, user: .user.login, state}")
     comments = gh_api_items(f"repos/{repo}/pulls/{pr}/comments", ".[] | {id, user: .user.login, path}")
-    issue_comments = gh_api_items(f"repos/{repo}/issues/{pr}/comments", ".[] | {id, user: .user.login}")
-    if not isinstance(view, dict) or not all(isinstance(item, list) for item in (reviews, comments, issue_comments)):
+    if not isinstance(view, dict):
         raise WatchError("github_invalid")
     body = {
         "state": view.get("state"),
@@ -101,7 +100,6 @@ def snapshot(repo, pr):
         "failed": failed_names(view.get("statusCheckRollup") or []),
         "reviews": reviews,
         "review_comments": comments,
-        "issue_comments": issue_comments,
         "url": view.get("url") or f"https://github.com/{repo}/pull/{pr}",
     }
     if body["state"] not in ("OPEN", "CLOSED", "MERGED") or not isinstance(body["head"], str):
