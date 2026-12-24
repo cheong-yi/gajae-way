@@ -983,7 +983,25 @@ export class FirstmateStore {
 			);
 			ordinal = record.attempts.length - 1;
 		}
-		if (!assigned) this.recordAssignment(tx, assignment);
+		// Inline, not recordAssignment: that repeats assertAssignment and its git subprocesses
+		// while this transaction holds the write lock.
+		if (!assigned) {
+			this.#db
+				.prepare(
+					"INSERT INTO firstmate_assignments (task_id, lane_name, owner_id, message_id, thread_key, worktree_path, git_dir, assignment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+				)
+				.run(
+					tx,
+					assignment.taskId,
+					assignment.name,
+					assignment.ownerId,
+					assignment.messageId,
+					originKey(assignment.thread),
+					assignment.worktree.path,
+					assignment.worktree.gitDir,
+					assignmentJson(assignment),
+				);
+		}
 		const attempt: FirstmateAttempt = {
 			opRef: runtime.opRef,
 			taskId: assignment.taskId,
@@ -1135,9 +1153,9 @@ export function terminalEvidence(
 	if (status.status !== "terminal_ok" && status.status !== "failed") return undefined;
 	let reasonCode: string;
 	if (status.status === "failed") {
-		const code = status.error?.code ?? status.outcome?.code;
+		const code = status.error?.code;
 		reasonCode =
-			code === "prompt_deadline_exceeded"
+			code === "prompt_deadline_exceeded" || status.outcome?.code === "prompt_deadline_exceeded"
 				? "prompt_deadline_exceeded"
 				: status.outcome?.category === "provider_transport"
 					? "provider_transport"
