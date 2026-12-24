@@ -2901,6 +2901,8 @@ async function handleRequest(
 		}
 		case "work.retire": {
 			if (workObject(request.params) && Object.hasOwn(request.params, "abandon")) {
+				if (Object.keys(request.params).some((key) => key !== "abandon" && key !== "callerSessionId"))
+					throw new ProtocolError("invalid_params", "abandon accepts only callerSessionId beside it");
 				const params = request.params as { abandon?: unknown; callerSessionId?: unknown };
 				const name = typeof params.abandon === "string" ? params.abandon.trim() : "";
 				if (!name) throw new ProtocolError("invalid_params", "abandon requires a lane name");
@@ -2924,6 +2926,8 @@ async function handleRequest(
 			const force = params?.force === true;
 			const allDead = params?.allDead === true;
 			if (force && allDead) throw new ProtocolError("invalid_params", "force and allDead are mutually exclusive");
+			if (allDead && params?.name !== undefined)
+				throw new ProtocolError("invalid_params", "allDead retires every dead lane and accepts no name");
 			if (allDead) {
 				// Retire all dead lanes
 				await runtime.work.recover();

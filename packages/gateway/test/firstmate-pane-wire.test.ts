@@ -15,6 +15,8 @@ import type { GatewayConfig } from "../src/config";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { paneClosed, readChildPane, readLanePane } from "../src/orchestrator/firstmate-pane";
 import * as ghChecks from "../src/orchestrator/gh-checks";
+import type { SessionSendInput } from "../src/orchestrator/session-port";
+import { sessionPrincipalToken } from "../src/orchestrator/session-principal";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
@@ -710,6 +712,8 @@ const paneChild: OriginRef = {
 /** A served gateway whose Discord adapter answers each create request through `onOpen`. */
 async function paneGateway(
 	onOpen: (reply: () => Promise<unknown>, abandon: () => Promise<unknown>) => Promise<unknown>,
+	/** Scripts one persona turn; returns false to answer [SILENT] at once. */
+	onPersona: (input: SessionSendInput, port: ScriptedSessionPort) => boolean = () => false,
 ) {
 	const directory = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-pane-close-")));
 	const repo = join(directory, "repo");
@@ -759,7 +763,7 @@ async function paneGateway(
 		onBind: (input) => db.bindings.getSessionRecord(input.originKey)?.sessionId || crypto.randomUUID(),
 		onSend: (input, scripted) => {
 			if (input.sessionId === db.bindings.getSessionRecord("work/task/pane")?.sessionId) return;
-			scripted.complete(input.opRef, "[SILENT]");
+			if (!onPersona(input, scripted)) scripted.complete(input.opRef, "[SILENT]");
 		},
 	});
 	attachTestBrokerOwnership(db, port, join(directory, "agent"));
@@ -802,6 +806,17 @@ async function paneGateway(
 		start,
 		stop,
 		abandon,
+		request: <T = unknown>(verb: string, params: unknown) => client!.request<T>(verb, params),
+		/** One call on a connection carrying the session token of `key`, as that session's own shell does. */
+		as: async <T = unknown>(key: string, verb: string, params: unknown): Promise<T> => {
+			const token = sessionPrincipalToken(db, key, db.bindings.getSessionRecord(key)!.epoch);
+			const connection = await GajaewayClient.connectSocket(config.socketPath, { sessionToken: token });
+			try {
+				return await connection.request<T>(verb, params);
+			} finally {
+				await connection.close();
+			}
+		},
 		open: () => client!.workStart({ firstmate: assignment }),
 		chat: (messageId: string) =>
 			client!.request<{ engaged: boolean }>("chat.send", {
@@ -972,6 +987,31 @@ test("a crash before the close commits restarts with an answering pane; after it
 		expect(paneClosed(g.db, paneChild)).toBe(true);
 		expect(g.watched(monitor)).toBe(false);
 		expect((await g.chat("after-commit")).engaged).toBe(false);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("work.retire refuses an abandonment mixed with another request, and a name beside allDead", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const monitor = g.watch();
+		for (const extra of [{ name: "pane" }, { force: true }, { allDead: true }, { firstmate: {} }, { other: 1 }])
+			await expect(g.request("work.retire", { abandon: "pane", ...extra })).rejects.toMatchObject({
+				code: "invalid_params",
+			});
+		expect(g.db.work.firstmate.abandoned("pane")).toBe(false);
+		expect(paneClosed(g.db, paneChild)).toBe(false);
+		expect(g.watched(monitor)).toBe(true);
+		await expect(g.request("work.retire", { allDead: true, name: "pane" })).rejects.toMatchObject({
+			code: "invalid_params",
+		});
+		expect(await g.request("work.retire", { allDead: true })).toMatchObject({ retired: false, count: 0 });
+		expect(await g.request<unknown>("work.retire", { abandon: "pane", callerSessionId: "unbound" })).toEqual({
+			abandoned: true,
+			name: "pane",
+		});
 	} finally {
 		await g.cleanup();
 	}
