@@ -11,7 +11,8 @@
 # Read-only except the work status query.
 #
 # Exit codes: 0 held, 1 the lane left `done` or changed session or was retired during the hold,
-# 3 the lane never reached `done` within --wait-seconds, 64 usage.
+# 3 the lane never reached `done` within --wait-seconds, 4 the lane status or the gateway journal
+# could not be read, 64 usage.
 set -euo pipefail
 lane="" hold=150 wait=900
 while (($#)); do
@@ -30,7 +31,7 @@ source "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")/tes
 
 poll() {
 	local status
-	status=$("$CLI" --socket "$SOCK" work status "$lane" 2>/dev/null) || status='{}'
+	status=$("$CLI" --socket "$SOCK" work status "$lane" 2>/dev/null) || status='{"state":"unreadable"}'
 	state=$(jq -r '.state // "unknown"' <<<"$status")
 	session=$(jq -r '.sessionId // ""' <<<"$status")
 	echo "POLL $(date -u +%FT%TZ) state=$state session=$session endedAt=$(jq -r '.attempt.endedAt // ""' <<<"$status")"
@@ -41,7 +42,8 @@ while :; do
 	poll
 	[[ $state == done ]] && break
 	if (($(date +%s) - start > wait)); then
-		echo "FAIL $lane never reached done within ${wait}s"
+		echo "FAIL $lane never reached done within ${wait}s; last state=$state"
+		[[ $state != unreadable ]] || exit 4
 		exit 3
 	fi
 	sleep 15
@@ -50,18 +52,29 @@ done_epoch=$(date +%s)
 done_at=$(date -u -d "@$done_epoch" +%FT%TZ)
 held_session=$session
 echo "DONE first seen $done_at session=$held_session"
+if [[ -z $held_session ]]; then
+	echo "FAIL $lane is done with no bound session"
+	exit 1
+fi
 failed=0
 while (($(date +%s) - done_epoch < hold)); do
 	sleep 30
 	poll
+	if [[ $state == unreadable ]]; then
+		echo "FAIL could not read work status $lane during the hold"
+		exit 4
+	fi
 	if [[ $state != done || $session != "$held_session" ]]; then
 		echo "FAIL $lane left the hold: state=$state session=$session"
 		failed=1
 	fi
 done
 end_at=$(date -u +%FT%TZ)
-retired=$(journalctl --user -u gajaeway-test-gateway --since "$done_at" --until "$end_at" --no-pager -o cat 2>/dev/null |
-	grep -E "(lane_retired|firstmate_abandoned) name=$lane( |$)" || true)
+if ! journal=$(journalctl --user -u gajaeway-test-gateway --since "$done_at" --until "$end_at" --no-pager -o cat); then
+	echo "FAIL could not read the gajaeway-test-gateway journal for the hold"
+	exit 4
+fi
+retired=$(grep -E "(lane_retired|firstmate_abandoned) name=$lane( |$)" <<<"$journal" || true)
 if [[ -n $retired ]]; then
 	echo "FAIL gateway retired or abandoned $lane during the hold: $retired"
 	failed=1

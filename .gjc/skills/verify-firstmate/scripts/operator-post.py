@@ -10,7 +10,8 @@ and hands it to curl on stdin. Prints ids and message text only.
   operator-post.py reply <thread-id> <text-file>
       Mention the test bot with the file's text inside an existing thread.
   operator-post.py read <thread-id> [after-message-id]
-      Print the thread's messages, oldest first, as JSON lines.
+      Print all the thread's messages after that id, oldest first, as JSON lines.
+      The test channel's own id is accepted too.
   operator-post.py channel <thread-id>
       Print the thread's parent_id, the live check for pane-parent-channel.
 
@@ -91,10 +92,13 @@ def main(argv: list[str]) -> int:
         print("stand_in=operator-bot")
         return 0
     if len(argv) in (2, 3) and argv[0] == "read":
-        require_test_thread(argv[1], READ_PARENTS)
-        query = "?limit=100" + (f"&after={argv[2]}" if len(argv) == 3 else "&after=0")
-        for message in sorted(api("GET", f"/channels/{argv[1]}/messages{query}"), key=lambda m: int(m["id"])):
-            print(json.dumps({"id": message["id"], "at": message["timestamp"], "author": message["author"]["id"], "content": message["content"]}))
+        if argv[1] != CHANNEL:
+            require_test_thread(argv[1], READ_PARENTS)
+        after = argv[2] if len(argv) == 3 else "0"
+        while page := sorted(api("GET", f"/channels/{argv[1]}/messages?limit=100&after={after}"), key=lambda m: int(m["id"])):
+            for message in page:
+                print(json.dumps({"id": message["id"], "at": message["timestamp"], "author": message["author"]["id"], "content": message["content"]}))
+            after = page[-1]["id"]
         return 0
     if len(argv) == 2 and argv[0] == "channel":
         thread = require_test_thread(argv[1], READ_PARENTS)
