@@ -10,9 +10,9 @@ function option(command: readonly string[], name: string): string | undefined {
 	return values.length === 1 ? values[0] : undefined;
 }
 
-function realFile(path: string): string | undefined {
+function realPath(path: string): string | undefined {
 	try {
-		return lstatSync(path).isFile() ? realpathSync(path) : undefined;
+		return realpathSync(path);
 	} catch {
 		return undefined;
 	}
@@ -20,7 +20,8 @@ function realFile(path: string): string | undefined {
 
 /**
  * Removes the state file of a removed pr-watch monitor, only inside a real pr-watch directory. The file goes
- * only when its saved repo and PR are the ones in the monitor's command and no script in `remaining` names it.
+ * only when it is not a symlink, its saved repo and PR are the ones in the monitor's command, and no script
+ * in `remaining` names it, directly or through a symlink.
  */
 export function removePrWatchStateFile(
 	monitorId: string,
@@ -30,10 +31,10 @@ export function removePrWatchStateFile(
 	if (trigger?.kind !== "script" || basename(trigger.command[0] ?? "") !== "pr-watch.py") return;
 	const [state, repo, pr] = ["--state", "--repo", "--pr"].map((name) => option(trigger.command, name));
 	if (!state || !repo || !pr) return;
-	const file = realFile(state);
-	if (!file || basename(dirname(file)) !== "pr-watch") return;
+	const file = realPath(state);
+	if (!file || !lstatSync(state).isFile() || basename(dirname(file)) !== "pr-watch") return;
 	const names = (other: TriggerSpec | undefined) =>
-		other?.kind === "script" && other.command.some((arg) => realFile(arg.replace(/^--[^=]*=/, "")) === file);
+		other?.kind === "script" && other.command.some((arg) => realPath(arg.replace(/^--[^=]*=/, "")) === file);
 	if (remaining.some(names)) return;
 	try {
 		const saved = JSON.parse(readFileSync(file, "utf8")) as { repo?: unknown; pr?: unknown } | null;

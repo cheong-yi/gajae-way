@@ -1167,6 +1167,18 @@ test("removing a pr-watch monitor keeps a state file it does not own", async () 
 		expect(existsSync(state)).toBe(true);
 		expect(registry.remove(second)).toBe(true);
 		expect(existsSync(state)).toBe(false);
+		// A symlink to the file, or to its directory, names it too, but is never followed to delete it.
+		symlinkSync(state, join(home, "alias.json"));
+		symlinkSync(watchDir, join(home, "alias-dir"));
+		for (const alias of [join(home, "alias.json"), join(home, "alias-dir", "watch.json")]) {
+			writeFileSync(state, own);
+			const direct = watch(args);
+			const linked = watch(["--repo", "o/r", "--pr", "7", `--state=${alias}`]);
+			expect(registry.remove(direct)).toBe(true);
+			expect(readFileSync(alias, "utf8")).toBe(own);
+			expect(registry.remove(linked)).toBe(true);
+			expect(existsSync(state)).toBe(alias.endsWith("alias.json"));
+		}
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
