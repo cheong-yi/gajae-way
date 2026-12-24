@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -55,6 +55,11 @@ function setup(state: string) {
 				url: "https://github.com/o/r/pull/7",
 			}),
 		);
+	const checks = (rollup: object[], head = "abc123") => {
+		const saved = JSON.parse(readFileSync(join(dir, "view.json"), "utf8"));
+		writeFileSync(join(dir, "view.json"), JSON.stringify({ ...saved, headRefOid: head, statusCheckRollup: rollup }));
+	};
+	const add = (file: string, item: object) => appendFileSync(join(dir, `${file}.jsonl`), `${JSON.stringify(item)}\n`);
 	view(state);
 	for (const name of ["reviews.jsonl", "review_comments.jsonl", "issue_comments.jsonl"])
 		writeFileSync(join(dir, name), "");
@@ -69,7 +74,7 @@ function setup(state: string) {
 	};
 	const calls = () =>
 		existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").split("\n").length - 1 : 0;
-	return { dir, view, tick, calls, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+	return { dir, view, checks, add, tick, calls, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("an open PR watch prints once, then stays quiet with no age limit", () => {
@@ -101,6 +106,107 @@ test("a merged PR prints its final line once, then nothing and no GitHub call", 
 		expect(w.tick()).toBe("");
 		expect(w.tick()).toBe("");
 		expect(w.calls()).toBe(calls);
+	} finally {
+		w.cleanup();
+	}
+});
+
+const run = (name: string, conclusion: string, more: object = {}) => ({
+	__typename: "CheckRun",
+	name,
+	workflowName: "CI",
+	status: conclusion ? "COMPLETED" : "IN_PROGRESS",
+	conclusion,
+	startedAt: "2026-12-24T10:00:00Z",
+	...more,
+});
+const status = (context: string, state: string) => ({
+	__typename: "StatusContext",
+	context,
+	state,
+	startedAt: "2026-12-24T10:00:00Z",
+});
+
+test("a new change request, review comment or failed check prints one changed line", () => {
+	const w = setup("OPEN");
+	try {
+		w.tick();
+		w.add("reviews", { id: 1, user: "reviewer-a", state: "CHANGES_REQUESTED" });
+		let line = w.tick();
+		expect(line).toStartWith("PR https://github.com/o/r/pull/7 changed.");
+		expect(line).toContain("reviewer-a CHANGES_REQUESTED");
+		expect(w.tick()).toBe("");
+		w.add("review_comments", { id: 10, user: "reviewer-b", path: "src/a.ts" });
+		line = w.tick();
+		expect(line).toStartWith("PR https://github.com/o/r/pull/7 changed.");
+		expect(line).toContain("reviewer-b src/a.ts");
+		expect(w.tick()).toBe("");
+		// An approval needs no code edit.
+		w.add("reviews", { id: 2, user: "reviewer-a", state: "APPROVED" });
+		expect(w.tick()).toBe("");
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("check runs and commit statuses fail by the same rule as the gateway", () => {
+	for (const [failed, name] of [
+		...["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].map(
+			(conclusion) => [run("build", conclusion), "build"] as const,
+		),
+		[status("ci/legacy", "FAILURE"), "ci/legacy"],
+		[status("ci/legacy", "ERROR"), "ci/legacy"],
+	] as const) {
+		const w = setup("OPEN");
+		try {
+			w.checks([run("build", "SUCCESS"), status("ci/legacy", "PENDING")]);
+			w.tick();
+			w.checks([failed]);
+			const line = w.tick();
+			expect(line).toStartWith("PR https://github.com/o/r/pull/7 changed.");
+			expect(line).toContain(name);
+			expect(w.tick()).toBe("");
+		} finally {
+			w.cleanup();
+		}
+	}
+	const w = setup("OPEN");
+	try {
+		w.tick();
+		w.checks([
+			...["SUCCESS", "NEUTRAL", "SKIPPED", "STALE", ""].map((conclusion, n) => run(`run-${n}`, conclusion)),
+			status("ok", "SUCCESS"),
+			status("waiting", "PENDING"),
+			// Only the latest run of one check counts, in either order.
+			run("rerun", "SUCCESS", { startedAt: "2026-12-24T11:00:00Z" }),
+			run("rerun", "CANCELLED"),
+			run("queued", "CANCELLED"),
+			run("queued", "", { startedAt: "0001-01-01T00:00:00Z" }),
+		]);
+		expect(w.tick()).toBe("");
+		// The same name in another workflow is another check.
+		w.checks([run("rerun", "FAILURE"), run("rerun", "SUCCESS", { workflowName: "Other" })]);
+		expect(w.tick()).toContain("rerun");
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a check that fails again on a new head prints again, and an old state file stays quiet", () => {
+	const w = setup("OPEN");
+	try {
+		w.checks([run("build", "FAILURE")]);
+		w.tick();
+		// State files from before the head was saved carry no head.
+		const path = join(w.dir, "state.json");
+		const { head: _head, ...old } = JSON.parse(readFileSync(path, "utf8"));
+		writeFileSync(path, JSON.stringify(old));
+		expect(w.tick()).toBe("");
+		w.checks([run("build", "FAILURE")], "def456");
+		expect(w.tick()).toContain("changed. Head def456.");
+		expect(w.tick()).toBe("");
+		w.checks([run("build", "SUCCESS")], "789abc");
+		expect(w.tick()).toBe("");
 	} finally {
 		w.cleanup();
 	}

@@ -4,8 +4,8 @@
 Prints only when the review signal changes, so the script trigger submits an event only then and the
 persona delivers it. A quiet tick prints nothing and calls no model.
 
-Prints on: the first run, a new change request, a new inline review comment, a check that newly failed,
-and the close or merge. A head change, a dismissal, an approval or an issue comment only updates the
+Prints on: the first run, a new change request, a new inline review comment, a check or commit status that
+newly failed or failed again on a new head, and the close or merge. A head change alone, a dismissal, an approval or an issue comment only updates the
 state file. There is no age limit: the watch ends only when the PR merges or closes, or when its monitor
 is removed. The close or merge prints one final line; after it the script prints nothing and calls no
 GitHub API. A GitHub error prints once per distinct error, and again only after a success.
@@ -25,7 +25,8 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-FAILED = ("FAILURE", "TIMED_OUT", "ACTION_REQUIRED")
+# One rule with packages/gateway/src/orchestrator/gh-checks.ts. ERROR is a commit status, the rest are check runs.
+FAILED = ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")
 
 
 class WatchError(Exception):
@@ -68,8 +69,18 @@ def gh_api_items(endpoint, jq):
         raise WatchError("github_invalid") from None
 
 
-def failed_names(checks):
-    return sorted(item["name"] for item in checks if item["conclusion"] in FAILED)
+def failed_names(rollup):
+    """Names of the checks and commit statuses whose latest run failed."""
+    latest = {}
+    for item in rollup:
+        name = str(item.get("name") or item.get("context") or "unknown")[:120]
+        started = item.get("startedAt") or ""
+        # gh prints year 1 for a run that has not started; without a time the later entry is the newer run.
+        started = "" if started.startswith("0001") else started
+        key = (item.get("__typename"), item.get("workflowName"), name)
+        if key not in latest or not started or started >= latest[key][0]:
+            latest[key] = (started, name, item.get("conclusion") or item.get("state"))
+    return sorted({name for _, name, result in latest.values() if result in FAILED})
 
 
 def snapshot(repo, pr):
@@ -82,18 +93,12 @@ def snapshot(repo, pr):
     issue_comments = gh_api_items(f"repos/{repo}/issues/{pr}/comments", ".[] | {id, user: .user.login}")
     if not isinstance(view, dict) or not all(isinstance(item, list) for item in (reviews, comments, issue_comments)):
         raise WatchError("github_invalid")
-    checks = []
-    for item in view.get("statusCheckRollup") or []:
-        name = str(item.get("name") or "")[:120]
-        # Skipped matrix rows report their unevaluated condition as the name.
-        if name and not name.startswith("(") and "github.event" not in name:
-            checks.append({"name": name, "conclusion": item.get("conclusion") or ""})
     body = {
         "state": view.get("state"),
         "draft": bool(view.get("isDraft")),
         "head": view.get("headRefOid"),
         "review": view.get("reviewDecision") or "",
-        "checks": checks,
+        "failed": failed_names(view.get("statusCheckRollup") or []),
         "reviews": reviews,
         "review_comments": comments,
         "issue_comments": issue_comments,
@@ -113,11 +118,13 @@ def needs_note(previous, body):
     old_comments = {item.get("id") for item in previous.get("review_comments") or []}
     if any(item.get("id") not in old_comments for item in body["review_comments"]):
         return True
-    return bool(set(failed_names(body["checks"])) - set(previous.get("failed") or []))
+    # A failure on a new head is a new failure. A state file without a head predates this rule.
+    known = previous.get("failed") if previous.get("head", body["head"]) == body["head"] else None
+    return bool(set(body["failed"]) - set(known or []))
 
 
 def note(kind, body, previous):
-    failed = ", ".join(failed_names(body["checks"])[:8]) or "none"
+    failed = ", ".join(body["failed"][:8]) or "none"
     if kind == "closed":
         return (
             f"PR {body['url']} is {body['state'].lower()}. "
@@ -182,7 +189,8 @@ def main(argv):
     state.update(
         reviews=body["reviews"],
         review_comments=body["review_comments"],
-        failed=failed_names(body["checks"]),
+        failed=body["failed"],
+        head=body["head"],
     )
     save(path, state)
 
