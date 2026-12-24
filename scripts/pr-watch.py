@@ -5,10 +5,11 @@ Prints only when the review signal changes, so the script trigger submits an eve
 persona delivers it. A quiet tick prints nothing and calls no model.
 
 Prints on: the first run, a new change request, a new inline review comment, a check or commit status that
-newly failed or failed again on a new head, and the close or merge. A head change alone, a dismissal, an approval or an issue comment only updates the
-state file. There is no age limit: the watch ends only when the PR merges or closes, or when its monitor
-is removed. The close or merge prints one final line; after it the script prints nothing and calls no
-GitHub API. A GitHub error prints once per distinct error, and again only after a success.
+newly failed or failed again on a new head, and the close or merge. A head change alone, a dismissal, an
+approval or an issue comment only updates the state file. There is no age limit: the watch ends only when
+the PR merges or closes, or when its monitor is removed. The close or merge prints the final line and exits
+with code 79, and the gateway then disables the monitor. Until it does, each run prints that line again. A
+GitHub error prints once per distinct error, and again only after a success.
 
 Usage:
   pr-watch.py --repo OWNER/NAME --pr N --state /path/to/state.json
@@ -27,6 +28,8 @@ sys.dont_write_bytecode = True
 
 # The gateway kills a monitor script after 30 seconds, so all GitHub reads of one run share this deadline.
 DEADLINE = time.monotonic() + 20
+# Tells the gateway that the watch is over: FINISHED_EXIT_CODE in packages/gateway/src/monitors/triggers/script.ts.
+FINISHED = 79
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # One rule with packages/gateway/src/orchestrator/gh-checks.ts. ERROR is a commit status, the rest are check runs.
 FAILED = ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")
@@ -179,7 +182,8 @@ def main(argv):
     if state.get("repo") != args.repo or state.get("pr") != int(args.pr):
         sys.exit(f"{path} belongs to {state.get('repo')}#{state.get('pr')}")
     if state.get("stopped"):
-        return
+        # An earlier version printed the final line and left the monitor running.
+        sys.exit(FINISHED)
     try:
         body = snapshot(args.repo, args.pr)
     except WatchError as error:
@@ -193,7 +197,7 @@ def main(argv):
     if kind != "quiet":
         print(note(kind, body, state))
     if kind == "closed":
-        state["stopped"] = kind
+        sys.exit(FINISHED)
     state.update(
         reviews=body["reviews"],
         review_comments=body["review_comments"],

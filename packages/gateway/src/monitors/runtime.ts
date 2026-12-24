@@ -355,11 +355,19 @@ export class MonitorRuntime {
 				monitor.trigger.command,
 				monitor.trigger.intervalMs,
 				this.#config.scriptRoot,
-				(stdout, complete) => {
+				(stdout, complete, finished) => {
 					// A poll can finish after its monitor was removed or disabled.
-					if (!this.#registry.get(monitor.monitorId)?.enabled) return;
-					if (!monitor.continuousCoverage) this.#propagator.submit(monitor.monitorId, eventType, { stdout });
-					else if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+					const current = this.#registry.get(monitor.monitorId);
+					if (!current?.enabled) return;
+					if (monitor.continuousCoverage) {
+						if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+					} else if (stdout.trim()) this.#propagator.submit(monitor.monitorId, eventType, { stdout });
+					// Disabled, not removed: removal would drop the line just admitted. A monitor changed
+					// during the poll watches something else now.
+					if (finished && triggerKey(current) === triggerKey(monitor)) {
+						this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
+						void this.refresh();
+					}
 				},
 			);
 			await this.#registerStop(monitor, stop, signal);

@@ -3,18 +3,21 @@ import { sep } from "node:path";
 import { ActionGuard } from "../../guard/action-guard";
 
 const OUTPUT_LIMIT = 64 * 1024;
+/** A successful run exits with this code when its watch is over: the output is the last line. */
+const FINISHED_EXIT_CODE = 79;
 
 /**
  * Runs a script on an interval. `fire` gets the output of a successful run (`complete`), or one line that
  * says how a run failed, never that run's output. A quiet success fires nothing. A failure fires again only
  * after a success or when the reason changes, so a broken script is visible without an event on every tick.
+ * A finished run fires even when quiet, with `finished` set, on every tick until its monitor is stopped.
  * The returned stop waits for a running script. It delivers that run's result unless told to discard it.
  */
 export async function startScript(
 	command: readonly string[],
 	intervalMs: number,
 	scriptRoot: string,
-	fire: (output: string, complete: boolean) => void,
+	fire: (output: string, complete: boolean, finished: boolean) => void,
 	timeoutMs = 30_000,
 ): Promise<(discard?: boolean) => Promise<void>> {
 	if (!command.length) throw new Error("script command is required");
@@ -31,7 +34,7 @@ export async function startScript(
 	let child: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
 	let current = Promise.resolve();
 	let lastFailure: string | undefined;
-	const poll = async (): Promise<{ output: string } | { failure: string }> => {
+	const poll = async (): Promise<{ output: string; finished: boolean } | { failure: string }> => {
 		const spawned = Bun.spawn({
 			cmd,
 			stdout: "pipe",
@@ -52,8 +55,11 @@ export async function startScript(
 			]);
 			if (!result) return { failure: `no result after ${timeoutMs / 1000} seconds` };
 			const [output, code] = result;
-			if (code !== 0) return { failure: `exit code ${code}` };
-			return output.length > OUTPUT_LIMIT ? { failure: `output of more than ${OUTPUT_LIMIT} characters` } : { output };
+			const finished = code === FINISHED_EXIT_CODE;
+			if (code !== 0 && !finished) return { failure: `exit code ${code}` };
+			return output.length > OUTPUT_LIMIT
+				? { failure: `output of more than ${OUTPUT_LIMIT} characters` }
+				: { output, finished };
 		} finally {
 			clearTimeout(timer);
 		}
@@ -65,11 +71,12 @@ export async function startScript(
 			if (discarded) return;
 			if ("output" in result) {
 				lastFailure = undefined;
-				if (result.output.trim()) fire(result.output, true);
+				if (result.finished || result.output.trim()) fire(result.output, true, result.finished);
 			} else if (result.failure !== lastFailure) {
 				lastFailure = result.failure;
 				fire(
 					`The monitor script failed: ${result.failure}. Its output was dropped. This failure is not repeated until a run succeeds.`,
+					false,
 					false,
 				);
 			}

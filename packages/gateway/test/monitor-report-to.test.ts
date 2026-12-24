@@ -896,6 +896,58 @@ test("a failed script reaches its explicit reportTo as a failure without its par
 	}
 });
 
+test("a merged PR ends its watch without an answer from the conversation it reports to", async () => {
+	const { home, database } = await openTestStore();
+	const path = process.env.PATH;
+	let propagator: MonitorPropagator | undefined;
+	let runtime: MonitorRuntime | undefined;
+	try {
+		const view = { state: "MERGED", headRefOid: "abc", url: "https://github.com/o/r/pull/7" };
+		writeFileSync(join(home, "gh"), `#!/bin/sh\n[ "$1" = pr ] && echo '${JSON.stringify(view)}'\nexit 0\n`, {
+			mode: 0o755,
+		});
+		process.env.PATH = `${home}:${path}`;
+		const registry = new MonitorRegistry(database);
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		const scriptRoot = join(import.meta.dir, "../../../scripts");
+		runtime = new MonitorRuntime({ scriptRoot } as never, registry, propagator);
+		const state = join(home, "pr-watch", "7.json");
+		const { monitorId } = registry.add({
+			name: "pr-7",
+			trigger: {
+				kind: "script",
+				command: [join(scriptRoot, "pr-watch.py"), "--repo", "o/r", "--pr", "7", "--state", state],
+				intervalMs: 200,
+			},
+			eventTypes: ["pr.changed"],
+			reportTo: target,
+			publication: { kind: "none" },
+		});
+		expect(registry.reportingTo(originKey(target))).toHaveLength(1);
+		await runtime.start();
+		for (let i = 0; i < 250 && !database.inbox.pendingOldest(originKey(target)); i++) await Bun.sleep(20);
+		expect(database.inbox.pendingOldest(originKey(target))?.body).toContain("pull/7 is merged.");
+		// Nobody answered the report, and the conversation is no longer reserved by the watch.
+		expect(registry.get(monitorId)?.enabled).toBe(false);
+		expect(registry.reportingTo(originKey(target))).toEqual([]);
+		await Bun.sleep(600);
+		expect(database.monitors.eventRows(monitorId)).toHaveLength(1);
+	} finally {
+		process.env.PATH = path;
+		await runtime?.stop();
+		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("a channelTarget script monitor still runs an authoring session", async () => {
 	const { home, database } = await openTestStore();
 	let propagator: MonitorPropagator | undefined;

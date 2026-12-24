@@ -62,13 +62,13 @@ function setup(state: string) {
 	const add = (file: string, item: object) => appendFileSync(join(dir, `${file}.jsonl`), `${JSON.stringify(item)}\n`);
 	view(state);
 	for (const name of ["reviews.jsonl", "review_comments.jsonl"]) writeFileSync(join(dir, name), "");
-	const tick = () => {
+	const tick = (exitCode = 0) => {
 		const result = Bun.spawnSync(["python3", WATCH, "--repo", "o/r", "--pr", "7", "--state", join(dir, "state.json")], {
 			env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir, PR_DIR: dir },
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode).toBe(exitCode);
 		return result.stdout.toString();
 	};
 	const calls = () =>
@@ -95,18 +95,28 @@ test("an open PR watch prints once, then stays quiet with no age limit", () => {
 	}
 });
 
-test("a merged PR prints its final line once, then nothing and no GitHub call", () => {
-	const w = setup("OPEN");
+test("a merged or closed PR prints its final line and exits as finished until its monitor ends", () => {
+	for (const state of ["MERGED", "CLOSED"]) {
+		const w = setup("OPEN");
+		try {
+			w.tick();
+			w.view(state);
+			const line = `PR https://github.com/o/r/pull/7 is ${state.toLowerCase()}. The watch stops here; remove the watch with \`gajaeway monitors remove <id>\`.\n`;
+			expect(w.tick(79)).toBe(line);
+			// The gateway ends the monitor once it has the line. Until then the line is repeated, never lost.
+			expect(w.tick(79)).toBe(line);
+		} finally {
+			w.cleanup();
+		}
+	}
+});
+
+test("a state file stopped by an earlier version ends the watch with no second line and no GitHub call", () => {
+	const w = setup("MERGED");
 	try {
-		w.tick();
-		w.view("MERGED");
-		expect(w.tick()).toBe(
-			"PR https://github.com/o/r/pull/7 is merged. The watch stops here; remove the watch with `gajaeway monitors remove <id>`.\n",
-		);
-		const calls = w.calls();
-		expect(w.tick()).toBe("");
-		expect(w.tick()).toBe("");
-		expect(w.calls()).toBe(calls);
+		writeFileSync(join(w.dir, "state.json"), JSON.stringify({ repo: "o/r", pr: 7, reviews: [], stopped: "closed" }));
+		expect(w.tick(79)).toBe("");
+		expect(w.calls()).toBe(0);
 	} finally {
 		w.cleanup();
 	}
