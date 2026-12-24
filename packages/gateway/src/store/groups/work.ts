@@ -973,23 +973,7 @@ export class FirstmateStore {
 			}
 			ordinal = record.attempts.length - 1;
 		}
-		if (!assigned) {
-			this.#db
-				.prepare(
-					"INSERT INTO firstmate_assignments (task_id, lane_name, owner_id, message_id, thread_key, worktree_path, git_dir, assignment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-				)
-				.run(
-					tx,
-					assignment.taskId,
-					assignment.name,
-					assignment.ownerId,
-					assignment.messageId,
-					originKey(assignment.thread),
-					assignment.worktree.path,
-					assignment.worktree.gitDir,
-					assignmentJson(assignment),
-				);
-		}
+		if (!assigned) this.recordAssignment(tx, assignment);
 		const attempt: FirstmateAttempt = {
 			opRef: runtime.opRef,
 			taskId: assignment.taskId,
