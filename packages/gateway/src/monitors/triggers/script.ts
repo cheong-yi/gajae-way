@@ -73,12 +73,13 @@ export async function startScript(
 				lastFailure = undefined;
 				if (result.finished || result.output.trim()) fire(result.output, true, result.finished);
 			} else if (result.failure !== lastFailure) {
-				lastFailure = result.failure;
 				fire(
 					`The monitor script failed: ${result.failure}. Its output was dropped. This failure is not repeated until a run succeeds.`,
 					false,
 					false,
 				);
+				// Known only once admitted: a throw above leaves it news for the next run.
+				lastFailure = result.failure;
 			}
 		} finally {
 			running = false;
@@ -96,7 +97,8 @@ export async function startScript(
 		clearInterval(timer);
 		if (!discard) return await current;
 		discarded = true;
-		child?.kill();
+		// The result is dropped, so a script that ignores SIGTERM has nothing worth waiting for.
+		child?.kill("SIGKILL");
 		await child?.exited;
 	};
 }
