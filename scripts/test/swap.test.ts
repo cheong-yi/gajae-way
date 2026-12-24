@@ -35,7 +35,10 @@ function deadPid(): number {
 	return Bun.spawnSync(["/bin/true"]).pid;
 }
 
-/** A fake `systemctl` that tracks unit state; a sticky marker keeps units active. */
+/**
+ * A fake `systemctl` that tracks unit state; a sticky marker keeps units active,
+ * and `SYSTEMCTL_HOOK` runs before the call `SYSTEMCTL_HOOK_AT` ("stop <unit>").
+ */
 function fakeSystemctl(dir: string): void {
 	const path = join(dir, "systemctl");
 	writeFileSync(
@@ -44,6 +47,7 @@ function fakeSystemctl(dir: string): void {
 set -u
 state=$FAKE_UNIT_STATE
 [[ \${1:-} == --user ]] && shift
+if [[ -n "\${SYSTEMCTL_HOOK:-}" && "$*" == "$SYSTEMCTL_HOOK_AT" ]]; then eval "$SYSTEMCTL_HOOK"; fi
 cmd=$1; shift
 case $cmd in
   is-enabled) exit 0 ;;
@@ -560,6 +564,88 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(agent, "agent.db"), "utf8")).toBe("v3-db\n");
 		expect(readFileSync(join(agent, "models.yml"), "utf8")).toBe("v3-models\n");
 		expect(readFileSync(join(backupDir(h), "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
+	});
+
+	/** A signal to swap.sh alone, or to it and its running child as Ctrl-C sends. */
+	const signals = {
+		TERM: 'kill -TERM "$PPID"',
+		INT: 'kill -INT "$PPID"; kill -INT "$$"',
+		HUP: 'kill -HUP "$PPID"',
+	} as const;
+	function expectOldStack(h: Home, result: ReturnType<typeof swap>): void {
+		const text = output(result);
+		expect(result.exitCode).toBe(1);
+		expect(text).toContain("RESULT ROLLED_BACK");
+		expect(text.match(/rolling back/g)).toHaveLength(1);
+		expect(text).not.toContain("RESULT OK");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("old-discord\n");
+		expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.21.1");
+		for (const unit of ["gajaeway-broker", "gajaeway-gateway", "gajaeway-adapter-discord", "gajaeway-admin"])
+			expect(readFileSync(h.units, "utf8")).toContain(`${unit} active`);
+	}
+	for (const [signal, send] of Object.entries(signals)) {
+		// The stop and start hooks fire again inside the rollback, which must ignore them.
+		for (const at of ["stop gajaeway-gateway", "start gajaeway-gateway"]) {
+			test(`${signal} at "${at}" rolls back once`, () => {
+				const h = makeHome();
+				h.env.SYSTEMCTL_HOOK_AT = at;
+				h.env.SYSTEMCTL_HOOK = send;
+				expectOldStack(h, swap(h, ["--gjc", h.stage]));
+			}, 30_000);
+		}
+		for (const file of ["bin/gajaeway-admin", "state/gjc/0.23.3", "stage"]) {
+			test(`${signal} at the move of ${file} rolls back once`, () => {
+				const h = makeHome();
+				h.env.MV_HOOK_SOURCE = join(h.root, file);
+				h.env.MV_HOOK = send;
+				expectOldStack(h, swap(h, ["--gjc", h.stage]));
+			}, 30_000);
+		}
+	}
+
+	test("a half-written backup copy never replaces the binary it was copied from", () => {
+		const h = makeHome();
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway-admin");
+		// A move across filesystems killed mid-copy leaves both the source and a partial copy.
+		h.env.MV_HOOK = 'printf partial >"$2"; kill -TERM "$PPID"; exit 1';
+		expectOldStack(h, swap(h, ["--gjc", h.stage]));
+	});
+
+	test("an interrupted swap whose rollback fails prints the recovery steps", () => {
+		const h = makeHome({ binReady: "false" });
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway-admin");
+		h.env.MV_HOOK = signals.TERM;
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(3);
+		const text = output(result);
+		expect(text).toContain("RESULT ROLLBACK_FAILED stage=health-after-rollback");
+		expect(text).toContain("manual: stop");
+		expect(text).toContain("manual: start");
+	});
+
+	test("an interrupted broker snapshot leaves no credential copy behind", () => {
+		const h = makeHome({ brokerVersion: 2 });
+		const cp = join(h.root, "fakes", "cp");
+		writeFileSync(cp, '#!/usr/bin/env bash\n/bin/cp "$@"; [[ "$*" == *models.yml* ]] && kill -TERM "$PPID"\nexit 0\n');
+		chmodSync(cp, 0o755);
+		expectOldStack(h, swap(h, ["--gjc", h.stage]));
+		expect(existsSync(join(backupDir(h), "broker"))).toBe(false);
+		expect(readFileSync(join(h.state, "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
+	});
+
+	test("TERM before the stop changes nothing", () => {
+		const h = makeHome();
+		const flock = join(h.root, "fakes", "flock");
+		writeFileSync(flock, '#!/usr/bin/env bash\nkill -TERM "$PPID"\n');
+		chmodSync(flock, 0o755);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(143);
+		expect(output(result)).not.toContain("rolling back");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-gateway active");
+		expect(readdirSync(h.bin).filter((name) => name.startsWith(".swap-staging-"))).toEqual([]);
 	});
 
 	test("a new prefix with no predecessor is parked by the rollback, not deleted", () => {

@@ -42,7 +42,7 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
 BIN=/home/cheongnet/gajaeway/bin
 STATE=/home/cheongnet/gajaeway/state
-RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0
+RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
@@ -257,11 +257,15 @@ rollback_failed() {
 }
 rollback() {
 	local reason=$1 entry u
+	# Once: a further signal must not cut the rollback short or start another.
+	trap '' INT TERM HUP
 	log "rolling back reason=$reason status=${S:-unreadable}"
 	for u in "${UNITS[@]}"; do systemctl --user stop "$u" || rollback_failed "stop $u"; done
 	stopped || rollback_failed still-active
 	for entry in "${DESTS[@]}"; do
-		if [[ -e $B/bin/$entry ]]; then
+		# Before the install a binary still in place is the old one; a copy beside
+		# it is a move that was cut short.
+		if [[ -e $B/bin/$entry ]] && { ((INSTALLING)) || [[ ! -e $BIN/$entry ]]; }; then
 			mv -f "$B/bin/$entry" "$BIN/$entry" || rollback_failed "restore-bin $entry"
 		elif [[ ! -e $BIN/$entry ]]; then
 			rollback_failed "missing-bin $entry"
@@ -289,9 +293,9 @@ rollback() {
 	# provision dir and agent store go back with the binaries.
 	if ((BROKER_SNAP)); then
 		restore_broker || rollback_failed restore-broker
-		rm -rf -- "$BS"
 		log "broker provision dir and agent entries restored from $BS"
 	fi
+	rm -rf -- "$BS"
 	# A release may have migrated the schema; the previous binary refuses a
 	# newer one, so the database goes back with the binaries.
 	nex "$BIN/$GW" restore "$BACKUP" >>"$R" 2>&1 || rollback_failed restore-db
@@ -419,11 +423,12 @@ log "backup $BACKUP"
 # BROKER_HAD. The log line is for a person recovering from a killed swap.
 [[ -z $GJC ]] || log "before: gjc/$PIN present=$HAD_GJC current=$CURRENT"
 
-# 5. From here every failure runs the rollback. Stop and prove stopped.
+# 5. From here every failure or signal runs the rollback. Stop and prove stopped.
+trap 'fail interrupted' INT TERM HUP
 for u in "${UNITS[@]}"; do systemctl --user stop "$u" || fail "stop $u"; done
 stopped || fail still-active
 ((BROKER_PROVISION)) && {
-	snapshot_broker || { rm -rf -- "$BS"; fail snapshot-broker; }
+	snapshot_broker || fail snapshot-broker
 	BROKER_SNAP=1
 	log "broker provision snapshot $BS"
 }
@@ -446,6 +451,7 @@ if [[ -n $GJC ]]; then
 	fi
 	log "gjc prefix $PIN replaced; previous under $B/gjc"
 fi
+INSTALLING=1
 for i in "${!DESTS[@]}"; do
 	install -m 0755 "${FILES[i]}" "$STAGE/${DESTS[i]}" && mv -f -- "$STAGE/${DESTS[i]}" "$BIN/${DESTS[i]}" ||
 		fail "install-bin ${DESTS[i]}"
@@ -462,6 +468,7 @@ fi
 for u in "${UNITS[@]}"; do systemctl --user start "$u" && log "started $u"; done
 
 health && {
+	trap '' INT TERM HUP
 	if ((BROKER_SNAP)); then
 		log "broker_snapshot=$BS"
 		filtered=
