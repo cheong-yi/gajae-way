@@ -10,7 +10,7 @@
 # units active and the doctor ok, program files and the gjc prefix byte-identical
 # to before (the staged copy parked under backups/swap-<stamp>/gjc/failed-<pin>-<stamp>),
 # and the database restored from the swap backup (restore_ok in swap.log, same
-# schemaVersion and integrity ok).
+# schemaVersion and forkSchemaVersion and integrity ok).
 #
 # Passes (exit 0) only when every check passes. Prints PASS/FAIL lines. Exit 2
 # is a setup or guard refusal. --out must resolve under verify-scratch and --swap
@@ -77,8 +77,9 @@ status_cmd() { env GAJAEWAY_HOME="$TEST_HOME" GAJAEWAY_SOCKET="$SOCK" "$CLI" --s
 status_cmd status >"$OUT/status-before.json" 2>"$OUT/status-before.err" || setup_fail "gateway status failed before swap"
 SCHEMA_BEFORE=$(jq -r '.schemaVersion // empty' "$OUT/status-before.json" 2>/dev/null)
 READY_BEFORE=$(jq -r '.readiness.ready // empty' "$OUT/status-before.json" 2>/dev/null)
-[[ $READY_BEFORE == true && -n $SCHEMA_BEFORE ]] || setup_fail "gateway not ready before swap: $(head -c 300 "$OUT/status-before.json")"
-echo "before: ready=$READY_BEFORE schemaVersion=$SCHEMA_BEFORE"
+FORK_BEFORE=$(jq -r '.forkSchemaVersion // empty' "$OUT/status-before.json" 2>/dev/null)
+[[ $READY_BEFORE == true && -n $SCHEMA_BEFORE && -n $FORK_BEFORE ]] || setup_fail "gateway not ready before swap: $(head -c 300 "$OUT/status-before.json")"
+echo "before: ready=$READY_BEFORE schemaVersion=$SCHEMA_BEFORE forkSchemaVersion=$FORK_BEFORE"
 
 jobs=""
 offset=0
@@ -220,10 +221,10 @@ if [[ -n $R && -f $R ]]; then
 	else
 		fail "swap log has no restore_ok line"
 	fi
-	if grep -qE "^restore_post_check schema=$SCHEMA_BEFORE( |$)" "$R"; then
-		pass "restore post-check schema=$SCHEMA_BEFORE"
+	if grep -qE "^restore_post_check schema=$SCHEMA_BEFORE fork=$FORK_BEFORE( |$)" "$R"; then
+		pass "restore post-check schema=$SCHEMA_BEFORE fork=$FORK_BEFORE"
 	else
-		fail "restore post-check did not report schema=$SCHEMA_BEFORE"
+		fail "restore post-check did not report schema=$SCHEMA_BEFORE fork=$FORK_BEFORE"
 	fi
 	if grep -qF "gjc prefix $PIN replaced" "$R"; then
 		pass "swap log records gjc prefix $PIN replacement before rollback"
@@ -290,15 +291,16 @@ fi
 status_cmd status >"$OUT/status-after.json" 2>"$OUT/status-after.err" || fail "gateway status failed after rollback"
 READY_AFTER=$(jq -r '.readiness.ready // empty' "$OUT/status-after.json" 2>/dev/null)
 SCHEMA_AFTER=$(jq -r '.schemaVersion // empty' "$OUT/status-after.json" 2>/dev/null)
+FORK_AFTER=$(jq -r '.forkSchemaVersion // empty' "$OUT/status-after.json" 2>/dev/null)
 if [[ $READY_AFTER == true ]]; then
 	pass "gateway ready after rollback"
 else
 	fail "gateway not ready after rollback: $(head -c 300 "$OUT/status-after.json")"
 fi
-if [[ $SCHEMA_AFTER == "$SCHEMA_BEFORE" ]]; then
-	pass "database schemaVersion restored: $SCHEMA_AFTER"
+if [[ $SCHEMA_AFTER == "$SCHEMA_BEFORE" && $FORK_AFTER == "$FORK_BEFORE" ]]; then
+	pass "database schemaVersion restored: $SCHEMA_AFTER fork $FORK_AFTER"
 else
-	fail "database schemaVersion before=$SCHEMA_BEFORE after=${SCHEMA_AFTER:-unknown}"
+	fail "database schemaVersion before=$SCHEMA_BEFORE fork $FORK_BEFORE after=${SCHEMA_AFTER:-unknown} fork ${FORK_AFTER:-unknown}"
 fi
 if detail=$(db_integrity "$TEST_HOME/gateway.db"); then
 	pass "live gateway.db integrity_check: $detail"
