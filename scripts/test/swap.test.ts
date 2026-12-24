@@ -95,8 +95,9 @@ esac
 }
 
 /**
- * A fake `mv`: fails for `FAIL_MV_SOURCE`, and can make the moved-file manifest
- * unwritable before a chosen move so the append after it fails.
+ * A fake `mv`: fails for `FAIL_MV_SOURCE`, runs the `MV_HOOK` snippet before the
+ * move of `MV_HOOK_SOURCE`, and can make the moved-file manifest unwritable
+ * before a chosen move so the append after it fails.
  */
 function fakeMv(dir: string): void {
 	const path = join(dir, "mv");
@@ -104,10 +105,8 @@ function fakeMv(dir: string): void {
 		path,
 		`#!/usr/bin/env bash
 set -u
+if [[ -n "\${MV_HOOK:-}" && "\${1:-}" == "$MV_HOOK_SOURCE" ]]; then eval "$MV_HOOK"; fi
 if [[ -n "\${FAIL_MV_SOURCE:-}" && "\${1:-}" == "$FAIL_MV_SOURCE" ]]; then
-  if [[ -n "\${BREAK_PRIOR:-}" ]]; then
-    for f in "$SWAP_STATE"/backups/swap-*/prior; do [ -e "$f" ] && chmod 000 "$f"; done
-  fi
   echo "injected mv failure" >&2
   exit 1
 fi
@@ -515,16 +514,63 @@ describe("swap.sh", () => {
 		}
 	});
 
-	test("an unreadable prior record during rollback prints no removal steps", () => {
-		const h = makeHome();
-		h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway");
-		h.env.BREAK_PRIOR = "1";
+	for (const [damage, command] of [
+		["truncated", ': >"$f"'],
+		["unreadable", 'chmod 000 "$f"'],
+	] as const) {
+		test(`a ${damage} on-disk prior record cannot steer the rollback`, () => {
+			const h = makeHome();
+			h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway-admin");
+			h.env.MV_HOOK = `for f in "$SWAP_STATE"/backups/swap-*/prior; do [ -e "$f" ] && ${command}; done`;
+			h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway-admin");
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(1);
+			expect(output(result)).toContain("RESULT ROLLED_BACK");
+			expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("old-gjc\n");
+			expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.21.1");
+			expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("old-discord\n");
+			expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+			expect(readFileSync(h.units, "utf8")).toContain("gajaeway-gateway active");
+		});
+	}
+
+	test("a truncated broker entry list cannot steer the rollback", () => {
+		const h = makeHome({ brokerVersion: 2, releaseReady: "false" });
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway");
+		h.env.MV_HOOK = 'for f in "$SWAP_STATE"/backups/swap-*/broker/entries; do [ -e "$f" ] && : >"$f"; done';
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(1);
+		expect(output(result)).toContain("RESULT ROLLED_BACK");
+		const agent = join(h.state, "broker", "agent");
+		expect(readFileSync(join(agent, "agent.db"), "utf8")).toBe("v2-db\n");
+		expect(readFileSync(join(agent, "models.yml"), "utf8")).toBe("v2-models\n");
+		expect(existsSync(join(agent, "model-presets"))).toBe(false);
+	});
+
+	test("a missing broker copy stops the rollback before it deletes a live entry", () => {
+		const h = makeHome({ brokerVersion: 2, releaseReady: "false" });
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway");
+		h.env.MV_HOOK = 'rm "$SWAP_STATE"/backups/swap-*/broker/agent/models.yml';
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(3);
 		const text = output(result);
-		expect(text).toContain("RESULT ROLLBACK_FAILED");
-		expect(text).toContain("inspect");
-		expect(text).not.toContain("remove");
+		expect(text).toContain("RESULT ROLLBACK_FAILED stage=restore-broker");
+		expect(text).toContain("manual: replace");
+		const agent = join(h.state, "broker", "agent");
+		expect(readFileSync(join(agent, "agent.db"), "utf8")).toBe("v3-db\n");
+		expect(readFileSync(join(agent, "models.yml"), "utf8")).toBe("v3-models\n");
+		expect(readFileSync(join(backupDir(h), "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
+	});
+
+	test("a new prefix with no predecessor is parked by the rollback, not deleted", () => {
+		const h = makeHome({ prefix: false, releaseReady: "false" });
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(1);
+		expect(existsSync(join(h.state, "gjc", "0.23.3"))).toBe(false);
+		expect(existsSync(join(h.state, "gjc", "current"))).toBe(false);
+		const parked = readdirSync(join(backupDir(h), "gjc"));
+		expect(parked).toHaveLength(1);
+		expect(readFileSync(join(backupDir(h), "gjc", parked[0], "marker"), "utf8")).toBe("new-gjc\n");
 	});
 
 	test("refuses while a lane is running and touches nothing", () => {

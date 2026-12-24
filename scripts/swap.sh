@@ -42,7 +42,7 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
 BIN=/home/cheongnet/gajaeway/bin
 STATE=/home/cheongnet/gajaeway/state
-RELEASE= GJC= TEST=0 WAIT=60 CURRENT=-
+RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
@@ -74,7 +74,6 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 B=$STATE/backups/swap-$STAMP
 R=$B/swap.log
 BACKUP=$STATE/backups/swap-$STAMP.db
-PRIOR=$B/prior
 S=
 STAGE=
 # The provision manifest version broker-host.ts accepts (`manifest.version !== 3`).
@@ -83,7 +82,7 @@ BROKER_MANIFEST_VERSION=3
 # in broker-agent/allowlist.ts, with agent.db expanded to provision.ts DB_FILES.
 BROKER_ENTRIES=(agent.db agent.db-wal agent.db-shm agent.db-journal models.yml config.yml model-presets)
 BROKER_MANIFEST=$STATE/broker/provision/manifest.json
-BROKER_PROVISION=0 BROKER_SNAP=0 BROKER_SOURCE= BROKER_DATA_SOURCE= BROKER_AGENT=
+BROKER_PROVISION=0 BROKER_SNAP=0 BROKER_SOURCE= BROKER_DATA_SOURCE= BROKER_AGENT= BROKER_HAD=
 BS=$B/broker
 GJC_PATCHES=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/packages/cli/src/patches/gajae-code
 
@@ -162,18 +161,6 @@ verify_gjc_stage() {
 	[[ -n $reported_version && $reported_version == "$PIN" ]] ||
 		refuse "gjc-version-mismatch expect=$PIN got=${reported_version:-unknown}"
 }
-read_prior() {
-	PRIOR_BINS=() PRIOR_GJC=0 PRIOR_CURRENT=-
-	[[ -r $PRIOR ]] || return 1
-	local kind name
-	while read -r kind name; do
-		case $kind in
-			bin) PRIOR_BINS+=("$name") ;;
-			gjc) PRIOR_GJC=$name ;;
-			current) PRIOR_CURRENT=$name ;;
-		esac
-	done <"$PRIOR"
-}
 # True when either path is the other or lies inside it (provision.ts pathsOverlap).
 overlaps() {
 	local a b
@@ -215,29 +202,27 @@ check_broker_manifest() {
 	log "broker manifest version $version < $BROKER_MANIFEST_VERSION; will provision from source=$BROKER_SOURCE dataSource=$BROKER_DATA_SOURCE"
 }
 # Copy the provision dir and every agent entry provisioning may replace, and
-# record which entries were absent, while the broker is stopped.
+# remember which entries existed, while the broker is stopped.
 snapshot_broker() {
-	local name list=''
+	local name
 	mkdir -m 0700 "$BS" "$BS/agent" || return 1
 	cp -a -- "$STATE/broker/provision" "$BS/provision" || return 1
 	for name in "${BROKER_ENTRIES[@]}"; do
-		if [[ -e $BROKER_AGENT/$name || -L $BROKER_AGENT/$name ]]; then
-			cp -a -- "$BROKER_AGENT/$name" "$BS/agent/$name" || return 1
-			list+="present $name"$'\n'
-		else
-			list+="absent $name"$'\n'
-		fi
+		[[ -e $BROKER_AGENT/$name || -L $BROKER_AGENT/$name ]] || continue
+		cp -a -- "$BROKER_AGENT/$name" "$BS/agent/$name" || return 1
+		BROKER_HAD+=" $name"
 	done
-	printf '%s' "$list" >"$BS/entries" || return 1
 }
 # Put the pre-swap provision dir and agent entries back for the old broker.
+# Every copy must be present before anything is deleted.
 restore_broker() {
-	local state name
-	[[ -r $BS/entries ]] || return 1
-	while read -r state name; do
+	local name
+	[[ -d $BS/provision ]] || return 1
+	for name in $BROKER_HAD; do [[ -e $BS/agent/$name || -L $BS/agent/$name ]] || return 1; done
+	for name in "${BROKER_ENTRIES[@]}"; do
 		rm -rf -- "${BROKER_AGENT:?}/$name" || return 1
-		if [[ $state == present ]]; then mv -- "$BS/agent/$name" "$BROKER_AGENT/$name" || return 1; fi
-	done <"$BS/entries"
+		if [[ " $BROKER_HAD " == *" $name "* ]]; then mv -- "$BS/agent/$name" "$BROKER_AGENT/$name" || return 1; fi
+	done
 	rm -rf -- "$STATE/broker/provision" || return 1
 	mv -- "$BS/provision" "$STATE/broker/provision" || return 1
 }
@@ -245,25 +230,21 @@ restore_broker() {
 # never mentions the gjc pin or the current link.
 manual() {
 	log "manual: stop ${UNITS[*]}"
-	if ! read_prior; then
-		log "manual: inspect $B and the prior record $PRIOR by hand"
-	else
-		log "manual: move each file in $B/bin back to $BIN"
-	fi
-	if [[ -n $GJC ]] && read_prior; then
+	log "manual: move each file in $B/bin back to $BIN"
+	if [[ -n $GJC ]]; then
 		if [[ -e $B/gjc/$PIN ]]; then
 			log "manual: move $STATE/gjc/$PIN aside and move $B/gjc/$PIN back"
-		elif [[ $PRIOR_GJC == 0 && -e $STATE/gjc/$PIN ]]; then
-			log "manual: remove $STATE/gjc/$PIN (none existed before the swap)"
+		elif ((!HAD_GJC)) && [[ -e $STATE/gjc/$PIN ]]; then
+			log "manual: move $STATE/gjc/$PIN aside (none existed before the swap)"
 		fi
-		if [[ $PRIOR_CURRENT == "-" ]]; then
+		if [[ $CURRENT == "-" ]]; then
 			[[ -L $STATE/gjc/current ]] && log "manual: remove $STATE/gjc/current (none existed before the swap)"
-		elif [[ $(readlink "$STATE/gjc/current" 2>/dev/null) != "$PRIOR_CURRENT" ]]; then
-			log "manual: point $STATE/gjc/current at $PRIOR_CURRENT"
+		elif [[ $(readlink "$STATE/gjc/current" 2>/dev/null) != "$CURRENT" ]]; then
+			log "manual: point $STATE/gjc/current at $CURRENT"
 		fi
 	fi
-	if ((BROKER_SNAP)) && [[ -r $BS/entries ]]; then
-		log "manual: for each 'present' entry in $BS/entries replace $BROKER_AGENT/<name> with $BS/agent/<name>; remove each 'absent' one"
+	if ((BROKER_SNAP)) && [[ -d $BS/provision ]]; then
+		log "manual: in $BROKER_AGENT replace each of [$BROKER_HAD ] still in $BS/agent with that copy; remove any other of [ ${BROKER_ENTRIES[*]} ]"
 		log "manual: replace $STATE/broker/provision with $BS/provision"
 	fi
 	log "manual: env GAJAEWAY_HOME=$STATE GAJAEWAY_SOCKET=$STATE/gateway.sock $BIN/$GW restore $BACKUP"
@@ -279,8 +260,7 @@ rollback() {
 	log "rolling back reason=$reason status=${S:-unreadable}"
 	for u in "${UNITS[@]}"; do systemctl --user stop "$u" || rollback_failed "stop $u"; done
 	stopped || rollback_failed still-active
-	read_prior || rollback_failed prior-unreadable
-	for entry in "${PRIOR_BINS[@]}"; do
+	for entry in "${DESTS[@]}"; do
 		if [[ -e $B/bin/$entry ]]; then
 			mv -f "$B/bin/$entry" "$BIN/$entry" || rollback_failed "restore-bin $entry"
 		elif [[ ! -e $BIN/$entry ]]; then
@@ -288,19 +268,20 @@ rollback() {
 		fi
 	done
 	if [[ -n $GJC ]]; then
-		if [[ -e $B/gjc/$PIN ]]; then
-			# The live prefix was moved into the backup, so it comes back.
-			[[ -e $STATE/gjc/$PIN ]] && { mv "$STATE/gjc/$PIN" "$B/gjc/failed-$PIN-$STAMP" || rollback_failed move-failed-gjc; }
-			mv "$B/gjc/$PIN" "$STATE/gjc/$PIN" || rollback_failed "restore-gjc $PIN"
-		elif [[ $PRIOR_GJC == 1 && ! -e $STATE/gjc/$PIN ]]; then
-			rollback_failed "missing-gjc $PIN"
-		elif [[ $PRIOR_GJC == 0 && -e $STATE/gjc/$PIN ]]; then
-			rm -rf "$STATE/gjc/$PIN" || rollback_failed "remove-new-gjc $PIN"
+		# With the old prefix in the backup, or none before, a live one is the
+		# new one: park it, never delete it.
+		if [[ -e $STATE/gjc/$PIN ]] && { ((!HAD_GJC)) || [[ -e $B/gjc/$PIN ]]; }; then
+			mv "$STATE/gjc/$PIN" "$B/gjc/failed-$PIN-$STAMP" || rollback_failed move-failed-gjc
 		fi
-		if [[ $PRIOR_CURRENT == "-" ]]; then
+		if [[ -e $B/gjc/$PIN ]]; then
+			mv "$B/gjc/$PIN" "$STATE/gjc/$PIN" || rollback_failed "restore-gjc $PIN"
+		elif ((HAD_GJC)) && [[ ! -e $STATE/gjc/$PIN ]]; then
+			rollback_failed "missing-gjc $PIN"
+		fi
+		if [[ $CURRENT == "-" ]]; then
 			[[ -L $STATE/gjc/current ]] && { rm -f "$STATE/gjc/current" || rollback_failed remove-current; }
-		elif [[ $(readlink "$STATE/gjc/current" 2>/dev/null) != "$PRIOR_CURRENT" ]]; then
-			ln -sfn "$PRIOR_CURRENT" "$STATE/gjc/.current.rb" &&
+		elif [[ $(readlink "$STATE/gjc/current" 2>/dev/null) != "$CURRENT" ]]; then
+			ln -sfn "$CURRENT" "$STATE/gjc/.current.rb" &&
 				mv -T "$STATE/gjc/.current.rb" "$STATE/gjc/current" || rollback_failed restore-current
 		fi
 	fi
@@ -360,9 +341,10 @@ if [[ -n $GJC ]]; then
 	# pin, and a symlink with a recordable target (or nothing) at current.
 	[[ -d $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN || ! -e $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN ]] ||
 		refuse "gjc-not-directory $STATE/gjc/$PIN"
+	[[ -d $STATE/gjc/$PIN ]] && HAD_GJC=1
 	if [[ -L $STATE/gjc/current ]]; then
 		# Capture the exact target (a trailing x keeps trailing newlines) and allow
-		# only plain names the record can hold, so it never decodes as absence.
+		# only plain names, so it never reads as absence ("-").
 		CURRENT=$(readlink "$STATE/gjc/current" && printf x) || refuse "current-bad-target $STATE/gjc/current"
 		CURRENT=${CURRENT%x} CURRENT=${CURRENT%$'\n'}
 		[[ $CURRENT =~ ^[A-Za-z0-9._+/][A-Za-z0-9._+/-]*$ ]] || refuse "current-bad-target $STATE/gjc/current"
@@ -433,13 +415,9 @@ printf '%s\n' "$$" >"$STAGE/.owner" || refuse "staging-owner $STAGE"
 nex "$CLI" ops backup "$BACKUP" >>"$R" 2>&1 || refuse "ops-backup-failed"
 log "backup $BACKUP"
 
-# 4. Record the prior state in one checked write, before any unit stops, so the
-# rollback never has to guess whether a missing marker means "did not exist".
-prior=''
-for dest in "${DESTS[@]}"; do prior+="bin $dest"$'\n'; done
-[[ -d $STATE/gjc/$PIN ]] && prior+="gjc 1"$'\n' || prior+="gjc 0"$'\n'
-prior+="current $CURRENT"$'\n'
-printf '%s' "$prior" >"$PRIOR" || refuse "prior-record $PRIOR"
+# 4. The rollback acts on what this process holds: DESTS, HAD_GJC, CURRENT and
+# BROKER_HAD. The log line is for a person recovering from a killed swap.
+[[ -z $GJC ]] || log "before: gjc/$PIN present=$HAD_GJC current=$CURRENT"
 
 # 5. From here every failure runs the rollback. Stop and prove stopped.
 for u in "${UNITS[@]}"; do systemctl --user stop "$u" || fail "stop $u"; done
