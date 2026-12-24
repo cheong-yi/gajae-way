@@ -932,7 +932,7 @@ test("removing a script monitor deletes its pr-watch state file safely", async (
 		writeFileSync(state, "{}");
 		const monitor = registry.add({
 			name: "state-watch",
-			trigger: { kind: "script", command: ["script.py", "--state", state], intervalMs: 60_000 },
+			trigger: { kind: "script", command: ["/opt/scripts/pr-watch.py", "--state", state], intervalMs: 60_000 },
 			eventTypes: ["pr.changed"],
 			reportTo: target,
 			publication: { kind: "none" },
@@ -943,7 +943,7 @@ test("removing a script monitor deletes its pr-watch state file safely", async (
 		writeFileSync(outside, "{}");
 		const other = registry.add({
 			name: "outside-watch",
-			trigger: { kind: "script", command: ["script.py", "--state", outside], intervalMs: 60_000 },
+			trigger: { kind: "script", command: ["/opt/scripts/pr-watch.py", "--state", outside], intervalMs: 60_000 },
 			eventTypes: ["pr.changed"],
 			reportTo: target,
 			publication: { kind: "none" },
@@ -956,13 +956,24 @@ test("removing a script monitor deletes its pr-watch state file safely", async (
 		symlinkSync(escaped, link);
 		const linked = registry.add({
 			name: "linked-watch",
-			trigger: { kind: "script", command: ["script.py", "--state", link], intervalMs: 60_000 },
+			trigger: { kind: "script", command: ["/opt/scripts/pr-watch.py", "--state", link], intervalMs: 60_000 },
 			eventTypes: ["pr.changed"],
 			reportTo: target,
 			publication: { kind: "none" },
 		});
 		expect(registry.remove(linked.monitorId)).toBe(true);
 		expect(existsSync(escaped)).toBe(true);
+		const foreign = join(watchDir, "other-script.json");
+		writeFileSync(foreign, "{}");
+		const otherScript = registry.add({
+			name: "other-script",
+			trigger: { kind: "script", command: ["/opt/scripts/other-script.py", "--state", foreign], intervalMs: 60_000 },
+			eventTypes: ["pr.changed"],
+			reportTo: target,
+			publication: { kind: "none" },
+		});
+		expect(registry.remove(otherScript.monitorId)).toBe(true);
+		expect(existsSync(foreign)).toBe(true);
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });

@@ -139,6 +139,28 @@ test("reviews and review comments beyond the first API page are read", () => {
 	}
 });
 
+test("a state file for another pull request stops the watch and is left untouched", () => {
+	for (const stale of [
+		{ repo: "o/other", pr: 7 },
+		{ repo: "o/r", pr: 8 },
+	]) {
+		const w = setup("OPEN");
+		try {
+			const body = JSON.stringify({ ...stale, fingerprint: "stale" });
+			writeFileSync(join(w.dir, "state.json"), body);
+			const result = Bun.spawnSync(
+				["python3", WATCH, "--repo", "o/r", "--pr", "7", "--state", join(w.dir, "state.json")],
+				{ env: { PATH: `${w.dir}:/usr/bin:/bin`, HOME: w.dir, PR_DIR: w.dir }, stdout: "pipe", stderr: "pipe" },
+			);
+			expect(result.exitCode).not.toBe(0);
+			expect(result.stderr.toString()).toContain("belongs to");
+			expect(readFileSync(join(w.dir, "state.json"), "utf8")).toBe(body);
+		} finally {
+			w.cleanup();
+		}
+	}
+});
+
 test("the removed age flag is refused", () => {
 	const w = setup("OPEN");
 	try {
