@@ -210,8 +210,13 @@ export function usageFor(command: string | undefined): string | undefined {
 	return command !== undefined && (COMMANDS as readonly string[]).includes(command) ? undefined : CLI_USAGE;
 }
 
+/** The socket the environment names, under either variable; undefined when neither is set. */
+function socketFromEnvironment(): string | undefined {
+	return process.env.GAJAEWAY_SOCKET ?? process.env.GAJAEWAY_SOCKET_PATH;
+}
+
 export function parseArgs(args: string[]): { command?: string; rest: string[]; socket: string } {
-	let socket = process.env.GAJAEWAY_SOCKET ?? process.env.GAJAEWAY_SOCKET_PATH ?? socketPath();
+	let socket = socketFromEnvironment() ?? socketPath();
 	const rest: string[] = [];
 	for (let i = 0; i < args.length; i++) {
 		if (args[i] === "--socket") socket = args[++i] ?? socket;
@@ -1088,7 +1093,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const healthcheck = parseHealthcheckArgs(parsed.rest);
 				const home = homeForEnvironment(process.env);
 				const managedSocket = await effectiveGatewaySocketPath(home);
-				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
+				const explicitSocketOverride = socketFromEnvironment() !== undefined || args.includes("--socket");
 				let targetSocket: string;
 				if (healthcheck.dryRun) {
 					targetSocket = explicitSocketOverride ? parsed.socket : (managedSocket ?? parsed.socket);
