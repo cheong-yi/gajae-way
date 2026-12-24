@@ -191,9 +191,10 @@ function isOwnReplacingAside(name: string, version: string): boolean {
  * killed partway. Callers hold the update lease, so no live install owns them.
  * A versioned .replacing-<version>-<id> dir is only handled by that version's
  * install: it is restored when the version dir is missing, and deleted only when
- * the version dir exists and carries the current lane-switch receipt.
+ * the version dir carries the current receipt, holds this build's lane policy and
+ * reports its version.
  */
-async function reclaimStaleInstallDirs(prefix: string, version: string): Promise<void> {
+async function reclaimStaleInstallDirs(prefix: string, version: string, runner: GjcInstallRunner): Promise<void> {
 	const versionDir = join(prefix, version);
 	const entries = await readdir(prefix, { withFileTypes: true }).catch(() => []);
 	for (const entry of entries) {
@@ -233,6 +234,16 @@ async function reclaimStaleInstallDirs(prefix: string, version: string): Promise
 		}
 		if (!(await hasCurrentReceipt(versionDir, version))) {
 			console.error(`gjc_replaced_kept version=${version} aside=${entry.name} reason=version-receipt-not-current`);
+			continue;
+		}
+		try {
+			if ((await readFile(join(versionDir, LANE_POLICY_PATH), "utf8")) !== LANE_POLICY_SOURCE)
+				throw new Error("lane policy differs from this build");
+			await verifyGjc(join(versionDir, "bin", "gjc"), versionDir, version, runner);
+		} catch (error) {
+			console.error(
+				`gjc_replaced_kept version=${version} aside=${entry.name} reason=version-not-verified detail=${errorMessage(error)}`,
+			);
 			continue;
 		}
 		await rm(dir, { recursive: true, force: true }).catch((error) => {
@@ -297,7 +308,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 	const runner = options.runner ?? defaultRunner;
 	await mkdir(layout.gjcPrefix, { recursive: true, mode: 0o700 });
 	await chmod(layout.gjcPrefix, 0o700);
-	await reclaimStaleInstallDirs(layout.gjcPrefix, version);
+	await reclaimStaleInstallDirs(layout.gjcPrefix, version, runner);
 
 	const versionDir = join(layout.gjcPrefix, version);
 	let staging: string | undefined;
@@ -348,7 +359,7 @@ export async function installPinnedGjcWithoutFlip(options: {
 				} else {
 					await replaceVersionDir(layout.gjcPrefix, version, staging);
 					staging = undefined;
-					await reclaimStaleInstallDirs(layout.gjcPrefix, version);
+					await reclaimStaleInstallDirs(layout.gjcPrefix, version, runner);
 				}
 			} else {
 				await rename(staging, versionDir);
