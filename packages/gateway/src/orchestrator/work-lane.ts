@@ -2300,7 +2300,7 @@ export class WorkLaneManager {
 		firstmateAssert(caller === originKey(assignment.thread), "lane_less_caller_not_firstmate");
 	}
 
-	/** Close a task whose assignment never started a lane; the abandonment row frees the name. */
+	/** Close a task whose assignment never started a lane; the abandonment row frees its checkout, not its name. */
 	async #abandonNoLane(
 		name: string,
 		assignment: FirstmateAssignment,
@@ -2828,6 +2828,7 @@ export class WorkLaneManager {
 		this.#assertFirstmateAdmission(assignment);
 		const admitted = assignment;
 		return this.#port.runExclusive(`work/firstmate/${admitted.worktree.path}`, async () => {
+			this.#db.work.firstmate.assertNotAbandoned(admitted);
 			this.#assertFirstmateAdmission(admitted);
 			// A repeated submission is a read-only replay, never a second write or Discord open.
 			if (this.#db.work.firstmate.assignment(admitted.name) === undefined)

@@ -677,6 +677,18 @@ export class FirstmateStore {
 	abandoned(name: string): boolean {
 		return this.#db.prepare("SELECT lane_name FROM firstmate_abandonments WHERE lane_name = ?").get(name) !== null;
 	}
+	/** An abandoned task frees its worktree and thread. Its name, task id and message stay used. */
+	assertNotAbandoned(assignment: FirstmateAssignment): void {
+		firstmateAssert(
+			!this.#db
+				.prepare(
+					"SELECT 1 FROM firstmate_assignments WHERE lane_name IN (SELECT lane_name FROM firstmate_abandonments) AND (task_id = ? OR lane_name = ? OR (owner_id = ? AND message_id = ?))",
+				)
+				.get(assignment.taskId, assignment.name, assignment.ownerId, assignment.messageId),
+			"abandoned_task_reused",
+			"an abandoned task already used this lane name, task id or message id; use a new lane name, task id and message id",
+		);
+	}
 	recordAbandonment(tx: WriteTx, name: string, reason: string, at: string): void {
 		firstmateAssert(this.assignment(name) !== undefined, "assignment_missing");
 		this.#db

@@ -21447,7 +21447,7 @@ test("Darwin retirement writer scan stays responsive and fails closed when lsof 
 	}
 });
 
-test("FirstMate lane-less abandonment closes the pane, frees the name and refuses another origin", async () => {
+test("FirstMate lane-less abandonment closes the pane, ends the reservation and refuses another origin", async () => {
 	const { pane: scripted, closePane } = scriptedPane();
 	const closed = scripted.closes;
 	const f = await firstmateFixture({ closePane });
@@ -21492,6 +21492,36 @@ test("FirstMate lane-less abandonment closes the pane, frees the name and refuse
 			callerSessionId: paneSession,
 		}),
 	).rejects.toMatchObject({ detail: { reason: "pane_closed" } });
+});
+
+test("a new FirstMate task on an abandoned lane name is refused before any write and says what to do", async () => {
+	const f = await firstmateFixture();
+	await f.manager.startFirstmate(f.assignment);
+	expect((await f.manager.abandonFirstmate(f.assignment.name)).abandoned).toBe(true);
+	const next: FirstmateAssignment = { ...structuredClone(f.assignment), taskId: "task-b", messageId: "message-b" };
+	// The same task replayed is refused like a different one: its pane is closed.
+	for (const assignment of [next, f.assignment]) {
+		await withoutFirstmateEffects(f, async () => {
+			const refused = await f.manager.startFirstmate(assignment).then(
+				() => undefined,
+				(error: unknown) => error as ProtocolError,
+			);
+			expect(refused).toMatchObject({ detail: { reason: "abandoned_task_reused" } });
+			expect(refused?.message).toContain("use a new lane name, task id and message id");
+		});
+	}
+	expect(f.owner.assignment(f.assignment.name)).toEqual(f.assignment);
+	// The abandoned task's id and message stay used too: a new name alone is refused, not a storage error.
+	for (const reused of [
+		{ ...next, name: "b", taskId: f.assignment.taskId },
+		{ ...next, name: "b", messageId: f.assignment.messageId },
+	])
+		await expect(f.manager.startFirstmate(reused)).rejects.toMatchObject({
+			detail: { reason: "abandoned_task_reused" },
+		});
+	const renamed = { ...next, name: "b" };
+	expect(await f.manager.startFirstmate(renamed)).toMatchObject({ personaOpened: true, taskId: "task-b", name: "b" });
+	expect(f.owner.assignment("b")).toEqual(renamed);
 });
 
 test("FirstMate abandonment still refuses a lane-backed task before its attempt settles", async () => {
