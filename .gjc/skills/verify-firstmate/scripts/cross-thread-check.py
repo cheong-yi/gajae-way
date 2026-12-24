@@ -65,6 +65,7 @@ def env():
     e["GAJAEWAY_SOCKET"] = SOCKET
     e["XDG_RUNTIME_DIR"] = e.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     e.pop("GJC_SESSION_ID", None)
+    e.pop("GAJAEWAY_SESSION_TOKEN", None)
     return e
 
 

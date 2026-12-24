@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Test-only `gh` for the verify-firstmate correction drive. Install it as `$TEST_HOME/bin/gh`
-# for that drive only, then remove it. The test units put `$TEST_HOME/bin` first on PATH.
+# Test-only `gh` for the verify-firstmate correction drive. `gh-stub.sh` installs it as
+# `$TEST_HOME/bin/gh` for that drive only and removes it. The test units put `$TEST_HOME/bin` first on PATH.
 #
 # Inside a repository whose git common dir holds `verify-gajaeway-fake-green-checks`, it answers
 # the gateway's check-status lookups with one open pull request #1 at the worktree's HEAD and one

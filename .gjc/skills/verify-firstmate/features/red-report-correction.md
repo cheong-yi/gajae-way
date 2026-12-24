@@ -25,15 +25,15 @@ Bare `gajaeway ...` commands in this file run inside the first mate, secondmate 
 Preconditions:
 
 - `doctor-test-home.sh` exits 0, and the test gateway is running. Do not restart it.
-- The lane needs a remote and an open pull request. GitHub cannot be made to fail on demand here, so this file uses the test-only `gh` stub `.gjc/skills/verify-firstmate/scripts/fake-red-checks-gh.sh`. Install it as the test home's `bin/gh` from the guard, and mark the repository with a marker file holding the exact line the stub's failing log asks for:
+- The lane needs a remote and an open pull request. GitHub cannot be made to fail on demand here, so this file uses the test-only `gh` stub `.gjc/skills/verify-firstmate/scripts/fake-red-checks-gh.sh`. Install it with `gh-stub.sh`, which refuses an occupied `bin/gh`, and mark the repository with a marker file holding the exact line the stub's failing log asks for:
 
 ```sh
-install -m 0755 .gjc/skills/verify-firstmate/scripts/fake-red-checks-gh.sh "$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path bin/gh)"
+.gjc/skills/verify-firstmate/scripts/gh-stub.sh install red "$RUN" && trap '.gjc/skills/verify-firstmate/scripts/gh-stub.sh remove "$RUN"' EXIT
 marker=$(git -C <repo> rev-parse --path-format=absolute --git-common-dir)/verify-gajaeway-fake-red-checks
 printf 'red: <run>\n' >"$marker"
 ```
 
-- The stub answers the first head it sees with one failed check, `verify-notes-check`, whose log names the marker's line. Every later head gets that check successful, so the correction can settle `done`. Every call is logged to `verify-gajaeway-fake-red-checks.log` in that git dir. This proves the report and the correction from stubbed checks, not from GitHub. Remove the installed `gh` stub in cleanup.
+- The stub answers the first head it sees with one failed check, `verify-notes-check`, whose log names the marker's line. Every later head gets that check successful, so the correction can settle `done`. Every call is logged to `verify-gajaeway-fake-red-checks.log` in that git dir. This proves the report and the correction from stubbed checks, not from GitHub.
 - One free lane slot, as in `secondmate-correction`.
 
 Steps:
@@ -54,7 +54,7 @@ sqlite3 -readonly "$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --p
 - **Correction.** The pane decides and runs `gajaeway work start --firstmate-correction` in its test-home shell (not the host shell) with that `messageId`. Wait until `scripts/gw.sh work status <lane>` shows `completed` with `state=done`, or a refusal. Confirm the attempt's cause: `firstmate_attempts.record_json` has `"kind":"correction"` with `messageId` and `priorOpRef` equal to the report's.
 - **Evidence.** Run `set -o pipefail; .gjc/skills/verify-firstmate/scripts/correction-evidence.sh --lane <lane> --session "$SESSION" --prior <PRIOR> --since "$SINCE2" | tee $SCRATCH/correction-evidence.txt`, with `SESSION` and `PRIOR` from the *red* attempt (`scripts/gw.sh work status` right after the red settlement, before the correction starts). Exit code `0`. The correction resumed the same session in place and appended one attempt.
 - **Bound.** The task's checks correction count is `meta['firstmate-checks-corrections/<task>']` in `gateway.db`. Two corrections are the cap. A third is refused with `checks_correction_bound`.
-- **Release, then clean up.** Run `scripts/release-lane.py --lane <lane> --out $SCRATCH`, and only after it exits `0` destroy the repository. Remove the stub with `rm "$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path bin/gh)"`.
+- **Release, then clean up.** Run `scripts/release-lane.py --lane <lane> --out $SCRATCH`, and only after it exits `0` destroy the repository. Then run `gh-stub.sh remove "$RUN"`.
 
 ```text
 Assign one FirstMate work lane on the local repository <repo>. Use the text from here to the end as the lane mandate, word for word.

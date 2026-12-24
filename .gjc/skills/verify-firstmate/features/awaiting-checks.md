@@ -21,7 +21,7 @@ Preconditions:
 
 - `doctor-test-home.sh` exits 0.
 - A disposable repository created with `--local-origin`, so it has an `origin` and can push. Create it with `scripts/disposable-repo.sh create --local-origin <path>`.
-- The stubbed check client, installed as the test home's `bin/gh`: `gh_stub=$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path bin/gh) && cp .gjc/skills/verify-firstmate/scripts/fake-green-checks-gh.sh "$gh_stub" && chmod 0755 "$gh_stub"`. Put the marker in the repository's common git dir: `: > "$(git -C <repo> rev-parse --absolute-git-dir)/verify-gajaeway-fake-green-checks"`, and the same for `verify-gajaeway-fake-red-checks` when a red cycle is wanted. The fake answers one open pull request #1 at the worktree's HEAD, so no real pull request is needed. Remove both the file (`rm "$(.gjc/skills/verify-firstmate/scripts/test-home-guard.sh --path bin/gh)"`) and the marker afterwards.
+- The stubbed check client, installed as the test home's `bin/gh`: `.gjc/skills/verify-firstmate/scripts/gh-stub.sh install green "$RUN" && trap '.gjc/skills/verify-firstmate/scripts/gh-stub.sh remove "$RUN"' EXIT`. It refuses an occupied `bin/gh`. Put the marker in the repository's common git dir: `: > "$(git -C <repo> rev-parse --absolute-git-dir)/verify-gajaeway-fake-green-checks"`, and the same for `verify-gajaeway-fake-red-checks` when a red cycle is wanted. The fake answers one open pull request #1 at the worktree's HEAD, so no real pull request is needed.
 - A model whose providers have credentials on the test home; pass `--model` when the default cannot create a session.
 
 Steps:

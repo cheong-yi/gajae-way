@@ -12,7 +12,8 @@ running in the test home (a host-shell directive binds every lane), then:
      in lane B's first user message before the task text;
   3. removes the directive and asserts list no longer shows it and lane C's
      first user message has no directive block.
-Always removes the directive it added. --out must be under verify-scratch. Exit 0
+Removes the directive it added on every exit, also when the add was uncertain, and
+fails naming what is left when it cannot. --out must be under verify-scratch. Exit 0
 all passed, 1 failed, 2 guard, setup or path refusal, 64 usage.
 """
 import argparse
@@ -57,6 +58,7 @@ def env():
     e["GAJAEWAY_SOCKET"] = SOCKET
     e["XDG_RUNTIME_DIR"] = e.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     e.pop("GJC_SESSION_ID", None)
+    e.pop("GAJAEWAY_SESSION_TOKEN", None)
     return e
 
 
@@ -83,7 +85,33 @@ def guard_and_doctor():
 
 
 def cli(*args, timeout=300):
-    return run_cmd([CLI, "--socket", SOCKET, *args], timeout=timeout)
+    try:
+        return run_cmd([CLI, "--socket", SOCKET, *args], timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"gajaeway {' '.join(args[:3])} timed out after {timeout}s") from error
+
+
+def owner_directives(text):
+    """Ids of the standing owner directives whose text is exactly `text`."""
+    listing = cli("work", "directive", "list")
+    if listing.returncode != 0:
+        raise RuntimeError(f"work directive list exit={listing.returncode}: {listing.stderr.strip()[:200]}")
+    found = (re.match(r"^(wd-[0-9a-f]{8}) scope=owner at=\S+ (.*)$", line) for line in listing.stdout.splitlines())
+    return [match.group(1) for match in found if match and json.loads(match.group(2)) == text]
+
+
+def remove_directives(text):
+    """Remove this run's directive, whether or not the add was confirmed, and check that it is gone."""
+    try:
+        for directive_id in owner_directives(text):
+            removal = cli("work", "directive", "remove", directive_id)
+            print(f"cleanup directive remove {directive_id} exit={removal.returncode}", flush=True)
+        left = owner_directives(text)
+    except (RuntimeError, ValueError) as error:
+        fail(f"cleanup could not confirm the directive is gone ({error}); remove by hand: {text}")
+        return
+    if left:
+        fail(f"cleanup left directive {', '.join(left)}; remove it by hand")
 
 
 def cli_json(*args, timeout=300):
@@ -297,7 +325,7 @@ def main(argv):
     repo_a, repo_b, repo_c = out / "repo-a", out / "repo-b", out / "repo-c"
     directive_text = f"VFM-DIRECTIVE-{run}: never push, never force-push, and reply only with the word done when the task is complete."
     directive_id = None
-    removed_id = None
+    add_sent = False
     repos = []
     lanes = []
     retired = set()
@@ -322,6 +350,7 @@ def main(argv):
             ok = False
             raise RuntimeError("lane A prompt not recorded")
 
+        add_sent = True
         add = cli("work", "directive", "add", directive_text)
         print(add.stdout.strip(), flush=True)
         if add.stderr.strip():
@@ -386,13 +415,12 @@ def main(argv):
         print(remove.stdout.strip(), flush=True)
         if remove.returncode == 0:
             pass_(f"directive remove {directive_id} exited 0")
-            removed_id, directive_id = directive_id, None
         else:
             fail(f"directive remove {directive_id} exited {remove.returncode}: {remove.stderr.strip()[:200]}")
             ok = False
             raise RuntimeError("directive remove failed")
         listing = cli("work", "directive", "list")
-        if listing.returncode == 0 and directive_text not in listing.stdout and (removed_id or "") not in listing.stdout:
+        if listing.returncode == 0 and directive_text not in listing.stdout and directive_id not in listing.stdout:
             pass_("directive list no longer shows the removed directive")
         else:
             fail("directive list still shows the removed directive")
@@ -411,7 +439,7 @@ def main(argv):
             ok = False
         else:
             (out / "lane-c-first-user.txt").write_text(text_c)
-            if LEAD_STANDING in text_c or directive_text in text_c or (removed_id and removed_id in text_c):
+            if LEAD_STANDING in text_c or directive_text in text_c or directive_id in text_c:
                 fail("lane C first user message still carries the removed directive")
                 ok = False
             else:
@@ -432,11 +460,8 @@ def main(argv):
         fail(str(error))
         ok = False
     finally:
-        if directive_id is not None:
-            cleanup = cli("work", "directive", "remove", directive_id)
-            print(f"cleanup directive remove {directive_id} exit={cleanup.returncode}", flush=True)
-            if cleanup.returncode != 0:
-                print(f"WARN directive {directive_id} may remain: {cleanup.stderr.strip()[:200]}", flush=True)
+        if add_sent:
+            remove_directives(directive_text)
         for name, path in ((lane_a, repo_a), (lane_b, repo_b), (lane_c, repo_c)):
             if name in lanes and name not in retired and path.exists():
                 try:

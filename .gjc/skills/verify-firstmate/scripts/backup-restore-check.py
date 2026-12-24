@@ -5,7 +5,8 @@
 
 Defaults to the newest $TEST_HOME/backups/swap-*.db. Takes a sqlite backup of
 the file into a temporary directory under /tmp (never a raw copy), refuses a
---backup inside the production home and an --out outside verify-scratch, checks
+backup that resolves inside the production home, a default backup that resolves
+outside the test home's backups, and an --out outside verify-scratch, checks
 it is self-contained (no nonempty -wal),
 runs PRAGMA integrity_check and reads its schema version. Then seeds a scratch
 home with a different gateway.db, restores the backup into that scratch home
@@ -54,6 +55,7 @@ def env():
     e["GAJAEWAY_SOCKET"] = SOCKET
     e["XDG_RUNTIME_DIR"] = e.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     e.pop("GJC_SESSION_ID", None)
+    e.pop("GAJAEWAY_SESSION_TOKEN", None)
     return e
 
 
@@ -129,13 +131,6 @@ def main(argv):
 
     if args.backup:
         backup = Path(args.backup).resolve()
-        prod = Path(PROD_HOME).resolve()
-        if backup == prod or prod in backup.parents:
-            print(f"backup-restore-check: refusing --backup inside the production home: {backup}", file=sys.stderr, flush=True)
-            return 2
-        if not backup.is_file():
-            print(f"backup-restore-check: backup not found: {backup}", file=sys.stderr, flush=True)
-            return 2
     else:
         candidates = sorted(
             glob.glob(f"{TEST_HOME}/backups/swap-*.db"), key=os.path.getmtime, reverse=True
@@ -144,6 +139,16 @@ def main(argv):
             print(f"backup-restore-check: no swap backup under {TEST_HOME}/backups", file=sys.stderr, flush=True)
             return 2
         backup = Path(candidates[0]).resolve()
+        if backup.parent != Path(TEST_HOME, "backups").resolve():
+            print(f"backup-restore-check: refusing {candidates[0]}: it resolves to {backup}", file=sys.stderr, flush=True)
+            return 2
+    prod = Path(PROD_HOME).resolve()
+    if backup == prod or prod in backup.parents:
+        print(f"backup-restore-check: refusing a backup inside the production home: {backup}", file=sys.stderr, flush=True)
+        return 2
+    if not backup.is_file():
+        print(f"backup-restore-check: backup not found: {backup}", file=sys.stderr, flush=True)
+        return 2
     out.mkdir(parents=True, exist_ok=True)
     print(f"backup={backup}", flush=True)
 
