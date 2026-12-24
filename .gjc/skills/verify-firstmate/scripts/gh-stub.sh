@@ -5,9 +5,12 @@
 #   gh-stub.sh install green|red RUN   # exit 2 when bin/gh is occupied, a link included
 #   gh-stub.sh remove RUN              # exit 0 when removed or absent, 2 when bin/gh is not RUN's stub
 #
-# Install it and set the trap in the shell that runs the drive:
+# When one shell process runs the whole drive, set the trap in it:
 #
 #   gh-stub.sh install red "$RUN" && trap 'gh-stub.sh remove "$RUN"' EXIT
+#
+# When each step runs in its own shell, set no trap: it removes the stub as soon as the install
+# step ends. Run `gh-stub.sh remove "$RUN"` as the cleanup step after the last check poll.
 set -euo pipefail
 
 usage() {

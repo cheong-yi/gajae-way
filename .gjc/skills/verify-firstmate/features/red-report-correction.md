@@ -33,6 +33,7 @@ marker=$(git -C <repo> rev-parse --path-format=absolute --git-common-dir)/verify
 printf 'red: <run>\n' >"$marker"
 ```
 
+- The trap is for a drive that runs inside one shell process. When each step runs in its own shell, leave the trap out, because it removes the stub as soon as the install step ends. The cleanup step below then removes the stub.
 - The stub answers the first head it sees with one failed check, `verify-notes-check`, whose log names the marker's line. Every later head gets that check successful, so the correction can settle `done`. Every call is logged to `verify-gajaeway-fake-red-checks.log` in that git dir. This proves the report and the correction from stubbed checks, not from GitHub.
 - One free lane slot, as in `secondmate-correction`.
 
