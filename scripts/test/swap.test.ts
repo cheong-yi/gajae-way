@@ -729,6 +729,70 @@ describe("swap.sh", () => {
 		expect(files.map((file) => readFileSync(join(h.bin, file), "utf8"))).toEqual(tested);
 	});
 
+	/**
+	 * Promy's home as the target, with `other` standing in for production. The
+	 * script copy has every built-in /home path redirected into the fixture.
+	 */
+	function testModeHome() {
+		const h = makeHome({ coLocated: true });
+		const other = makeHome({ coLocated: true });
+		writeFileSync(join(h.bin, "gajaeway-gateway.new"), readFileSync(join(h.bin, "gajaeway-gateway")));
+		chmodSync(join(h.bin, "gajaeway-gateway.new"), 0o755);
+		writeFileSync(
+			h.units,
+			"gajaeway-test-broker active\ngajaeway-test-gateway active\ngajaeway-test-adapter-discord active\ngajaeway-gateway active\n",
+		);
+		const script = join(h.root, "swap.sh");
+		const text = readFileSync(SWAP, "utf8")
+			.replaceAll("/home/cheongnet/gajaeway/test-state-firstmate-20261015", h.state)
+			.replaceAll("/home/cheongnet/gajaeway", join(h.root, "no-production"));
+		expect(text).not.toContain("/home/cheongnet");
+		writeFileSync(script, text);
+		const run = (args: string[]) =>
+			Bun.spawnSync(["bash", script, "--release", h.release, "--wait", "0", ...args], {
+				env: { ...process.env, ...h.env },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+		return { h, other, run };
+	}
+
+	test("--test swaps Promy's home, also when --state and --bin name that same home", () => {
+		for (const order of ["alone", "before", "after"]) {
+			const { h, run } = testModeHome();
+			const same = ["--state", h.state, "--bin", h.bin];
+			const result = run(
+				order === "alone" ? ["--test"] : order === "before" ? [...same, "--test"] : ["--test", ...same],
+			);
+			expect(result.exitCode).toBe(0);
+			expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("new-admin\n");
+			expect(existsSync(join(backupDir(h), "bin", "gajaeway-gateway.new"))).toBe(true);
+			expect(existsSync(join(backupDir(h), "bin", "gajaeway-gateway"))).toBe(false);
+		}
+	});
+
+	for (const flag of ["--state", "--bin"] as const) {
+		for (const order of ["before", "after"]) {
+			for (const kind of ["another home", "an empty value"]) {
+				test(`--test with ${flag} naming ${kind}, given ${order} it, is refused before anything runs`, () => {
+					const { h, other, run } = testModeHome();
+					const conflict = [flag, kind === "an empty value" ? "" : flag === "--state" ? other.state : other.bin];
+					const units = readFileSync(h.units, "utf8");
+					const result = run(order === "before" ? [...conflict, "--test"] : ["--test", ...conflict]);
+					expect(result.exitCode).toBe(2);
+					expect(output(result)).toContain("RESULT REFUSED reason=test-home-conflict");
+					expect(readFileSync(h.units, "utf8")).toBe(units);
+					for (const home of [h, other]) {
+						expect(readFileSync(join(home.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+						expect(readdirSync(join(home.state, "backups"))).toHaveLength(0);
+						expect(existsSync(join(home.bin, ".envs"))).toBe(false);
+						expect(existsSync(join(home.bin, ".swap.lock"))).toBe(false);
+					}
+				});
+			}
+		}
+	}
+
 	test("a rollback that cannot stop a unit fails loudly with the manual steps", () => {
 		const h = makeHome({ releaseReady: "false", sticky: true });
 		const result = swap(h, []);

@@ -32,7 +32,8 @@
 #   --gjc DIR      staged patched gjc prefix for the release pin; the live one
 #                  moves to backups/swap-<stamp>/gjc/<pin>
 #   --test         Promy's co-located home, gajaeway-test-broker and
-#                  gajaeway-test-gateway, gateway installed as gajaeway-gateway.new
+#                  gajaeway-test-gateway, gateway installed as gajaeway-gateway.new;
+#                  refused together with another --state or --bin
 #   --wait SEC     readiness wait after start (default 60)
 #
 # Exit codes: 0 swapped, 1 rollback restored, 2 refused before any change,
@@ -40,8 +41,8 @@
 set -uo pipefail
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 
-BIN=/home/cheongnet/gajaeway/bin
-STATE=/home/cheongnet/gajaeway/state
+TEST_HOME=/home/cheongnet/gajaeway/test-state-firstmate-20261015
+unset BIN STATE
 RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0
 while (($#)); do
 	case $1 in
@@ -49,17 +50,23 @@ while (($#)); do
 		--bin) BIN=$2; shift 2 ;;
 		--state) STATE=$2; shift 2 ;;
 		--gjc) GJC=$2; shift 2 ;;
-		--test)
-			TEST=1
-			STATE=/home/cheongnet/gajaeway/test-state-firstmate-20261015
-			BIN=$STATE/bin
-			shift
-			;;
+		--test) TEST=1; shift ;;
 		--wait) WAIT=$2; shift 2 ;;
 		-h | --help) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
+# --test names one home, bin folder and set of units; mixing in another home
+# would swap that home while stopping the test units.
+if ((TEST)); then
+	if [[ ${STATE-$TEST_HOME} != "$TEST_HOME" || ${BIN-$TEST_HOME/bin} != "$TEST_HOME/bin" ]]; then
+		echo "RESULT REFUSED reason=test-home-conflict --test is $TEST_HOME; drop --state and --bin" >&2
+		exit 2
+	fi
+	STATE=$TEST_HOME BIN=$TEST_HOME/bin
+fi
+STATE=${STATE-/home/cheongnet/gajaeway/state}
+BIN=${BIN-/home/cheongnet/gajaeway/bin}
 
 UNITS=(gajaeway-broker gajaeway-gateway gajaeway-adapter-discord gajaeway-admin)
 FOLLOW=()
@@ -378,10 +385,10 @@ fi
 # running process image and MainPID must be positive.
 if ((!TEST)); then
 	if [[ $STATE -ef /home/cheongnet/gajaeway/state || $BIN -ef /home/cheongnet/gajaeway/bin ]]; then
-		PROMY=/home/cheongnet/gajaeway/test-state-firstmate-20261015
+		PROMY=$TEST_HOME
 		promy_gw=
 	else
-		PROMY=${PROMY_STATE:-/home/cheongnet/gajaeway/test-state-firstmate-20261015}
+		PROMY=${PROMY_STATE:-$TEST_HOME}
 		promy_gw=${PROMY_GATEWAY_EXE:-}
 	fi
 	if [[ -z $promy_gw ]]; then
