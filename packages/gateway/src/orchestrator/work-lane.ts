@@ -695,7 +695,7 @@ export interface WorkLaneManagerOptions {
 	/** Closes a FirstMate lane's pane before its owner decision reaches the native retire. */
 	/** One idle-fenced pane close attempt, held until the task's end commits. Undefined when the pane is busy. */
 	readonly closePane?: (name: string) => Promise<PaneClose | undefined>;
-	/** Enabled monitor ids whose `reportTo` is this conversation origin key. */
+	/** Ids of the monitors that can still report to this conversation origin key. */
 	readonly monitorsReportingTo?: (targetKey: string) => readonly string[];
 	/** `reportTo` origin key of a monitor, or undefined when the monitor is unknown. */
 	readonly monitorReportTo?: (monitorId: string) => string | undefined;
@@ -2196,7 +2196,7 @@ export class WorkLaneManager {
 			: undefined;
 	}
 
-	/** An enabled monitor reporting into the pane keeps the task reserved until it is removed. */
+	/** A monitor that can still report into the pane keeps the task reserved. */
 	#paneWatched(name: string): boolean {
 		const pane = readLanePane(this.#db, name);
 		return pane !== undefined && !!this.#options.monitorsReportingTo?.(originKey(pane.childOrigin)).length;
@@ -2430,16 +2430,17 @@ export class WorkLaneManager {
 			);
 			validateOriginRef(request.thread);
 			const owner = this.#db.work.firstmate;
+			const assignment = owner.assignment(request.name);
+			firstmateAssert(assignment, "release_approval_missing");
+			this.#assertFirstmateCaller(assignment, caller, "release_caller_not_firstmate");
 			const previous = owner.releaseForMessage(request.ownerId, request.messageId);
 			if (previous) {
 				firstmateAssert(isDeepStrictEqual(previous.request, request), "release_conflict");
 				const completed = owner.releaseReceipt(previous.releaseId);
 				if (completed) return { retired: true, release: completed };
 			}
-			const assignment = owner.assignment(request.name);
 			const approval = owner.approval(request.approvalId);
-			firstmateAssert(assignment && approval, "release_approval_missing");
-			this.#assertFirstmateCaller(assignment, caller, "release_caller_not_firstmate");
+			firstmateAssert(approval, "release_approval_missing");
 			let intent: FirstmateReleaseIntent = previous ?? {
 				releaseId: newOpRef("firstmate-release"),
 				request,

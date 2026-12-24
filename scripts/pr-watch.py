@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Quiet pull request watch for a gateway script monitor.
 
-Prints only when the review signal changes, so the script trigger submits an event only then and the
-persona delivers it. A quiet tick prints nothing and calls no model.
+Writes a new line only when the review signal changes and saves it with the state it reports. Every run prints
+the saved line and exits with code 78. The gateway stores each line once, so a line it missed arrives on the next
+run and a quiet tick calls no model. The time in a line keeps two lines from being the same.
 
-Prints on: the first run, a new change request, a new inline review comment, a check or commit status that
+Writes a line on: the first run, a new change request, a new inline review comment, a check or commit status that
 newly failed or failed again on a new head, and the close or merge. A head change alone, a dismissal, an
 approval or an issue comment only updates the state file. There is no age limit: the watch ends only when
 the PR merges or closes, or when its monitor is removed. The close or merge prints the final line and exits
 with code 79, and the gateway then disables the monitor. Until it does, each run prints that line again. A
-GitHub error prints once per distinct error, and again only after a success.
+GitHub error is one line per distinct error, and again only after a success. It does not replace the saved line.
 
 Usage:
   pr-watch.py --repo OWNER/NAME --pr N --state /path/to/state.json
@@ -30,6 +31,8 @@ sys.dont_write_bytecode = True
 DEADLINE = time.monotonic() + 20
 # Tells the gateway that the watch is over: FINISHED_EXIT_CODE in packages/gateway/src/monitors/triggers/script.ts.
 FINISHED = 79
+# Tells the gateway that the line may be a repeat: REPEATED_EXIT_CODE in the same file.
+REPEATED = 78
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # One rule with packages/gateway/src/orchestrator/gh-checks.ts. ERROR is a commit status, the rest are check runs.
 FAILED = ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE")
@@ -76,18 +79,18 @@ def gh_api_items(endpoint, jq):
         raise WatchError("github_invalid") from None
 
 
-def failed_names(rollup):
-    """Names of the checks and commit statuses whose latest run failed."""
+def failed_checks(rollup):
+    """The [type, workflow, name] of each check and commit status whose latest run failed."""
     latest = {}
     for item in rollup:
-        name = str(item.get("name") or item.get("context") or "unknown")[:120]
+        name = str(item.get("name") or item.get("context") or "unknown")
         started = item.get("startedAt") or ""
         # gh prints year 1 for a run that has not started; without a time the later entry is the newer run.
         started = "" if started.startswith("0001") else started
-        key = (item.get("__typename"), item.get("workflowName"), name)
+        key = (item.get("__typename") or "", item.get("workflowName") or "", name)
         if key not in latest or not started or started >= latest[key][0]:
-            latest[key] = (started, name, item.get("conclusion") or item.get("state"))
-    return sorted({name for _, name, result in latest.values() if result in FAILED})
+            latest[key] = (started, item.get("conclusion") or item.get("state"))
+    return sorted(list(key) for key, (_, result) in latest.items() if result in FAILED)
 
 
 def snapshot(repo, pr):
@@ -104,7 +107,7 @@ def snapshot(repo, pr):
         "draft": bool(view.get("isDraft")),
         "head": view.get("headRefOid"),
         "review": view.get("reviewDecision") or "",
-        "failed": failed_names(view.get("statusCheckRollup") or []),
+        "failed_checks": failed_checks(view.get("statusCheckRollup") or []),
         "reviews": reviews,
         "review_comments": comments,
         "url": view.get("url") or f"https://github.com/{repo}/pull/{pr}",
@@ -124,8 +127,14 @@ def needs_note(previous, body):
     if any(item.get("id") not in old_comments for item in body["review_comments"]):
         return True
     # A failure on a new head is a new failure. A state file without a head predates this rule.
-    known = previous.get("failed") if previous.get("head", body["head"]) == body["head"] else None
-    return bool(set(body["failed"]) - set(known or []))
+    if previous.get("head", body["head"]) != body["head"]:
+        return bool(body["failed_checks"])
+    known = previous.get("failed_checks")
+    if known is None:
+        # A state file from before the full identity was saved has names cut to 120 characters.
+        names = previous.get("failed") or []
+        return any(name[:120] not in names for _, _, name in body["failed_checks"])
+    return any(check not in known for check in body["failed_checks"])
 
 
 def listed(items):
@@ -135,7 +144,7 @@ def listed(items):
 
 
 def note(kind, body, previous):
-    failed = listed(body["failed"])
+    failed = listed([name for _, _, name in body["failed_checks"]])
     if kind == "closed":
         return (
             f"PR {body['url']} is {body['state'].lower()}. "
@@ -188,23 +197,38 @@ def main(argv):
         body = snapshot(args.repo, args.pr)
     except WatchError as error:
         if state.get("error") != str(error):
-            print(f"PR {args.repo}#{args.pr} watch cannot read GitHub: {error}.")
             state["error"] = str(error)
+            state["error_line"] = stamped(f"PR {args.repo}#{args.pr} watch cannot read GitHub: {error}.")
             save(path, state)
-        return
+        return repeat(state.get("error_line"))
     state.pop("error", None)
+    state.pop("error_line", None)
     kind = decide(state, body)
-    if kind != "quiet":
-        print(note(kind, body, state))
     if kind == "closed":
+        print(note(kind, body, state))
         sys.exit(FINISHED)
+    if kind != "quiet":
+        state["line"] = stamped(note(kind, body, state))
+    state.pop("failed", None)
     state.update(
         reviews=body["reviews"],
         review_comments=body["review_comments"],
-        failed=body["failed"],
+        failed_checks=body["failed_checks"],
         head=body["head"],
     )
     save(path, state)
+    repeat(state.get("line"))
+
+
+def stamped(line):
+    return f"{line} Noted {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}."
+
+
+def repeat(line):
+    """Prints a saved line. A state file from an earlier version has none."""
+    if line:
+        print(line)
+        sys.exit(REPEATED)
 
 
 def save(path, state):

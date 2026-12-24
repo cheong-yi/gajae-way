@@ -152,9 +152,13 @@ export class MonitorRuntime {
 		this.#activeAbort = controller;
 		const { signal } = controller;
 		try {
-			const monitors = this.#registry.list().filter((monitor) => monitor.enabled);
-			await this.#stopChanged(monitors);
+			const listed = this.#registry.list().filter((monitor) => monitor.enabled);
+			await this.#stopChanged(listed);
 			if (signal.aborted) return;
+			// The stop can wait for a running poll, and a monitor can change or go meanwhile.
+			const monitors = listed
+				.flatMap(({ monitorId }) => this.#registry.get(monitorId) ?? [])
+				.filter((monitor) => monitor.enabled);
 			const notStartable = this.#registry.notStartable();
 			const notStartableIds = new Set(notStartable.map((record) => record.monitorId));
 			const webhooks = monitors.filter((monitor) => monitor.trigger.kind === "webhook");
@@ -206,7 +210,8 @@ export class MonitorRuntime {
 						(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300),
 					);
 					console.error(`monitor_invalid id=${monitor.monitorId} kind=${monitor.trigger.kind} reason=${reason}`);
-					if (monitor.trigger.kind === "script")
+					const current = this.#registry.get(monitor.monitorId);
+					if (monitor.trigger.kind === "script" && current && triggerKey(current) === triggerKey(monitor))
 						this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
 				}
 			}
@@ -351,23 +356,35 @@ export class MonitorRuntime {
 		}
 		if (monitor.trigger.kind === "script") {
 			if (!this.#config.scriptRoot) throw new MonitorRuntimeError("scriptRoot must be configured");
+			const { command } = monitor.trigger;
 			const stop = await startScript(
-				monitor.trigger.command,
+				command,
 				monitor.trigger.intervalMs,
 				this.#config.scriptRoot,
-				(stdout, complete, finished) => {
+				(stdout, complete, exit) => {
 					// A poll can finish after its monitor was removed or disabled.
 					const current = this.#registry.get(monitor.monitorId);
 					if (!current?.enabled) return;
+					// A monitor whose command changed during the poll watches something else now.
+					const last =
+						exit === "finished" &&
+						current.trigger.kind === "script" &&
+						JSON.stringify(current.trigger.command) === JSON.stringify(command);
+					let stored = true;
 					if (monitor.continuousCoverage) {
-						if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
-					} else if (stdout.trim()) this.#propagator.submit(monitor.monitorId, eventType, { stdout });
-					// Disabled, not removed: removal would drop the line just admitted. A monitor changed
-					// during the poll watches something else now.
-					if (finished && triggerKey(current) === triggerKey(monitor)) {
+						if (complete && stdout.trim())
+							stored = submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim()) !== null;
+					} else if (stdout.trim())
+						stored = this.#propagator.submitLine(monitor.monitorId, eventType, stdout, {
+							once: exit === "repeated",
+							last,
+						});
+					// Disabled, not removed: removal would drop the line just stored.
+					if (last && stored) {
 						this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
 						void this.refresh();
 					}
+					return stored;
 				},
 			);
 			await this.#registerStop(monitor, stop, signal);

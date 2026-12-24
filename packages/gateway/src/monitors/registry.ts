@@ -349,13 +349,19 @@ export class MonitorRegistry {
 	list(): MonitorRecord[] {
 		return this.#scan().records;
 	}
-	/** Enabled monitors whose reports go to the conversation `targetKey`. */
+	/**
+	 * Monitors that can still report to the conversation `targetKey`: enabled ones, and disabled ones with an
+	 * event that is not reported yet.
+	 */
 	reportingTo(targetKey: string): MonitorRecord[] {
 		return this.list().filter(
-			(monitor) => monitor.enabled && monitor.reportTo && originKey(monitor.reportTo) === targetKey,
+			(monitor) =>
+				monitor.reportTo &&
+				originKey(monitor.reportTo) === targetKey &&
+				(monitor.enabled || this.#database.monitors.eventInFlight(monitor.monitorId)),
 		);
 	}
-	/** Removes every enabled monitor reporting to `targetKey`; returns their ids. */
+	/** Removes every monitor that can still report to `targetKey`; returns their ids. */
 	removeReportingTo(targetKey: string): string[] {
 		const ids = this.reportingTo(targetKey).map((monitor) => monitor.monitorId);
 		for (const monitorId of ids) this.remove(monitorId);

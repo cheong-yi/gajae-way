@@ -62,14 +62,19 @@ function setup(state: string) {
 	const add = (file: string, item: object) => appendFileSync(join(dir, `${file}.jsonl`), `${JSON.stringify(item)}\n`);
 	view(state);
 	for (const name of ["reviews.jsonl", "review_comments.jsonl"]) writeFileSync(join(dir, name), "");
-	const tick = (exitCode = 0) => {
+	const stored = new Set<string>();
+	/** One run as the gateway sees it: a line it already holds, printed again with exit code 78, is nothing new. */
+	const tick = (exitCode?: number) => {
 		const result = Bun.spawnSync(["python3", WATCH, "--repo", "o/r", "--pr", "7", "--state", join(dir, "state.json")], {
 			env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir, PR_DIR: dir },
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		expect(result.exitCode).toBe(exitCode);
-		return result.stdout.toString();
+		const line = result.stdout.toString();
+		expect(result.exitCode).toBe(exitCode ?? (line ? 78 : 0));
+		if (exitCode === undefined && stored.has(line)) return "";
+		stored.add(line);
+		return line;
 	};
 	const calls = () =>
 		existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").split("\n").length - 1 : 0;
@@ -223,6 +228,51 @@ test("a check that fails again on a new head prints again, and an old state file
 	}
 });
 
+test("checks that differ only past the printed name or in their workflow are different checks", () => {
+	const w = setup("OPEN");
+	try {
+		const long = "x".repeat(120);
+		w.tick();
+		w.checks([run(`${long}-a`, "FAILURE"), run(`${long}-b`, "SUCCESS")]);
+		expect(w.tick()).toContain(`Failed checks: 1 (${long}).`);
+		// The second one fails too: its printed name is the same, the check is not.
+		w.checks([run(`${long}-a`, "FAILURE"), run(`${long}-b`, "FAILURE")]);
+		expect(w.tick()).toContain("Failed checks: 2 (");
+		w.checks([run("test", "FAILURE", { workflowName: "a" })]);
+		expect(w.tick()).toContain("Failed checks: 1 (test).");
+		w.checks([run("test", "FAILURE", { workflowName: "a" }), run("test", "FAILURE", { workflowName: "b" })]);
+		expect(w.tick()).toContain("Failed checks: 2 (test, test).");
+		expect(w.tick()).toBe("");
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a state file with printed check names stays quiet once, then tells the checks apart", () => {
+	const w = setup("OPEN");
+	try {
+		const long = "x".repeat(130);
+		w.checks([run(long, "FAILURE"), run("test", "FAILURE", { workflowName: "a" }), status("ci/old", "FAILURE")]);
+		// The earlier script saved the cut names of the failed checks.
+		writeFileSync(
+			join(w.dir, "state.json"),
+			JSON.stringify({
+				repo: "o/r",
+				pr: 7,
+				reviews: [],
+				review_comments: [],
+				failed: ["ci/old", "test", long.slice(0, 120)],
+				head: "abc123",
+			}),
+		);
+		expect(w.tick()).toBe("");
+		w.checks([run(long, "FAILURE"), run("test", "FAILURE", { workflowName: "b" }), status("ci/old", "FAILURE")]);
+		expect(w.tick()).toContain("Failed checks: 3 (");
+	} finally {
+		w.cleanup();
+	}
+});
+
 test("reviews and review comments beyond the first API page are read", () => {
 	const w = setup("OPEN");
 	try {
@@ -262,7 +312,7 @@ test("a slow GitHub ends in one error line inside the gateway's 30 second limit"
 		// No single call is slow enough to fail; together they pass the limit.
 		writeFileSync(join(w.dir, "slow"), "11");
 		const started = Date.now();
-		expect(w.tick()).toBe("PR o/r#7 watch cannot read GitHub: TimeoutExpired.\n");
+		expect(w.tick()).toStartWith("PR o/r#7 watch cannot read GitHub: TimeoutExpired. Noted ");
 		expect(Date.now() - started).toBeLessThan(25_000);
 		rmSync(join(w.dir, "slow"));
 		expect(w.tick()).toStartWith("Watching PR https://github.com/o/r/pull/7.");
