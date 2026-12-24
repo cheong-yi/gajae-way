@@ -17,7 +17,6 @@ import {
 	closeAttempt,
 	createLaneJobRecord,
 	parseLaneJobRecord,
-	recordChecksRetry,
 	reopenCompletedJob,
 	transitionToAwaitingChecks,
 } from "@gajae-gateway/subsession";
