@@ -915,62 +915,60 @@ export class FirstmateStore {
 			);
 			// FirstMate no longer prepares a checks-driven attempt; only a correction continues a task.
 			firstmateAssert(cause.kind === "correction", "cause_invalid");
-			if (cause.kind === "correction") {
-				firstmateAssert(!this.correction(assignment.taskId, cause, text), "correction_already_attempted");
-				const nativeJson = this.#work.laneJobJson(runtime.jobId);
-				const native = nativeJson === undefined ? undefined : parseLaneJobRecord(nativeJson);
-				const refused = refusedTail.length;
-				const priorRuntime = this.#work.workAttemptGet(cause.priorOpRef);
-				firstmateAssert(
-					(native?.state === "done" ||
-						native?.state === "attempt_ended" ||
-						(native?.state === "awaiting_operator" && refused > 0)) &&
-						native.awaitingChecks === undefined &&
-						native.attempts.every((attempt) => attempt.endedAt !== undefined) &&
-						prior.endState === "completed" &&
-						JSON.stringify(native.attempts) === JSON.stringify(record.attempts.slice(0, -1)) &&
-						record.state === "running" &&
-						record.awaitingChecks === undefined,
-					"correction_lineage_mismatch",
-				);
-				firstmateAssert(
-					JSON.stringify(parseLaneJobRecord(JSON.stringify(record))) ===
-						JSON.stringify(
-							parseLaneJobRecord(
-								JSON.stringify({
-									...native,
-									state: "running",
-									attempts: record.attempts,
-									sessions: record.sessions,
-									updatedAt: runtime.startedAt,
-								}),
-							),
+			firstmateAssert(!this.correction(assignment.taskId, cause, text), "correction_already_attempted");
+			const nativeJson = this.#work.laneJobJson(runtime.jobId);
+			const native = nativeJson === undefined ? undefined : parseLaneJobRecord(nativeJson);
+			const refused = refusedTail.length;
+			const priorRuntime = this.#work.workAttemptGet(cause.priorOpRef);
+			firstmateAssert(
+				(native?.state === "done" ||
+					native?.state === "attempt_ended" ||
+					(native?.state === "awaiting_operator" && refused > 0)) &&
+					native.awaitingChecks === undefined &&
+					native.attempts.every((attempt) => attempt.endedAt !== undefined) &&
+					prior.endState === "completed" &&
+					JSON.stringify(native.attempts) === JSON.stringify(record.attempts.slice(0, -1)) &&
+					record.state === "running" &&
+					record.awaitingChecks === undefined,
+				"correction_lineage_mismatch",
+			);
+			firstmateAssert(
+				JSON.stringify(parseLaneJobRecord(JSON.stringify(record))) ===
+					JSON.stringify(
+						parseLaneJobRecord(
+							JSON.stringify({
+								...native,
+								state: "running",
+								attempts: record.attempts,
+								sessions: record.sessions,
+								updatedAt: runtime.startedAt,
+							}),
 						),
-					"correction_native_history_changed",
-				);
-				const current = this.#bindings.getSessionRecord(`work/task/${assignment.name}`);
-				const continuedAfterClose =
-					current?.sessionId === runtime.sessionId &&
-					current.epoch === runtime.epoch &&
-					current.sessionId !== previous.sessionId &&
-					current.epoch > previous.epoch;
-				firstmateAssert(
-					priorRuntime?.opRef === cause.priorOpRef &&
-						priorRuntime.jobId === runtime.jobId &&
-						priorRuntime.sessionId === previous.sessionId &&
-						priorRuntime.epoch === previous.epoch &&
-						priorRuntime.sessionKey === runtime.sessionKey &&
-						priorRuntime.laneKey === runtime.laneKey &&
-						priorRuntime.cwd === runtime.cwd &&
-						priorRuntime.startedAt === prior.startedAt &&
-						previous.preparedAt === prior.startedAt &&
-						priorRuntime.settledAt === prior.endedAt &&
-						workAccepted(priorRuntime) &&
-						priorRuntime.terminal?.reasonCode === "end_turn" &&
-						(continuedAfterClose || (runtime.sessionId === previous.sessionId && runtime.epoch === previous.epoch)),
-					"correction_predecessor_mismatch",
-				);
-			}
+					),
+				"correction_native_history_changed",
+			);
+			const current = this.#bindings.getSessionRecord(`work/task/${assignment.name}`);
+			const continuedAfterClose =
+				current?.sessionId === runtime.sessionId &&
+				current.epoch === runtime.epoch &&
+				current.sessionId !== previous.sessionId &&
+				current.epoch > previous.epoch;
+			firstmateAssert(
+				priorRuntime?.opRef === cause.priorOpRef &&
+					priorRuntime.jobId === runtime.jobId &&
+					priorRuntime.sessionId === previous.sessionId &&
+					priorRuntime.epoch === previous.epoch &&
+					priorRuntime.sessionKey === runtime.sessionKey &&
+					priorRuntime.laneKey === runtime.laneKey &&
+					priorRuntime.cwd === runtime.cwd &&
+					priorRuntime.startedAt === prior.startedAt &&
+					previous.preparedAt === prior.startedAt &&
+					priorRuntime.settledAt === prior.endedAt &&
+					workAccepted(priorRuntime) &&
+					priorRuntime.terminal?.reasonCode === "end_turn" &&
+					(continuedAfterClose || (runtime.sessionId === previous.sessionId && runtime.epoch === previous.epoch)),
+				"correction_predecessor_mismatch",
+			);
 			ordinal = record.attempts.length - 1;
 		}
 		if (!assigned) this.recordAssignment(tx, assignment);
