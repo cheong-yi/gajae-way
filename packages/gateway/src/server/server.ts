@@ -118,9 +118,8 @@ import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import {
-	clearPaneClosed,
 	lanePaneRecorded,
-	markPaneClosed,
+	type PaneClose,
 	paneClosed,
 	paneDeliveryGuard,
 	paneKeyClosed,
@@ -128,6 +127,7 @@ import {
 	readChildPane,
 	readLanePane,
 	saveChildPane,
+	taskEnded,
 } from "../orchestrator/firstmate-pane";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { runGit } from "../orchestrator/git-command";
@@ -1350,6 +1350,10 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	const registry = new MonitorRegistry(options.database);
+	// A closed pane takes its watching monitors with it; finish a removal a crash interrupted.
+	for (const { reportTo } of registry.list())
+		if (reportTo && paneKeyClosed(options.database, originKey(reportTo)))
+			registry.removeReportingTo(originKey(reportTo));
 	const memory = new MemoryClosureQueue(options.database, options.config.home);
 	const readiness = new FunctionalReadiness();
 	const broker = options.broker;
@@ -3977,23 +3981,25 @@ export function firstmateCaptainNotice(store: Store, origin: OriginRef): string 
 	].join("\n");
 }
 
-/** True when the pane is closed or absent; false when its persona is still busy. */
-async function closeFirstmatePane(runtime: Runtime, store: Store, name: string): Promise<boolean> {
+/** Holds the task's pane closed until its end commits. Undefined while its persona is still busy. */
+async function closeFirstmatePane(runtime: Runtime, store: Store, name: string): Promise<PaneClose | undefined> {
 	const pane = readLanePane(store, name);
-	if (!pane) return true;
-	// Record the close before unbinding, once the pane is idle, so a message that arrives
-	// during close is already refused and a busy pane is never fenced. A refused close
-	// drops that mark: the session stayed bound, so a later start must still see the pane.
-	const closed = await runtime.personaSessions.closeIfIdle(originKey(pane.childOrigin), () => {
-		markPaneClosed(store, pane);
-		return () => clearPaneClosed(store, pane);
-	});
-	// A closed pane takes its watching monitors with it, so no report leaks into a closed pane.
-	if (closed && runtime.registry.removeReportingTo(originKey(pane.childOrigin)).length) {
-		runtime.monitors.refreshBindReadiness();
-		void runtime.monitorRuntime.refresh();
-	}
-	return closed;
+	// A pane recorded after this look was never fenced, so it interrupts the close.
+	if (!pane)
+		return { interrupted: () => readLanePane(store, name) !== undefined, commit: () => {}, release: async () => {} };
+	const key = originKey(pane.childOrigin);
+	const close = await runtime.personaSessions.closeIfIdle(key);
+	return (
+		close && {
+			...close,
+			release: async () => {
+				await close.release();
+				if (!paneKeyClosed(store, key) || !runtime.registry.removeReportingTo(key).length) return;
+				runtime.monitors.refreshBindReadiness();
+				void runtime.monitorRuntime.refresh();
+			},
+		}
+	);
 }
 
 /**
@@ -4070,6 +4076,13 @@ async function openFirstmatePane(
 	});
 	if (!claimed) return { opened: false, reason: "pane_open_requested_not_retried" };
 	const repoSlug = await originRepoSlug(assignment.worktree.path);
+	const taskGone = (): PaneOpen | undefined => {
+		if (!taskEnded(store, assignment.name)) return undefined;
+		store.core.metaSet(intentKey, JSON.stringify({ requestId, taskId: assignment.taskId, state: "task_ended" }));
+		return { opened: false, reason: "pane_task_ended" };
+	};
+	const unopened = taskGone();
+	if (unopened) return unopened;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const pane = await new Promise<{ threadId: string; parentChannelId: string }>((resolve, reject) => {
@@ -4104,6 +4117,9 @@ async function openFirstmatePane(
 			personaOriginKey: originKey(assignment.thread),
 			createdByGateway: store.instanceId,
 		});
+		// No await separates this check from the kickoff, so a later task end finds the pane recorded.
+		const late = taskGone();
+		if (late) return late;
 		store.core.metaSet(intentKey, JSON.stringify({ requestId, taskId: assignment.taskId, state: "recorded" }));
 		// The opening line is the bot's own notice. It is not a chat message from the assignment author.
 		const notice = `The task thread for FirstMate lane \`${assignment.name}\` is open. Work has not started; its notice gives the ordinary start command.`;
@@ -4952,6 +4968,10 @@ async function editChat(
 	) {
 		origin = legacy;
 		key = originKey(legacy);
+	}
+	if (paneKeyClosed(options.database, key)) {
+		declined();
+		return;
 	}
 	if (!options.database.inbox.knownMessage(key, params.messageId)) {
 		// Never ingested: nothing to point at. Not context either - a message the

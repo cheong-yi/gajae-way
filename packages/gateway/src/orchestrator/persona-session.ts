@@ -54,6 +54,7 @@ import {
 import type { WriteTx } from "../store/tx";
 import { type BrokerLivenessProbe, type BrokerLivenessVerdict, describeBindHold } from "./broker-liveness";
 import type { FailedTurnEvidence } from "./failed-turn-evidence";
+import type { PaneClose } from "./firstmate-pane";
 import { isSessionGoneCode } from "./gjc-contract";
 import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
 import { GjcRuntimeError, isRebindableCode, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
@@ -94,9 +95,6 @@ import {
 } from "./tail-runner";
 
 export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
-
-/** Runs in the mailbox once idle, before close. Its returned undo runs only when the close is refused. */
-type SessionCloseFence = () => void | (() => void);
 
 /**
  * What gjc answered a `/model` selection. Only `applied` is recorded. `refused`
@@ -1629,7 +1627,7 @@ export interface PersonaSessionManagerOptions {
 		abandoned?: boolean;
 	}) => void | Promise<void>;
 	/** Judges the SDK daemon from its discovery file after an identical bind-failure streak. */
-	/** A closed FirstMate pane refuses new turns after the close call has returned. */
+	/** A closed FirstMate pane refuses new turns. */
 	readonly paneClosed?: (originKey: string) => boolean;
 	readonly brokerLiveness?: BrokerLivenessProbe;
 	/** Emits a cause-bearing hold notice while the inbound trigger remains pending. */
@@ -2400,29 +2398,44 @@ export class PersonaSessionManager {
 			}
 			throw new Error("persona manager stopped before the origin went idle");
 		} finally {
-			await actor.enqueue(async () => actor.endClose());
+			await this.#reopen(actor);
 		}
 	}
 
+	/** Drops one admission fence and dispatches what waited behind it. */
+	async #reopen(actor: OriginActor): Promise<void> {
+		await actor.enqueue(async () => actor.endClose());
+		void this.notifyInbound(actor.originKey).catch(() => {});
+	}
+
 	/**
-	 * One idle-fenced close attempt, with admission fenced in the origin mailbox. False when
-	 * an accepted turn or observer is still open; nothing is closed and the caller retries
-	 * later. It never waits for the origin to go idle, so a caller may hold another lock.
-	 * `beforeClose` runs in the mailbox once the origin is idle, before the session closes.
-	 * A function it returns runs only when that close is refused and the session stays bound.
+	 * One idle-fenced close attempt, with admission fenced in the origin mailbox. Undefined when
+	 * an accepted turn, a pending message or an observer is still open; nothing is closed and the
+	 * caller retries later. It never waits for the origin to go idle, so a caller may hold another
+	 * lock. The returned close keeps the fence and the binding until the caller commits it;
+	 * the caller always releases it.
 	 */
-	async closeIfIdle(originKey: string, beforeClose?: SessionCloseFence): Promise<boolean> {
+	async closeIfIdle(originKey: string): Promise<PaneClose | undefined> {
 		if (this.#stopped) throw new Error("persona manager stopped before session close");
 		const actor = this.#actor(originKey);
 		await actor.enqueue(async () => actor.beginClose());
+		let closed: boolean | undefined;
 		try {
-			const closed = await actor.enqueue(async () => await actor.closeWhenIdle(beforeClose));
+			closed = await actor.enqueue(async () => await actor.closeWhenIdle());
 			// A stopped actor ran nothing: the session was not closed.
 			if (closed === undefined) throw new Error("persona manager stopped before session close");
-			return closed;
 		} finally {
-			await actor.enqueue(async () => actor.endClose());
+			if (!closed) await this.#reopen(actor);
 		}
+		if (!closed) return undefined;
+		return {
+			interrupted: () => actor.closeInterrupted(),
+			commit: (tx) => {
+				if (this.database.bindings.getSessionRecord(originKey)?.sessionId)
+					this.database.bindings.rotateEpoch(tx, originKey);
+			},
+			release: async () => await this.#reopen(actor),
+		};
 	}
 
 	async stop(): Promise<void> {
@@ -4836,14 +4849,22 @@ class OriginActor {
 		return !this.#observer?.active;
 	}
 
-	async closeWhenIdle(beforeClose?: SessionCloseFence): Promise<boolean> {
+	/** A message waits, or a command resumed the bound session's host, after `closeWhenIdle` closed it. */
+	closeInterrupted(): boolean {
+		const { bindings, inbox } = this.#manager.database;
+		const sessionId = bindings.getSessionRecord(this.originKey)?.sessionId;
+		return (
+			(Boolean(sessionId) && this.#hostSessionId === sessionId) || inbox.pendingOldest(this.originKey) !== undefined
+		);
+	}
+
+	/** Closes an idle origin's host and keeps the binding, as an idle host reclaim does. */
+	async closeWhenIdle(): Promise<boolean> {
 		if (!(await this.idle())) return false;
-		const undo = beforeClose?.();
-		const refuse = () => {
-			if (typeof undo === "function") undo();
-		};
-		const database = this.#manager.database;
-		const sessionId = database.bindings.getSessionRecord(this.originKey)?.sessionId;
+		const { bindings, inbox } = this.#manager.database;
+		// The fence holds admission, so a message already queued here would never be answered.
+		if (inbox.pendingOldest(this.originKey)) return false;
+		const sessionId = bindings.getSessionRecord(this.originKey)?.sessionId;
 		if (!sessionId) return true;
 		try {
 			// gjc's idle-fenced close: work the gateway cannot see (a host job, a turn that
@@ -4851,31 +4872,17 @@ class OriginActor {
 			// That refusal propagates, the session stays bound, and the caller retries later.
 			await this.#manager.port.close({ sessionId, repo: this.#manager.repo, ifIdle: true });
 		} catch (error) {
-			if (isSessionBusy(error)) {
-				refuse();
-				throw error;
-			}
+			if (isSessionBusy(error)) throw error;
 			// gjc refuses an idle-fenced close of a host that is no longer live, and reports
 			// that refusal with an unknown outcome. As with the lane governor's close, a
 			// session proven gone counts as closed; a live or unanswerable one stays bound.
-			let gone = false;
-			try {
-				gone = await this.#sessionProvablyGone(sessionId, error);
-			} catch (probe) {
-				refuse();
-				throw probe;
-			}
-			if (!gone) {
-				refuse();
-				throw error;
-			}
+			if (!(await this.#sessionProvablyGone(sessionId, error))) throw error;
 			this.#manager.log(
 				`persona_close_session_gone origin=${this.originKey} session=${sessionId} detail=${safeDiagnostic(error)}`,
 				"warn",
 			);
 		}
 		await this.#closeObserver("session_closed");
-		database.transaction((tx) => database.bindings.rotateEpoch(tx, this.originKey));
 		this.#hostSessionId = undefined;
 		this.#manager.hostFreed();
 		return true;

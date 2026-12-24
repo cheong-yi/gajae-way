@@ -9595,6 +9595,11 @@ test("a lane-backed FirstMate abandon refused for a busy pane keeps the pane ope
 		await Bun.sleep(5);
 	expect(f.database.work.workAttemptGet(receipt.opRef)?.settledAt).not.toBeNull();
 	await f.sessionPort.runExclusive(receipt.sessionKey, async () => {});
+	// The pane owes a turn for the worker's report; an unanswered message holds the close.
+	const { reportId } = f.database.work.workAttemptGet(receipt.opRef)!;
+	for (let attempt = 0; attempt < 600 && !f.database.inbox.reportConsumed(paneKey, reportId); attempt++)
+		await Bun.sleep(5);
+	expect(f.database.inbox.reportConsumed(paneKey, reportId)).toBe(true);
 	const abandon = async (id: string) => {
 		f.client.send({ v: "0.1", type: "request", id, verb: "work.retire", params: { abandon: assignment.name } });
 		await waitFrame(f.client.frames, id);

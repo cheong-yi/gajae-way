@@ -9556,19 +9556,14 @@ test("an idle-fenced pane close refused for a session the broker reports not liv
 	const send = await bindIdleSession(port);
 	port.setSessionState(send.sessionId, { live: false, deleted: false });
 	port.closeOutcomes.set(send.sessionId, [idleCloseRefused()]);
-	let undone = false;
 
-	expect(
-		await manager!.closeIfIdle(KEY, () => () => {
-			undone = true;
-		}),
-	).toBe(true);
+	const close = await manager!.closeIfIdle(KEY);
+	database!.transaction((tx) => close!.commit(tx));
+	await close!.release();
 	expect(port.closes).toEqual([{ sessionId: send.sessionId, repo: join(home, "workspace"), ifIdle: true }]);
 	expect(logs.some((line) => line.startsWith(`persona_close_session_gone origin=${KEY}`))).toBe(true);
 	// The pane is released the same way a session_unavailable close releases it.
 	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(1);
-	// A close that released the pane is not a refusal: its beforeClose mark stays.
-	expect(undone).toBe(false);
 });
 
 test("an idle-fenced pane close refused for a live session stays held", async () => {
@@ -9577,40 +9572,32 @@ test("an idle-fenced pane close refused for a live session stays held", async ()
 	await harness(port, {}, (line) => logs.push(line));
 	const send = await bindIdleSession(port);
 	port.closeOutcomes.set(send.sessionId, [idleCloseRefused()]);
-	let undone = false;
 
-	await expect(
-		manager!.closeIfIdle(KEY, () => () => {
-			undone = true;
-		}),
-	).rejects.toThrow("reported failure");
+	await expect(manager!.closeIfIdle(KEY)).rejects.toThrow("reported failure");
 	expect(logs.some((line) => line.startsWith("persona_close_session_gone"))).toBe(false);
 	// Nothing was retired: the binding keeps its epoch and the pane stays bound.
 	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
 	expect(database!.bindings.getSessionRecord(KEY)?.sessionId).toBe(send.sessionId);
-	// A refused close undoes the beforeClose mark of a session that stayed bound.
-	expect(undone).toBe(true);
+	// A refused close drops its fence: the next message is answered in the same session.
+	enqueue("after-refusal", "still there?");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 2, "the refused close left the pane fenced");
+	expect(port.sends[1]!.sessionId).toBe(send.sessionId);
 });
 
-test("a busy idle-fenced close undoes beforeClose and a later idle retry keeps it", async () => {
+test("a busy idle-fenced close keeps the binding, and only a committed retry unbinds it", async () => {
 	const port = new ScriptedSessionPort();
 	await harness(port, {});
 	const send = await bindIdleSession(port);
-	let marks = 0;
-	const fence = () => {
-		marks++;
-		return () => {
-			marks--;
-		};
-	};
 	port.closeOutcomes.set(send.sessionId, [new GjcCliError("refused", 0, "", { code: "busy", refused: true })]);
 
-	await expect(manager!.closeIfIdle(KEY, fence)).rejects.toThrow("refused");
-	expect(marks).toBe(0);
+	await expect(manager!.closeIfIdle(KEY)).rejects.toThrow("refused");
 	expect(database!.bindings.getSessionRecord(KEY)?.sessionId).toBe(send.sessionId);
 
-	expect(await manager!.closeIfIdle(KEY, fence)).toBe(true);
-	expect(marks).toBe(1);
+	const close = await manager!.closeIfIdle(KEY);
+	expect(database!.bindings.getSessionRecord(KEY)?.sessionId).toBe(send.sessionId);
+	database!.transaction((tx) => close!.commit(tx));
+	await close!.release();
 	expect(database!.bindings.getSessionRecord(KEY)?.sessionId).toBe("");
 });
 
@@ -9628,6 +9615,35 @@ test("an idle-fenced pane close refused with an unanswerable liveness probe stay
 
 	await expect(manager!.closeIfIdle(KEY)).rejects.toThrow("reported failure");
 	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
+});
+
+test("a pending message refuses the idle pane close and is answered once the fence drops", async () => {
+	const port = new ScriptedSessionPort();
+	await harness(port, {});
+	const send = await bindIdleSession(port);
+	// Durably accepted, but the close takes the mailbox before the message is dispatched.
+	enqueue("pending-owner", "one more thing");
+
+	expect(await manager!.closeIfIdle(KEY)).toBeUndefined();
+	expect(port.closes).toHaveLength(0);
+	await eventually(() => port.sends.length === 2, "the queued message was stranded");
+	expect(port.sends[1]!.sessionId).toBe(send.sessionId);
+	expect(port.sends[1]!.text).toContain("one more thing");
+});
+
+test("a message that waited out the idle wait is dispatched when the wait ends", async () => {
+	const port = new ScriptedSessionPort();
+	await harness(port, {});
+	enqueue("running", "long work");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "turn did not start");
+	const waiting = manager!.waitIdle(KEY);
+	await Bun.sleep(30);
+	enqueue("queued-behind-wait", "and this");
+	await manager!.notifyInbound(KEY);
+	port.complete(port.sends[0]!.opRef, "done");
+	await waiting;
+	await eventually(() => port.sends.length === 2, "the message queued behind the wait was stranded");
 });
 
 class PrincipalGatedPort extends ScriptedSessionPort {

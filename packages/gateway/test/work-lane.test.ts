@@ -37,7 +37,7 @@ import type {
 	CompletionCheckInput,
 	CompletionCheckOutcome,
 } from "../src/orchestrator/completion-check";
-import { paneDeliveryGuard, readLanePane, saveChildPane } from "../src/orchestrator/firstmate-pane";
+import { type PaneClose, paneDeliveryGuard, readLanePane, saveChildPane } from "../src/orchestrator/firstmate-pane";
 import {
 	classifyCheckRollup,
 	failedCheckLogTargets,
@@ -5104,14 +5104,26 @@ test("FirstMate abandonment records nothing until the idle-fenced worker close l
 	expect(f.job().state).toBe("aborted");
 });
 
-/** A pane close the test controls: `busy` makes each attempt refuse, every attempt is recorded. */
+/**
+ * A pane close the test controls: `busy` makes each attempt refuse, `interrupted` stands for a
+ * message that arrived during it, and every attempt, commit and release is recorded.
+ */
 function scriptedPane() {
-	const pane = { busy: true, closes: [] as string[] };
+	const pane = { busy: true, interrupted: false, closes: [] as string[], commits: 0, releases: 0 };
 	return {
 		pane,
-		closePane: async (name: string) => {
+		closePane: async (name: string): Promise<PaneClose | undefined> => {
 			pane.closes.push(name);
-			return !pane.busy;
+			if (pane.busy) return undefined;
+			return {
+				interrupted: () => pane.interrupted,
+				commit: () => {
+					pane.commits++;
+				},
+				release: async () => {
+					pane.releases++;
+				},
+			};
 		},
 	};
 }
@@ -5180,6 +5192,60 @@ test("FirstMate release holds while the secondmate pane is busy, records no inte
 	expect(pane.closes).toEqual([f.assignment.name, f.assignment.name]);
 	expect(f.port.closes).toEqual([{ sessionId: f.start.sessionId, repo: f.assignment.worktree.path, ifIdle: true }]);
 	expect(f.owner.released(f.assignment.name)).toBe(true);
+});
+
+test("every refusal after the pane hold releases it uncommitted: worker busy, worker failure and a message mid-close", async () => {
+	const { pane, closePane } = scriptedPane();
+	pane.busy = false;
+	const f = await releaseFixture(true, false, true, { closePane });
+	const decisions = [
+		async () => {
+			const result = await f.manager.abandonFirstmate(f.assignment.name);
+			return result.abandoned ? "ended" : result.reason;
+		},
+		async () => {
+			const result = await f.manager.retireFirstmate(f.request);
+			return "retired" in result && result.retired ? "ended" : (result as { reason: string }).reason;
+		},
+	];
+	let holds = 0;
+	for (const decide of decisions) {
+		// The interrupted round closes the worker host; a failed close counts only against a live one.
+		f.port.setSessionState(f.start.sessionId, { live: true });
+		f.port.closeOutcomes.set(f.start.sessionId, [
+			new GjcCliError("refused", 0, "", { code: "busy", refused: true }),
+			new Error("close transport failed"),
+		]);
+		expect(await decide()).toBe("session_busy");
+		expect(await decide()).toContain("close transport failed");
+		pane.interrupted = true;
+		expect(await decide()).toBe("pane_session_busy");
+		pane.interrupted = false;
+		holds += 3;
+		expect(pane).toMatchObject({ commits: 0, releases: holds });
+		expect(f.owner.abandoned(f.assignment.name)).toBe(false);
+		expect(f.owner.released(f.assignment.name)).toBe(false);
+		expect(f.db.bindings.getSessionRecord(f.start.sessionKey)?.sessionId).toBe(f.start.sessionId);
+	}
+	expect(await decisions[1]!()).toBe("ended");
+	expect(pane).toMatchObject({ commits: 1, releases: holds + 1 });
+});
+
+test("a lane-less abandonment interrupted during the pane close records nothing", async () => {
+	const { pane, closePane } = scriptedPane();
+	pane.busy = false;
+	pane.interrupted = true;
+	const f = await firstmateFixture({ closePane });
+	await f.manager.startFirstmate(f.assignment);
+	expect(await f.manager.abandonFirstmate(f.assignment.name)).toEqual({
+		abandoned: false,
+		reason: "pane_session_busy",
+	});
+	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
+	expect(pane).toMatchObject({ commits: 0, releases: 1 });
+	pane.interrupted = false;
+	expect((await f.manager.abandonFirstmate(f.assignment.name)).abandoned).toBe(true);
+	expect(pane).toMatchObject({ commits: 1, releases: 2 });
 });
 
 test("a recorded release intent whose worker close was refused is never overtaken by the mapped deadline", async () => {
@@ -21382,14 +21448,9 @@ test("Darwin retirement writer scan stays responsive and fails closed when lsof 
 });
 
 test("FirstMate lane-less abandonment closes the pane, frees the name and refuses another origin", async () => {
-	const closed: string[] = [];
-	let busy = true;
-	const f = await firstmateFixture({
-		closePane: async (name: string) => {
-			closed.push(name);
-			return !busy;
-		},
-	});
+	const { pane: scripted, closePane } = scriptedPane();
+	const closed = scripted.closes;
+	const f = await firstmateFixture({ closePane });
 	await f.manager.startFirstmate(f.assignment);
 	const pane = { ...workerPane(f.assignment), createdByGateway: f.db.instanceId };
 	saveChildPane(f.db, pane);
@@ -21409,7 +21470,7 @@ test("FirstMate lane-less abandonment closes the pane, frees the name and refuse
 		reason: "pane_session_busy",
 	});
 	expect(f.owner.abandoned(f.assignment.name)).toBe(false);
-	busy = false;
+	scripted.busy = false;
 	expect(await f.manager.abandonFirstmate(f.assignment.name, undefined, firstmateSession)).toEqual({
 		abandoned: true,
 		name: f.assignment.name,
@@ -21430,7 +21491,7 @@ test("FirstMate lane-less abandonment closes the pane, frees the name and refuse
 			resume: false,
 			callerSessionId: paneSession,
 		}),
-	).rejects.toMatchObject({ detail: { reason: "task_abandoned" } });
+	).rejects.toMatchObject({ detail: { reason: "pane_closed" } });
 });
 
 test("FirstMate abandonment still refuses a lane-backed task before its attempt settles", async () => {

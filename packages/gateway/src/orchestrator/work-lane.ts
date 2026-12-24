@@ -115,7 +115,7 @@ import { type BrokerWaitOptions, GjcCliUnavailableError, isBrokerUnavailable, wa
 import type { CompletionCheckClient } from "./completion-check";
 import { isEmbeddedModuleDir } from "./embedded-module";
 import { locateSavedTranscript, readFailedTransportCause } from "./failed-turn-evidence";
-import { paneClosed, paneDeliveryGuard, readChildPane, readLanePane } from "./firstmate-pane";
+import { type PaneClose, paneClosed, paneDeliveryGuard, readChildPane, readLanePane } from "./firstmate-pane";
 import { GIT_COMMAND_TIMEOUT_MS, isGitRemoteUrl, runGit, stripGitNewline } from "./git-command";
 import {
 	dirtyCheckout,
@@ -454,6 +454,10 @@ async function appendCommonsRelated(text: string, config: WorkCommonsConfig): Pr
 		clearTimeout(timer);
 	}
 }
+/** The pane holds a turn or a message, so its task cannot end yet. */
+const PANE_BUSY = "pane_session_busy";
+/** A manager without a pane host has no pane to hold. */
+const UNSERVED_PANE: PaneClose = { interrupted: () => false, commit: () => {}, release: async () => {} };
 function hasAcceptanceEvidence(runtime: WorkAttemptRuntime): boolean {
 	return runtime.sendPhase === "accepted" || runtime.output.proof !== null || runtime.output.knownSilence !== null;
 }
@@ -686,8 +690,8 @@ export interface WorkLaneManagerOptions {
 	readonly now?: () => number;
 	readonly checkStatusClient?: CheckStatusClient;
 	/** Closes a FirstMate lane's pane before its owner decision reaches the native retire. */
-	/** One idle-fenced pane close attempt: true when closed or absent, false when the pane is busy. */
-	readonly closePane?: (name: string) => Promise<boolean>;
+	/** One idle-fenced pane close attempt, held until the task's end commits. Undefined when the pane is busy. */
+	readonly closePane?: (name: string) => Promise<PaneClose | undefined>;
 	/** Enabled monitor ids whose `reportTo` is this conversation origin key. */
 	readonly monitorsReportingTo?: (targetKey: string) => readonly string[];
 	/** `reportTo` origin key of a monitor, or undefined when the monitor is unknown. */
@@ -2192,11 +2196,11 @@ export class WorkLaneManager {
 	}
 
 	/**
-	 * Abandonment is the preserving release with no outcome to approve. The pane closes
+	 * Abandonment is the preserving release with no outcome to approve. The pane is held
 	 * first, then the one native retire closes the worker under the lane lock. The row
-	 * that frees the reservation and the aborted job are written in the transaction that
-	 * retires the binding, so a close that fails or is refused while busy leaves the
-	 * reservation in place for the next sweep. A job that already landed stays done.
+	 * that ends the task, the aborted job and both unbindings commit in one transaction,
+	 * so a close that fails or is refused reopens the pane and leaves the reservation
+	 * in place for the next sweep. A job that already landed stays done.
 	 * The worktree stays; the assignment stays.
 	 *
 	 * `nomination` is the sweep's observation of a bound lane; native retire re-proves it
@@ -2208,6 +2212,7 @@ export class WorkLaneManager {
 		callerSessionId?: string,
 	): Promise<{ abandoned: true; name: string } | { abandoned: false; reason: string }> {
 		const held = (reason: string): { abandoned: false; reason: string } => ({ abandoned: false, reason });
+		let pane: PaneClose | undefined;
 		try {
 			this.#live();
 			const owner = this.#db.work.firstmate;
@@ -2249,9 +2254,12 @@ export class WorkLaneManager {
 					const changed = await dirtyCheckout(assignment.worktree.path);
 					if (changed) return changed;
 					// Only now, with the decision current, is the pane fenced and closed.
-					return await this.#closePane(name);
+					pane = await this.#closePane(name);
+					return pane ? undefined : PANE_BUSY;
 				},
+				closed: () => (pane?.interrupted() ? PANE_BUSY : undefined),
 				commit: (tx) => {
+					pane?.commit(tx);
 					const at = this.#at();
 					owner.recordAbandonment(tx, name, "no_outcome", at);
 					const job = this.#job(name);
@@ -2271,6 +2279,8 @@ export class WorkLaneManager {
 						(error instanceof BrokerAuthorityError ? "broker_authority_unavailable" : failureReason(error)),
 				),
 			);
+		} finally {
+			await pane?.release();
 		}
 	}
 
@@ -2307,27 +2317,35 @@ export class WorkLaneManager {
 			if (this.#hasLane(name)) return { abandoned: false, reason: "abandon requires a settled attempt" };
 			const changed = await dirtyCheckout(assignment.worktree.path);
 			if (changed) return { abandoned: false, reason: changed };
-			const paneHeld = await this.#closePane(name);
-			if (paneHeld) return { abandoned: false, reason: paneHeld };
-			return this.#db.transaction((tx) => {
-				if (this.#hasLane(name)) return { abandoned: false as const, reason: "abandon requires a settled attempt" };
-				owner.recordAbandonment(tx, name, "no_lane", this.#at());
-				return { abandoned: true as const, name };
-			});
+			const pane = await this.#closePane(name);
+			if (!pane) return { abandoned: false, reason: PANE_BUSY };
+			try {
+				return this.#db.transaction((tx) => {
+					if (this.#hasLane(name)) return { abandoned: false as const, reason: "abandon requires a settled attempt" };
+					if (pane.interrupted()) return { abandoned: false as const, reason: PANE_BUSY };
+					pane.commit(tx);
+					owner.recordAbandonment(tx, name, "no_lane", this.#at());
+					return { abandoned: true as const, name };
+				});
+			} finally {
+				await pane.release();
+			}
 		});
 	}
 
 	/**
-	 * One idle-fenced close of the task's secondmate pane. A busy pane (an open turn, or gjc's
-	 * `busy` refusal) stays live and returns the held reason, so the caller records nothing
-	 * and a later sweep or retried release closes it. There is no forced fallback. It never
-	 * waits for the pane, so native retire may call it under the lane lock.
+	 * One idle-fenced close of the task's secondmate pane, held until the caller commits the
+	 * task's end or releases it. A busy pane (an open turn, a pending message, or gjc's `busy`
+	 * refusal) stays live and returns undefined, so the caller records nothing and a later sweep
+	 * or retried release closes it. There is no forced fallback. It never waits for the pane, so
+	 * native retire may call it under the lane lock.
 	 */
-	async #closePane(name: string): Promise<string | undefined> {
+	async #closePane(name: string): Promise<PaneClose | undefined> {
+		if (!this.#options.closePane) return UNSERVED_PANE;
 		try {
-			return (await this.#options.closePane?.(name)) === false ? "pane_session_busy" : undefined;
+			return await this.#options.closePane(name);
 		} catch (error) {
-			if (isSessionBusy(error)) return "pane_session_busy";
+			if (isSessionBusy(error)) return undefined;
 			throw error;
 		}
 	}
@@ -2341,6 +2359,7 @@ export class WorkLaneManager {
 			reason,
 			...(obligations.length ? { obligations } : {}),
 		});
+		let pane: PaneClose | undefined;
 		try {
 			this.#live();
 			input = structuredClone(input);
@@ -2393,11 +2412,7 @@ export class WorkLaneManager {
 			if (previous) {
 				firstmateAssert(isDeepStrictEqual(previous.request, request), "release_conflict");
 				const completed = owner.releaseReceipt(previous.releaseId);
-				if (completed) {
-					const paneHeld = await this.#closePane(request.name);
-					if (paneHeld) return held(paneHeld);
-					return { retired: true, release: completed };
-				}
+				if (completed) return { retired: true, release: completed };
 			}
 			const assignment = owner.assignment(request.name);
 			const approval = owner.approval(request.approvalId);
@@ -2500,8 +2515,8 @@ export class WorkLaneManager {
 					const changed = await dirtyCheckout(assignment.worktree.path);
 					check();
 					if (changed) return changed;
-					const paneHeld = await this.#closePane(request.name);
-					if (paneHeld) return paneHeld;
+					pane = await this.#closePane(request.name);
+					if (!pane) return PANE_BUSY;
 					check();
 					if (!previous)
 						this.#db.transaction((tx) => {
@@ -2513,9 +2528,11 @@ export class WorkLaneManager {
 					intent = recorded;
 					return undefined;
 				},
+				closed: () => (pane?.interrupted() ? PANE_BUSY : undefined),
 				// A thrown transaction cannot undo native close. The durable intent remains.
 				commit: (tx) => {
 					check();
+					pane?.commit(tx);
 					owner.recordReleaseReceipt(tx, { ...intent, releasedAt: this.#at(), sessionKey, preserved: true });
 				},
 			});
@@ -2532,6 +2549,8 @@ export class WorkLaneManager {
 						(error instanceof BrokerAuthorityError ? "broker_authority_unavailable" : "release_state_unavailable"),
 				),
 			);
+		} finally {
+			await pane?.release();
 		}
 	}
 

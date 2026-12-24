@@ -158,6 +158,11 @@ export interface LaneOwnerDecision {
 	 * Returns a held reason, or undefined to let the native close proceed.
 	 */
 	readonly prepare: () => Promise<string | undefined>;
+	/**
+	 * After the close and before any settlement, with no await left before `commit`.
+	 * A returned held reason keeps the lane, its checks cycle and its binding.
+	 */
+	readonly closed?: () => string | undefined;
 	/** Runs in the transaction that retires the binding, before the epoch rotates; throws to hold. */
 	readonly commit: (tx: WriteTx) => void;
 }
@@ -514,6 +519,8 @@ export class LaneGovernor {
 			const proof = await this.#closeOwnedSession(name, lane.sessionId, repo, decision !== undefined, probe);
 			if (!proof.released) return { retired: false, sessionKey, reason: proof.reason };
 			const closed = proof.closed;
+			const interrupted = decision?.closed?.();
+			if (interrupted) return { retired: false, sessionKey, reason: interrupted };
 			// A settled attempt can still own an open checks cycle. Left open, the checks
 			// poller keeps re-steering red checks into a fresh session after retirement.
 			// Settle it only once the session is closed or proven gone: a retained lane
@@ -1026,7 +1033,7 @@ export class LaneGovernor {
 		const job = this.#job(name);
 		if (job === "corrupt" || job?.attempts.some((attempt) => attempt.endedAt === undefined))
 			return { retired: false, sessionKey, reason: "lane has an unsettled attempt" };
-		const held = await decision.prepare();
+		const held = (await decision.prepare()) ?? decision.closed?.();
 		if (held) return { retired: false, sessionKey, reason: held };
 		if (this.#stopped) return { retired: false, sessionKey, reason: "gateway is stopping" };
 		const checks = this.#settleOpenChecks(name, sessionKey);
