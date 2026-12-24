@@ -2651,7 +2651,7 @@ async function handleRequest(
 				assertFirstmateCorrectionWire(params.firstmateCorrection);
 				const result = await runtime.work.startFirstmateCorrection(
 					params.firstmateCorrection,
-					typeof params.callerSessionId === "string" ? params.callerSessionId : undefined,
+					connection.sessionPrincipal ?? (params.callerSessionId as string | undefined),
 				);
 				connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 				return;
@@ -2706,7 +2706,10 @@ async function handleRequest(
 		case "work.approve": {
 			// The manager validates the exact explicit envelope and returns held on
 			// invalid authority/evidence. Never infer identity or recover execution here.
-			const result = await runtime.work.approveFirstmate(request.params as WorkApproveParams);
+			const result = await runtime.work.approveFirstmate(
+				request.params as WorkApproveParams,
+				connection.sessionPrincipal,
+			);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -2909,7 +2912,11 @@ async function handleRequest(
 				const callerSessionId = params.callerSessionId;
 				if (callerSessionId !== undefined && (typeof callerSessionId !== "string" || !callerSessionId))
 					throw new ProtocolError("invalid_params", "callerSessionId must be a non-empty string");
-				const result = await runtime.work.abandonFirstmate(name, undefined, callerSessionId);
+				const result = await runtime.work.abandonFirstmate(
+					name,
+					undefined,
+					connection.sessionPrincipal ?? callerSessionId,
+				);
 				if (!result.abandoned)
 					throw new ProtocolError("verb_failed", result.reason, { reasonCode: "firstmate_abandon_held" });
 				console.info(`firstmate_abandoned name=${name}`);
@@ -2918,7 +2925,7 @@ async function handleRequest(
 			}
 			if (workObject(request.params) && Object.hasOwn(request.params, "firstmate")) {
 				const params = request.params as unknown as WorkFirstmateRetireParams;
-				const result = await runtime.work.retireFirstmate(params);
+				const result = await runtime.work.retireFirstmate(params, connection.sessionPrincipal);
 				connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 				return;
 			}

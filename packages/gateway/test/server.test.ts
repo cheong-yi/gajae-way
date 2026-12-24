@@ -437,7 +437,8 @@ test("FirstMate work.retire dispatch holds a steered native report until its par
 		try {
 			expect(await request("retire", "work.retire", retire)).toMatchObject({ retired: true });
 			expect(dispatch).toHaveBeenCalledTimes(1);
-			expect(dispatch).toHaveBeenCalledWith(retire);
+			// This client presented no session token, so the call carries no session.
+			expect(dispatch).toHaveBeenCalledWith(retire, undefined);
 			// The release closes through native retire, which runs the native recovery gate once.
 			expect(recover).toHaveBeenCalledTimes(1);
 		} finally {

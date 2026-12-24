@@ -661,6 +661,9 @@ export interface CheckStatusClient {
 	): Promise<CheckStatusSnapshot | null | undefined>;
 }
 
+/** Who submitted a FirstMate verb: the connection's verified session, else the session id the request claims. */
+type FirstmateCaller = SessionPrincipal | string | undefined;
+
 export interface WorkLaneManagerOptions {
 	readonly database: Store;
 	readonly port: SessionPort;
@@ -2209,7 +2212,7 @@ export class WorkLaneManager {
 	async abandonFirstmate(
 		name: string,
 		nomination?: SweepNomination,
-		callerSessionId?: string,
+		caller?: FirstmateCaller,
 	): Promise<{ abandoned: true; name: string } | { abandoned: false; reason: string }> {
 		const held = (reason: string): { abandoned: false; reason: string } => ({ abandoned: false, reason });
 		let pane: PaneClose | undefined;
@@ -2218,9 +2221,8 @@ export class WorkLaneManager {
 			const owner = this.#db.work.firstmate;
 			const assignment = owner.assignment(name);
 			if (!assignment) return held("unknown assignment");
-			// Absent or unbound is the trusted local CLI. A bound caller must be this task's FirstMate thread.
-			this.#assertLaneLessCaller(assignment, callerSessionId);
-			if (!this.#hasLane(name)) return await this.#abandonNoLane(name, assignment, callerSessionId);
+			this.#assertFirstmateCaller(assignment, caller, "lane_less_caller_not_firstmate");
+			if (!this.#hasLane(name)) return await this.#abandonNoLane(name, assignment, caller);
 			const settled = () => {
 				const current = owner.assignment(name);
 				const opRef = current ? owner.attemptsForTask(current.taskId).at(-1)?.opRef : undefined;
@@ -2293,18 +2295,27 @@ export class WorkLaneManager {
 		return this.#db.bindings.getSessionRecord(workSessionKey(name)) !== undefined;
 	}
 
-	/** A caller bound to a session must be the owning FirstMate thread; absent/unbound is the local CLI. */
-	#assertLaneLessCaller(assignment: FirstmateAssignment, callerSessionId: string | undefined): void {
-		const caller = callerSessionId ? this.#db.bindings.originForSessionId(callerSessionId) : undefined;
-		if (caller === undefined) return;
-		firstmateAssert(caller === originKey(assignment.thread), "lane_less_caller_not_firstmate");
+	/**
+	 * The origin a FirstMate verb acts for. An authenticated session is itself, whatever it claims.
+	 * Without one, a claimed session narrows the caller, and absent or unbound is the local CLI.
+	 */
+	#firstmateCaller(caller: FirstmateCaller): string | undefined {
+		if (typeof caller !== "object") return caller ? this.#db.bindings.originForSessionId(caller) : undefined;
+		this.#requireCurrentSessionPrincipal(caller);
+		return caller.originKey;
+	}
+
+	/** A session caller must be the owning FirstMate thread; the local CLI is trusted. */
+	#assertFirstmateCaller(assignment: FirstmateAssignment, caller: FirstmateCaller, reason: string): void {
+		const origin = this.#firstmateCaller(caller);
+		firstmateAssert(origin === undefined || origin === originKey(assignment.thread), reason);
 	}
 
 	/** Close a task whose assignment never started a lane; the abandonment row frees its checkout, not its name. */
 	async #abandonNoLane(
 		name: string,
 		assignment: FirstmateAssignment,
-		callerSessionId: string | undefined,
+		caller: FirstmateCaller,
 	): Promise<{ abandoned: true; name: string } | { abandoned: false; reason: string }> {
 		const owner = this.#db.work.firstmate;
 		if (owner.abandoned(name)) return { abandoned: true, name };
@@ -2312,7 +2323,7 @@ export class WorkLaneManager {
 		if (dirty) return { abandoned: false, reason: dirty };
 		return await this.#port.runExclusive(workSessionKey(name), async () => {
 			this.#live();
-			this.#assertLaneLessCaller(assignment, callerSessionId);
+			this.#assertFirstmateCaller(assignment, caller, "lane_less_caller_not_firstmate");
 			if (owner.abandoned(name)) return { abandoned: true, name };
 			if (this.#hasLane(name)) return { abandoned: false, reason: "abandon requires a settled attempt" };
 			const changed = await dirtyCheckout(assignment.worktree.path);
@@ -2351,7 +2362,10 @@ export class WorkLaneManager {
 	}
 
 	/** Separate explicit preserving release; the governor alone owns the native lane lock. */
-	async retireFirstmate(input: WorkFirstmateRetireParams): Promise<WorkFirstmateRetireResult> {
+	async retireFirstmate(
+		input: WorkFirstmateRetireParams,
+		caller?: FirstmateCaller,
+	): Promise<WorkFirstmateRetireResult> {
 		let obligations: { id: string; reason: string }[] = [];
 		const held = (reason: string): WorkFirstmateRetireResult => ({
 			retired: false,
@@ -2417,6 +2431,7 @@ export class WorkLaneManager {
 			const assignment = owner.assignment(request.name);
 			const approval = owner.approval(request.approvalId);
 			firstmateAssert(assignment && approval, "release_approval_missing");
+			this.#assertFirstmateCaller(assignment, caller, "release_caller_not_firstmate");
 			let intent: FirstmateReleaseIntent = previous ?? {
 				releaseId: newOpRef("firstmate-release"),
 				request,
@@ -2694,7 +2709,7 @@ export class WorkLaneManager {
 	}
 
 	/** Records owner policy only; never recovers, sends, settles or closes native work. */
-	async approveFirstmate(input: WorkApproveParams): Promise<WorkApproveResult> {
+	async approveFirstmate(input: WorkApproveParams, caller?: FirstmateCaller): Promise<WorkApproveResult> {
 		try {
 			this.#live();
 			input = structuredClone(input);
@@ -2741,6 +2756,7 @@ export class WorkLaneManager {
 			const owner = this.#db.work.firstmate;
 			const assignment = owner.assignment(input.name);
 			firstmateAssert(assignment, "assignment_missing");
+			this.#assertFirstmateCaller(assignment, caller, "approval_caller_not_firstmate");
 			firstmateAssert(!owner.abandoned(input.name), "approval_abandoned");
 			return await this.#port.runExclusive(workSessionKey(input.name), async (): Promise<WorkApproveResult> => {
 				this.#live();
@@ -2892,13 +2908,12 @@ export class WorkLaneManager {
 		if (reason) firstmateAssert(false, reason);
 	}
 	/**
-	 * `callerSessionId` is the submitting gjc session. A caller bound to this task's pane must
-	 * hold the owning FirstMate persona's recorded wake for `messageId`. An absent or unbound
-	 * caller is the trusted local owner CLI and is admitted on the assignment checks alone.
+	 * A caller bound to this task's pane must hold the owning FirstMate persona's recorded wake
+	 * for `messageId`. The trusted local owner CLI is admitted on the assignment checks alone.
 	 */
 	async startFirstmateCorrection(
 		input: WorkFirstmateCorrectionParams,
-		callerSessionId?: string,
+		caller?: FirstmateCaller,
 	): Promise<WorkStartResult> {
 		this.#live();
 		input = structuredClone(input);
@@ -2943,7 +2958,7 @@ export class WorkLaneManager {
 			assignment,
 			input.messageId,
 			input.priorOpRef,
-			callerSessionId,
+			this.#firstmateCaller(caller),
 			() => owner.correction(assignment.taskId, correctionCause, input.text) !== undefined,
 		);
 		const evidence: FirstmatePrepare = { assignment, cause: correctionCause, text: input.text };
@@ -3229,10 +3244,9 @@ export class WorkLaneManager {
 		assignment: FirstmateAssignment,
 		messageId: string,
 		priorOpRef: string,
-		callerSessionId: string | undefined,
+		caller: string | undefined,
 		replayed: () => boolean,
 	): void {
-		const caller = callerSessionId ? this.#db.bindings.originForSessionId(callerSessionId) : undefined;
 		if (caller === undefined) return;
 		const pane = readLanePane(this.#db, assignment.name);
 		firstmateAssert(

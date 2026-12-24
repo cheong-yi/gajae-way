@@ -808,10 +808,11 @@ async function paneGateway(
 		abandon,
 		request: <T = unknown>(verb: string, params: unknown) => client!.request<T>(verb, params),
 		/** One call on a connection carrying the session token of `key`, as that session's own shell does. */
-		as: async <T = unknown>(key: string, verb: string, params: unknown): Promise<T> => {
+		as: async <T = unknown>(key: string, verb: string, params: unknown, connected = () => {}): Promise<T> => {
 			const token = sessionPrincipalToken(db, key, db.bindings.getSessionRecord(key)!.epoch);
 			const connection = await GajaewayClient.connectSocket(config.socketPath, { sessionToken: token });
 			try {
+				connected();
 				return await connection.request<T>(verb, params);
 			} finally {
 				await connection.close();
@@ -825,6 +826,18 @@ async function paneGateway(
 				text: "Status?",
 				engagement: { mentioned: false, group: true, authorId: "owner" },
 			}),
+		/** A turn in FirstMate's own thread, which binds its session. */
+		firstmateSession: async (messageId: string, text = "Status?"): Promise<string> => {
+			const key = originKey(assignment.thread);
+			await client!.request("chat.send", {
+				origin: assignment.thread,
+				messageId,
+				text,
+				engagement: { mentioned: true, group: true, authorId: "owner" },
+			});
+			await until(() => db.inbox.messageDisposition(key, messageId)?.message.turn_state === "done");
+			return db.bindings.getSessionRecord(key)!.sessionId;
+		},
 		edit: (messageId: string) =>
 			client!.request<{ engaged: boolean }>("chat.edit", {
 				origin: paneChild,
@@ -857,6 +870,36 @@ async function paneGateway(
 			await until(() => Boolean(db.work.workAttemptGet(started.opRef)?.settledAt));
 			await until(() => db.inbox.reportConsumed(childKey, db.work.workAttemptGet(started.opRef)!.reportId));
 			return started;
+		},
+		/** The exact approval of a settled attempt, and the release that names its receipt. */
+		closeout: async (opRef: string) => {
+			const observed = await client!.workInspect({ name: "pane", taskId: assignment.taskId, opRef });
+			if (!observed.identity || observed.evidence.completeness === "unavailable") throw new Error("no lane evidence");
+			const { sessionKey: _sessionKey, ...identity } = observed.identity;
+			const binding = {
+				name: "pane",
+				identity,
+				ownerId: assignment.ownerId,
+				thread: assignment.thread,
+				mandateId: assignment.mandate.id,
+				scope: "Accept only the scoped local result",
+			};
+			return {
+				approval: {
+					...binding,
+					messageId: "approval-message",
+					decision: "accept_outcome",
+					evidence: { ...observed.evidence, reasons: observed.reasons },
+				},
+				release: (approvalId: string) => ({
+					firstmate: {
+						...binding,
+						messageId: "release-message",
+						approvalId,
+						action: "release_session_preserve_work",
+					},
+				}),
+			};
 		},
 		cleanup: async () => {
 			await stop();
@@ -1011,6 +1054,86 @@ test("work.retire refuses an abandonment mixed with another request, and a name 
 		expect(await g.request<unknown>("work.retire", { abandon: "pane", callerSessionId: "unbound" })).toEqual({
 			abandoned: true,
 			name: "pane",
+		});
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("FirstMate verbs act for the authenticated session, whatever caller the request claims", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const worker = await g.settledWorker();
+		const firstmate = originKey(g.assignment.thread);
+		const session = await g.firstmateSession("bind-firstmate");
+		const firstmateCorrection = {
+			name: "pane",
+			taskId: g.assignment.taskId,
+			ownerId: g.assignment.ownerId,
+			messageId: "unrecorded-wake",
+			thread: g.assignment.thread,
+			mandateId: g.assignment.mandate.id,
+			priorOpRef: worker.opRef,
+			text: "Correct the result",
+		};
+		const attempts = () => g.db.work.firstmate.attemptsForTask(g.assignment.taskId).length;
+		const { approval, release } = await g.closeout(worker.opRef);
+		// The pane's shell drops its session id, claims an unbound one, or claims FirstMate's.
+		for (const claim of [{}, { callerSessionId: "unbound" }, { callerSessionId: session }]) {
+			await expect(g.as(g.childKey, "work.start", { firstmateCorrection, ...claim })).rejects.toMatchObject({
+				detail: { reason: "correction_wake_unrecorded" },
+			});
+			await expect(g.as(g.childKey, "work.retire", { abandon: "pane", ...claim })).rejects.toThrow(
+				"lane_less_caller_not_firstmate",
+			);
+		}
+		expect(await g.as<unknown>(g.childKey, "work.approve", approval)).toEqual({
+			recorded: false,
+			held: true,
+			reason: "approval_caller_not_firstmate",
+		});
+		expect(attempts()).toBe(1);
+		expect(g.db.work.firstmate.abandoned("pane")).toBe(false);
+		// FirstMate's own shell approves; the pane still cannot release what FirstMate approved.
+		const approved = await g.as<WorkApproveResult>(firstmate, "work.approve", approval);
+		if (!approved.recorded) throw new Error(approved.reason);
+		expect(await g.as<unknown>(g.childKey, "work.retire", release(approved.approval.approvalId))).toEqual({
+			retired: false,
+			held: true,
+			reason: "release_caller_not_firstmate",
+		});
+		expect(g.paneSession()).toBeTruthy();
+		// A session whose binding moved after it connected acts for nobody.
+		await expect(
+			g.as(firstmate, "work.retire", { abandon: "pane" }, () =>
+				g.db.transaction((tx) => g.db.bindings.rotateEpoch(tx, firstmate)),
+			),
+		).rejects.toThrow("no longer bound");
+		expect(g.db.work.firstmate.abandoned("pane")).toBe(false);
+		await g.firstmateSession("rebind-firstmate");
+		expect(await g.as<unknown>(firstmate, "work.retire", release(approved.approval.approvalId))).toMatchObject({
+			retired: true,
+		});
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a local caller without a session token keeps its own authority over FirstMate verbs", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const worker = await g.settledWorker();
+		// The session id a caller claims still narrows it to that session.
+		await expect(g.request("work.retire", { abandon: "pane", callerSessionId: g.paneSession()! })).rejects.toThrow(
+			"lane_less_caller_not_firstmate",
+		);
+		const { approval, release } = await g.closeout(worker.opRef);
+		const approved = await g.request<WorkApproveResult>("work.approve", approval);
+		if (!approved.recorded) throw new Error(approved.reason);
+		expect(await g.request<unknown>("work.retire", release(approved.approval.approvalId))).toMatchObject({
+			retired: true,
 		});
 	} finally {
 		await g.cleanup();
