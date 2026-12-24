@@ -1,31 +1,44 @@
-import { lstatSync, realpathSync, unlinkSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import type { TriggerSpec } from "@gajae-gateway/protocol";
 
-/** The pr-watch state file a script monitor owns, only inside a real pr-watch directory. */
-export function prWatchStateFile(trigger: TriggerSpec | undefined): string | undefined {
-	if (trigger?.kind !== "script" || basename(trigger.command[0] ?? "") !== "pr-watch.py") return undefined;
-	const index = trigger.command.indexOf("--state");
-	const state = index >= 0 ? trigger.command[index + 1] : undefined;
-	if (!state) return undefined;
+/** The value of an option given exactly once, as `--name value` or `--name=value`. */
+function option(command: readonly string[], name: string): string | undefined {
+	const values = command.flatMap((arg, index) =>
+		arg === name ? [command[index + 1]] : arg.startsWith(`${name}=`) ? [arg.slice(name.length + 1)] : [],
+	);
+	return values.length === 1 ? values[0] : undefined;
+}
+
+function realFile(path: string): string | undefined {
 	try {
-		if (!lstatSync(state).isFile()) return undefined;
-		const parent = dirname(state);
-		if (basename(parent) !== "pr-watch" || basename(realpathSync(parent)) !== "pr-watch") return undefined;
-		return state;
+		return lstatSync(path).isFile() ? realpathSync(path) : undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-/** Removes only the state file of a pr-watch script monitor, and only inside its own folder. */
-export function removePrWatchStateFile(monitorId: string, trigger: TriggerSpec | undefined): void {
-	const stateFile = prWatchStateFile(trigger);
-	if (!stateFile) return;
+/**
+ * Removes the state file of a removed pr-watch monitor, only inside a real pr-watch directory. The file goes
+ * only when its saved repo and PR are the ones in the monitor's command and no script in `remaining` names it.
+ */
+export function removePrWatchStateFile(
+	monitorId: string,
+	trigger: TriggerSpec | undefined,
+	remaining: readonly (TriggerSpec | undefined)[],
+): void {
+	if (trigger?.kind !== "script" || basename(trigger.command[0] ?? "") !== "pr-watch.py") return;
+	const [state, repo, pr] = ["--state", "--repo", "--pr"].map((name) => option(trigger.command, name));
+	if (!state || !repo || !pr) return;
+	const file = realFile(state);
+	if (!file || basename(dirname(file)) !== "pr-watch") return;
+	const names = (other: TriggerSpec | undefined) =>
+		other?.kind === "script" && other.command.some((arg) => realFile(arg.replace(/^--[^=]*=/, "")) === file);
+	if (remaining.some(names)) return;
 	try {
-		unlinkSync(stateFile);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-			console.error(`monitor state file removal failed for ${monitorId}`);
+		const saved = JSON.parse(readFileSync(file, "utf8")) as { repo?: unknown; pr?: unknown } | null;
+		if (saved?.repo === repo && saved.pr === Number(pr)) unlinkSync(file);
+	} catch {
+		console.error(`monitor state file kept for ${monitorId}: it could not be read or removed`);
 	}
 }

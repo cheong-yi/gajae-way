@@ -700,8 +700,13 @@ export class MonitorRegistry {
 			this.#database.monitors.slotsDelete(tx, monitorId);
 			return true;
 		});
-		if (deleted) removePrWatchStateFile(monitorId, trigger);
+		if (deleted) this.releaseWatchState(monitorId, trigger);
 		return deleted;
+	}
+	/** Deletes a removed monitor's pr-watch state file unless a remaining monitor still names it. */
+	releaseWatchState(monitorId: string, trigger: TriggerSpec | undefined): void {
+		const remaining = this.#database.monitors.rows().map((row) => this.#monitorTrigger(row.monitor_id));
+		removePrWatchStateFile(monitorId, trigger, remaining);
 	}
 
 	watcherCheckpointStates(monitorId: string): Readonly<Record<string, WatcherCheckpointEligibility>> {

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -12,6 +12,7 @@ function fakeGh(dir: string): void {
 		path,
 		`#!/usr/bin/env bash
 echo "$*" >>"$PR_DIR/calls"
+if [[ -f "$PR_DIR/slow" ]]; then sleep "$(cat "$PR_DIR/slow")"; fi
 if [[ "$1 $2" == "pr view" ]]; then cat "$PR_DIR/view.json"; exit 0; fi
 if [[ $1 == api ]]; then
   shift
@@ -28,8 +29,7 @@ if [[ $1 == api ]]; then
   case "$endpoint" in
     */reviews) file="$PR_DIR/reviews.jsonl" ;;
     */pulls/*/comments) file="$PR_DIR/review_comments.jsonl" ;;
-    */issues/*/comments) file="$PR_DIR/issue_comments.jsonl" ;;
-    *) file=/dev/null ;;
+    *) exit 1 ;;
   esac
   if ((paginate)); then cat "$file"; else head -n 1 "$file" 2>/dev/null || true; fi
   exit 0
@@ -55,27 +55,33 @@ function setup(state: string) {
 				url: "https://github.com/o/r/pull/7",
 			}),
 		);
+	const checks = (rollup: object[], head = "abc123") => {
+		const saved = JSON.parse(readFileSync(join(dir, "view.json"), "utf8"));
+		writeFileSync(join(dir, "view.json"), JSON.stringify({ ...saved, headRefOid: head, statusCheckRollup: rollup }));
+	};
+	const add = (file: string, item: object) => appendFileSync(join(dir, `${file}.jsonl`), `${JSON.stringify(item)}\n`);
 	view(state);
-	for (const name of ["reviews.jsonl", "review_comments.jsonl", "issue_comments.jsonl"])
-		writeFileSync(join(dir, name), "");
-	const tick = () => {
+	for (const name of ["reviews.jsonl", "review_comments.jsonl"]) writeFileSync(join(dir, name), "");
+	const tick = (exitCode = 0) => {
 		const result = Bun.spawnSync(["python3", WATCH, "--repo", "o/r", "--pr", "7", "--state", join(dir, "state.json")], {
 			env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir, PR_DIR: dir },
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode).toBe(exitCode);
 		return result.stdout.toString();
 	};
 	const calls = () =>
 		existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").split("\n").length - 1 : 0;
-	return { dir, view, tick, calls, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+	return { dir, view, checks, add, tick, calls, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("an open PR watch prints once, then stays quiet with no age limit", () => {
 	const w = setup("OPEN");
 	try {
 		expect(w.tick()).toStartWith("Watching PR https://github.com/o/r/pull/7.");
+		// The view, the reviews and the review comments are the only reads.
+		expect(w.calls()).toBe(3);
 		expect(w.tick()).toBe("");
 		// A watch started long ago keeps going: there is no age limit to end it.
 		const path = join(w.dir, "state.json");
@@ -89,18 +95,129 @@ test("an open PR watch prints once, then stays quiet with no age limit", () => {
 	}
 });
 
-test("a merged PR prints its final line once, then nothing and no GitHub call", () => {
+test("a merged or closed PR prints its final line and exits as finished until its monitor ends", () => {
+	for (const state of ["MERGED", "CLOSED"]) {
+		const w = setup("OPEN");
+		try {
+			w.tick();
+			w.view(state);
+			const line = `PR https://github.com/o/r/pull/7 is ${state.toLowerCase()}. The watch stops here; remove the watch with \`gajaeway monitors remove <id>\`.\n`;
+			expect(w.tick(79)).toBe(line);
+			// The gateway ends the monitor once it has the line. Until then the line is repeated, never lost.
+			expect(w.tick(79)).toBe(line);
+		} finally {
+			w.cleanup();
+		}
+	}
+});
+
+test("a state file stopped by an earlier version ends the watch with no second line and no GitHub call", () => {
+	const w = setup("MERGED");
+	try {
+		writeFileSync(join(w.dir, "state.json"), JSON.stringify({ repo: "o/r", pr: 7, reviews: [], stopped: "closed" }));
+		expect(w.tick(79)).toBe("");
+		expect(w.calls()).toBe(0);
+	} finally {
+		w.cleanup();
+	}
+});
+
+const run = (name: string, conclusion: string, more: object = {}) => ({
+	__typename: "CheckRun",
+	name,
+	workflowName: "CI",
+	status: conclusion ? "COMPLETED" : "IN_PROGRESS",
+	conclusion,
+	startedAt: "2026-12-24T10:00:00Z",
+	...more,
+});
+const status = (context: string, state: string) => ({
+	__typename: "StatusContext",
+	context,
+	state,
+	startedAt: "2026-12-24T10:00:00Z",
+});
+
+test("a new change request, review comment or failed check prints one changed line", () => {
 	const w = setup("OPEN");
 	try {
 		w.tick();
-		w.view("MERGED");
-		expect(w.tick()).toBe(
-			"PR https://github.com/o/r/pull/7 is merged. The watch stops here; remove the watch with `gajaeway monitors remove <id>`.\n",
-		);
-		const calls = w.calls();
+		w.add("reviews", { id: 1, user: "reviewer-a", state: "CHANGES_REQUESTED" });
+		let line = w.tick();
+		expect(line).toStartWith("PR https://github.com/o/r/pull/7 changed.");
+		expect(line).toContain("reviewer-a CHANGES_REQUESTED");
 		expect(w.tick()).toBe("");
+		w.add("review_comments", { id: 10, user: "reviewer-b", path: "src/a.ts" });
+		line = w.tick();
+		expect(line).toStartWith("PR https://github.com/o/r/pull/7 changed.");
+		expect(line).toContain("reviewer-b src/a.ts");
 		expect(w.tick()).toBe("");
-		expect(w.calls()).toBe(calls);
+		// An approval needs no code edit.
+		w.add("reviews", { id: 2, user: "reviewer-a", state: "APPROVED" });
+		expect(w.tick()).toBe("");
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("check runs and commit statuses fail by the same rule as the gateway", () => {
+	for (const [failed, name] of [
+		...["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].map(
+			(conclusion) => [run("build", conclusion), "build"] as const,
+		),
+		[status("ci/legacy", "FAILURE"), "ci/legacy"],
+		[status("ci/legacy", "ERROR"), "ci/legacy"],
+	] as const) {
+		const w = setup("OPEN");
+		try {
+			w.checks([run("build", "SUCCESS"), status("ci/legacy", "PENDING")]);
+			w.tick();
+			w.checks([failed]);
+			const line = w.tick();
+			expect(line).toStartWith("PR https://github.com/o/r/pull/7 changed.");
+			expect(line).toContain(name);
+			expect(w.tick()).toBe("");
+		} finally {
+			w.cleanup();
+		}
+	}
+	const w = setup("OPEN");
+	try {
+		w.tick();
+		w.checks([
+			...["SUCCESS", "NEUTRAL", "SKIPPED", "STALE", ""].map((conclusion, n) => run(`run-${n}`, conclusion)),
+			status("ok", "SUCCESS"),
+			status("waiting", "PENDING"),
+			// Only the latest run of one check counts, in either order.
+			run("rerun", "SUCCESS", { startedAt: "2026-12-24T11:00:00Z" }),
+			run("rerun", "CANCELLED"),
+			run("queued", "CANCELLED"),
+			run("queued", "", { startedAt: "0001-01-01T00:00:00Z" }),
+		]);
+		expect(w.tick()).toBe("");
+		// The same name in another workflow is another check.
+		w.checks([run("rerun", "FAILURE"), run("rerun", "SUCCESS", { workflowName: "Other" })]);
+		expect(w.tick()).toContain("rerun");
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a check that fails again on a new head prints again, and an old state file stays quiet", () => {
+	const w = setup("OPEN");
+	try {
+		w.checks([run("build", "FAILURE")]);
+		w.tick();
+		// State files from before the head was saved carry no head.
+		const path = join(w.dir, "state.json");
+		const { head: _head, ...old } = JSON.parse(readFileSync(path, "utf8"));
+		writeFileSync(path, JSON.stringify(old));
+		expect(w.tick()).toBe("");
+		w.checks([run("build", "FAILURE")], "def456");
+		expect(w.tick()).toContain("changed. Head def456.");
+		expect(w.tick()).toBe("");
+		w.checks([run("build", "SUCCESS")], "789abc");
+		expect(w.tick()).toBe("");
 	} finally {
 		w.cleanup();
 	}
@@ -133,6 +250,43 @@ test("reviews and review comments beyond the first API page are read", () => {
 		expect(state.reviews.map((item: { id: number }) => item.id)).toEqual([1, 2]);
 		expect(state.review_comments.map((item: { id: number }) => item.id)).toEqual([10, 11]);
 		expect(readFileSync(join(w.dir, "calls"), "utf8")).toContain("--paginate");
+		expect(w.tick()).toBe("");
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a slow GitHub ends in one error line inside the gateway's 30 second limit", () => {
+	const w = setup("OPEN");
+	try {
+		// No single call is slow enough to fail; together they pass the limit.
+		writeFileSync(join(w.dir, "slow"), "11");
+		const started = Date.now();
+		expect(w.tick()).toBe("PR o/r#7 watch cannot read GitHub: TimeoutExpired.\n");
+		expect(Date.now() - started).toBeLessThan(25_000);
+		rmSync(join(w.dir, "slow"));
+		expect(w.tick()).toStartWith("Watching PR https://github.com/o/r/pull/7.");
+	} finally {
+		w.cleanup();
+	}
+}, 60_000);
+
+test("a large change prints counts, the first items and the link", () => {
+	const w = setup("OPEN");
+	try {
+		w.tick();
+		const long = "deep/".repeat(200);
+		for (let id = 1; id <= 600; id++) {
+			w.add("review_comments", { id, user: "reviewer-a", path: `${long}${id}.ts` });
+			w.add("reviews", { id, user: `reviewer-${id}`, state: "CHANGES_REQUESTED" });
+		}
+		w.checks(Array.from({ length: 100 }, (_, n) => run(`check-${n}-${"x".repeat(300)}`, "FAILURE")));
+		const line = w.tick();
+		expect(line).toStartWith("PR https://github.com/o/r/pull/7 changed.");
+		expect(line).toContain("Failed checks: 100 (check-0-");
+		expect(line).toContain("New reviews: 600 (reviewer-1 CHANGES_REQUESTED, ");
+		expect(line).toContain("New review comments: 600 (reviewer-a deep/");
+		expect(line.length).toBeLessThan(4096);
 		expect(w.tick()).toBe("");
 	} finally {
 		w.cleanup();

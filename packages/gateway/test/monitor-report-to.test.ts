@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import { DeliveryService } from "../src/delivery/delivery";
 import { FunctionalReadiness } from "../src/functional-readiness";
 import { MONITOR_AUTHORING_HEADER, MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
+import { MonitorRuntime } from "../src/monitors/runtime";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder, sessionPortFromScript } from "./session-port.fake";
@@ -848,6 +849,105 @@ test("a script monitor with publication none and explicit reportTo delivers stdo
 	}
 });
 
+test("a failed script reaches its explicit reportTo as a failure without its partial output", async () => {
+	const { home, database } = await openTestStore();
+	let propagator: MonitorPropagator | undefined;
+	let runtime: MonitorRuntime | undefined;
+	try {
+		for (const [name, body] of [
+			["silent", "exit 1"],
+			["partial", "echo half; exit 1"],
+		] as const)
+			writeFileSync(join(home, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+		const registry = new MonitorRegistry(database);
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		runtime = new MonitorRuntime({ scriptRoot: home } as never, registry, propagator);
+		const origins = ["silent", "partial"].map((name) => {
+			const reportTo = { ...target, conversationId: name };
+			registry.add({
+				name,
+				trigger: { kind: "script", command: [join(home, name)], intervalMs: 60_000 },
+				eventTypes: ["pr.changed"],
+				burstPolicy: "serialize",
+				reportTo,
+				publication: { kind: "none" },
+			});
+			return originKey(reportTo);
+		});
+		await runtime.start();
+		for (const origin of origins) {
+			for (let i = 0; i < 100 && !database.inbox.pendingOldest(origin); i++) await Bun.sleep(20);
+			const report = database.inbox.pendingOldest(origin);
+			expect(report?.body).toContain("The monitor script failed: exit code 1.");
+			expect(report?.body).not.toContain("half");
+		}
+	} finally {
+		await runtime?.stop();
+		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a merged PR ends its watch without an answer from the conversation it reports to", async () => {
+	const { home, database } = await openTestStore();
+	const path = process.env.PATH;
+	let propagator: MonitorPropagator | undefined;
+	let runtime: MonitorRuntime | undefined;
+	try {
+		const view = { state: "MERGED", headRefOid: "abc", url: "https://github.com/o/r/pull/7" };
+		writeFileSync(join(home, "gh"), `#!/bin/sh\n[ "$1" = pr ] && echo '${JSON.stringify(view)}'\nexit 0\n`, {
+			mode: 0o755,
+		});
+		process.env.PATH = `${home}:${path}`;
+		const registry = new MonitorRegistry(database);
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		const scriptRoot = join(import.meta.dir, "../../../scripts");
+		runtime = new MonitorRuntime({ scriptRoot } as never, registry, propagator);
+		const state = join(home, "pr-watch", "7.json");
+		const { monitorId } = registry.add({
+			name: "pr-7",
+			trigger: {
+				kind: "script",
+				command: [join(scriptRoot, "pr-watch.py"), "--repo", "o/r", "--pr", "7", "--state", state],
+				intervalMs: 200,
+			},
+			eventTypes: ["pr.changed"],
+			reportTo: target,
+			publication: { kind: "none" },
+		});
+		expect(registry.reportingTo(originKey(target))).toHaveLength(1);
+		await runtime.start();
+		for (let i = 0; i < 250 && !database.inbox.pendingOldest(originKey(target)); i++) await Bun.sleep(20);
+		expect(database.inbox.pendingOldest(originKey(target))?.body).toContain("pull/7 is merged.");
+		// Nobody answered the report, and the conversation is no longer reserved by the watch.
+		expect(registry.get(monitorId)?.enabled).toBe(false);
+		expect(registry.reportingTo(originKey(target))).toEqual([]);
+		await Bun.sleep(600);
+		expect(database.monitors.eventRows(monitorId)).toHaveLength(1);
+	} finally {
+		process.env.PATH = path;
+		await runtime?.stop();
+		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("a channelTarget script monitor still runs an authoring session", async () => {
 	const { home, database } = await openTestStore();
 	let propagator: MonitorPropagator | undefined;
@@ -929,10 +1029,14 @@ test("removing a script monitor deletes its pr-watch state file safely", async (
 		const watchDir = join(home, "pr-watch");
 		mkdirSync(watchDir, { recursive: true });
 		const state = join(watchDir, "repo-7.json");
-		writeFileSync(state, "{}");
+		writeFileSync(state, JSON.stringify({ repo: "o/r", pr: 7 }));
 		const monitor = registry.add({
 			name: "state-watch",
-			trigger: { kind: "script", command: ["/opt/scripts/pr-watch.py", "--state", state], intervalMs: 60_000 },
+			trigger: {
+				kind: "script",
+				command: ["/opt/scripts/pr-watch.py", "--repo", "o/r", "--pr", "7", "--state", state],
+				intervalMs: 60_000,
+			},
 			eventTypes: ["pr.changed"],
 			reportTo: target,
 			publication: { kind: "none" },
@@ -974,6 +1078,50 @@ test("removing a script monitor deletes its pr-watch state file safely", async (
 		});
 		expect(registry.remove(otherScript.monitorId)).toBe(true);
 		expect(existsSync(foreign)).toBe(true);
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("removing a pr-watch monitor keeps a state file it does not own", async () => {
+	const { home, database } = await openTestStore();
+	try {
+		const registry = new MonitorRegistry(database);
+		const watchDir = join(home, "pr-watch");
+		mkdirSync(watchDir, { recursive: true });
+		const state = join(watchDir, "watch.json");
+		const own = JSON.stringify({ repo: "o/r", pr: 7 });
+		const watch = (args: string[]) =>
+			registry.add({
+				name: "watch",
+				trigger: { kind: "script", command: ["/opt/scripts/pr-watch.py", ...args], intervalMs: 60_000 },
+				eventTypes: ["pr.changed"],
+				reportTo: target,
+				publication: { kind: "none" },
+			}).monitorId;
+		const args = ["--repo", "o/r", "--pr", "7", "--state", state];
+		for (const [content, command] of [
+			[JSON.stringify({ repo: "o/other", pr: 7 }), args],
+			[JSON.stringify({ repo: "o/r", pr: 8 }), args],
+			["{}", args],
+			["null", args],
+			['{"repo": "o/r", "pr"', args],
+			[own, ["--state", state]],
+			[own, [...args, "--pr", "8"]],
+		] as const) {
+			writeFileSync(state, content);
+			expect(registry.remove(watch([...command]))).toBe(true);
+			expect(readFileSync(state, "utf8")).toBe(content);
+		}
+		// A file another monitor still names stays until the last one goes, however the path is spelled.
+		writeFileSync(state, own);
+		const first = watch(args);
+		const second = watch(["--repo=o/r", "--pr=7", `--state=${watchDir}/./watch.json`]);
+		expect(registry.remove(first)).toBe(true);
+		expect(existsSync(state)).toBe(true);
+		expect(registry.remove(second)).toBe(true);
+		expect(existsSync(state)).toBe(false);
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
