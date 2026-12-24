@@ -29,7 +29,8 @@
 #   --bin DIR      installed binaries (production /home/cheongnet/gajaeway/bin)
 #   --state DIR    GAJAEWAY_HOME with gateway.db, gateway.sock and gjc/
 #                  (production /home/cheongnet/gajaeway/state)
-#   --gjc DIR      staged patched gjc prefix for the release pin; the live one
+#   --gjc DIR      patched gjc prefix for the release pin; it is copied, never
+#                  moved, and needs its size free beside --bin; the live one
 #                  moves to backups/swap-<stamp>/gjc/<pin>
 #   --test         Promy's co-located home, gajaeway-test-broker and
 #                  gajaeway-test-gateway, gateway installed as gajaeway-gateway.new;
@@ -413,19 +414,24 @@ if [[ -n $GJC ]]; then
 	[[ $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || refuse "release-pin-invalid $PIN"
 	GJC=$(realpath -m -- "$GJC")
 	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
-	# The swap moves this folder away, so it may not be one that a gateway home runs.
-	[[ ! -e ${GJC%/*/*}/gateway.db ]] || refuse "gjc-installed-prefix $GJC"
+	# The source may be a folder that some gateway runs: only this copy moves.
+	cp -a -- "$GJC" "$STAGE/gjc" || refuse "gjc-copy $GJC"
+	GJC=$STAGE/gjc
+	path=$(find "$GJC" -type l -lname '/*' -print -quit) || refuse "gjc-copy $GJC"
+	[[ -z $path ]] || refuse "gjc-absolute-link ${path#"$GJC/"} would run files outside the copy"
 	verify_gjc_stage
 	# Only the shapes this swap knows how to move: a directory or nothing at the
 	# pin, and a symlink with a recordable target (or nothing) at current.
 	[[ -d $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN || ! -e $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN ]] ||
 		refuse "gjc-not-directory $STATE/gjc/$PIN"
+	# Across filesystems mv copies and then deletes, so a cut would leave half prefixes.
 	if [[ -d $STATE/gjc/$PIN ]]; then
 		HAD_GJC=1
-		# Across filesystems mv copies and then deletes, so a cut would leave two half prefixes.
-		[[ $(stat -c %d "$STATE/gjc/$PIN") == "$(stat -c %d "$STATE/backups" 2>/dev/null || stat -c %d "$STATE")" ]] ||
+		[[ $(stat -c %d "$STATE/gjc/$PIN") == "$(stat -Lc %d "$STATE/backups" 2>/dev/null || stat -c %d "$STATE")" ]] ||
 			refuse "gjc-other-filesystem $STATE/gjc/$PIN is not on the filesystem of $STATE/backups"
 	fi
+	[[ $(stat -Lc %d "$BIN") == "$(stat -Lc %d "$STATE/gjc" 2>/dev/null || stat -c %d "$STATE")" ]] ||
+		refuse "gjc-other-filesystem $BIN is not on the filesystem of $STATE/gjc"
 	if [[ -L $STATE/gjc/current ]]; then
 		# Capture the exact target (a trailing x keeps trailing newlines) and allow
 		# only plain names, so it never reads as absence ("-").
