@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -469,6 +469,31 @@ describe("FirstMate immutable decisions and preserving-release persistence", () 
 		expect(f.owner.attemptsForTask("task-a%")).toEqual([]);
 		expect(f.owner.attemptsForTask("missing")).toEqual([]);
 		expect(prepareState(f)).toEqual(before);
+	});
+
+	test("the first prepare runs each git worktree check once inside its write transaction", async () => {
+		const f = await firstmateFixture();
+		const realGit = Bun.which("git")!;
+		const fakes = join(f.directory, "fakes");
+		const calls = join(f.directory, "git-calls");
+		await mkdir(fakes);
+		await writeFile(
+			join(fakes, "git"),
+			`#!/usr/bin/env bash\nprintf '%s\\n' "$*" >>'${calls}'\nexec '${realGit}' "$@"\n`,
+			{ mode: 0o755 },
+		);
+		const path = process.env.PATH;
+		process.env.PATH = `${fakes}:${path}`;
+		try {
+			prepareFirstmate(f);
+		} finally {
+			process.env.PATH = path;
+		}
+		const seen = (await readFile(calls, "utf8")).trim().split("\n");
+		expect(seen.length).toBeGreaterThan(0);
+		expect(seen).toEqual([...new Set(seen)]);
+		expect(f.owner.assignment("a")).toEqual(f.assignment);
+		expect(f.owner.attempt(f.runtime.opRef)?.ordinal).toBe(0);
 	});
 
 	test("completed session coverage includes older corrected ops without rewriting the approved identity", async () => {

@@ -971,7 +971,25 @@ export class FirstmateStore {
 			);
 			ordinal = record.attempts.length - 1;
 		}
-		if (!assigned) this.recordAssignment(tx, assignment);
+		// Inline, not recordAssignment: that repeats assertAssignment and its git subprocesses
+		// while this transaction holds the write lock.
+		if (!assigned) {
+			this.#db
+				.prepare(
+					"INSERT INTO firstmate_assignments (task_id, lane_name, owner_id, message_id, thread_key, worktree_path, git_dir, assignment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+				)
+				.run(
+					tx,
+					assignment.taskId,
+					assignment.name,
+					assignment.ownerId,
+					assignment.messageId,
+					originKey(assignment.thread),
+					assignment.worktree.path,
+					assignment.worktree.gitDir,
+					assignmentJson(assignment),
+				);
+		}
 		const attempt: FirstmateAttempt = {
 			opRef: runtime.opRef,
 			taskId: assignment.taskId,
