@@ -833,11 +833,11 @@ async function paneGateway(
 				text: "Status?",
 				engagement: { mentioned: false, group: true, authorId: "owner" },
 			}),
-		/** A turn in FirstMate's own thread, which binds its session. */
-		firstmateSession: async (messageId: string, text = "Status?"): Promise<string> => {
-			const key = originKey(assignment.thread);
+		/** A turn in FirstMate's own thread, or in another one, which binds its session. */
+		firstmateSession: async (messageId: string, text = "Status?", origin = assignment.thread): Promise<string> => {
+			const key = originKey(origin);
 			await client!.request("chat.send", {
-				origin: assignment.thread,
+				origin,
 				messageId,
 				text,
 				engagement: { mentioned: true, group: true, authorId: "owner" },
@@ -1133,9 +1133,18 @@ test("FirstMate verbs act for the authenticated session, whatever caller the req
 		).rejects.toThrow("no longer bound");
 		expect(g.db.work.firstmate.abandoned("pane")).toBe(false);
 		await g.firstmateSession("rebind-firstmate");
-		expect(await g.as<unknown>(firstmate, "work.retire", release(approved.approval.approvalId))).toMatchObject({
-			retired: true,
+		const released = await g.as<unknown>(firstmate, "work.retire", release(approved.approval.approvalId));
+		expect(released).toMatchObject({ retired: true });
+		// The completed release replays for its owner and for a local caller, and for no other session.
+		const other = { ...g.assignment.thread, conversationId: "other-thread" };
+		await g.firstmateSession("bind-other", "Status?", other);
+		expect(await g.as<unknown>(originKey(other), "work.retire", release(approved.approval.approvalId))).toEqual({
+			retired: false,
+			held: true,
+			reason: "release_caller_not_firstmate",
 		});
+		expect(await g.as<unknown>(firstmate, "work.retire", release(approved.approval.approvalId))).toEqual(released);
+		expect(await g.request<unknown>("work.retire", release(approved.approval.approvalId))).toEqual(released);
 	} finally {
 		await g.cleanup();
 	}
