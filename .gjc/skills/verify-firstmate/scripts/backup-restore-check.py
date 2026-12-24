@@ -8,11 +8,11 @@ the file into a temporary directory under /tmp (never a raw copy), refuses a
 backup that resolves inside the production home, a default backup that resolves
 outside the test home's backups, and an --out outside verify-scratch, checks
 it is self-contained (no nonempty -wal),
-runs PRAGMA integrity_check and reads its schema version. Then seeds a scratch
+runs PRAGMA integrity_check and reads its upstream and fork schema versions. Then seeds a scratch
 home with a different gateway.db, restores the backup into that scratch home
 with the installed test gateway (`gajaeway-gateway.new restore`), and asserts
 restore exit 0 with restore_ok and restore_post_check, the restored database is
-byte-identical to the backup, integrity_check is ok, the schema version matches,
+byte-identical to the backup, integrity_check is ok, both schema versions match,
 and the replaced scratch database is preserved under backups/pre-restore-*.
 No service is touched and the test home is not written. Exit 0 checks pass,
 1 failed, 2 guard/setup refusal, 64 usage.
@@ -78,14 +78,19 @@ def sha256(path):
 
 
 def inspect_sqlite(path):
+    """Integrity detail, `schema=N fork=N` as the gateway reports it, and the read error if any."""
     db = None
     try:
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
         db.execute("PRAGMA busy_timeout = 5000")
         rows = db.execute("PRAGMA integrity_check").fetchall()
         detail = "; ".join(str(row[0]) for row in rows)
-        version = db.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
-        return detail, int(version), None
+        # Fork migrations are recorded at 1000 and above, upstream's below.
+        schema, fork = db.execute(
+            "SELECT COALESCE(MAX(CASE WHEN version < 1000 THEN version END), 0),"
+            " COALESCE(MAX(CASE WHEN version >= 1000 THEN version END), 0) FROM schema_migrations"
+        ).fetchone()
+        return detail, f"schema={schema} fork={fork}", None
     except Exception as exc:  # noqa: BLE001
         return None, None, str(exc)
     finally:
@@ -171,8 +176,8 @@ def main(argv):
 
         detail, version, error = inspect_sqlite(copy)
         if detail == "ok":
-            pass_(f"PRAGMA integrity_check: ok")
-            pass_(f"schema_migrations max version={version}")
+            pass_("PRAGMA integrity_check: ok")
+            pass_(f"schema_migrations {version}")
         else:
             fail(f"PRAGMA integrity_check failed: detail={detail} error={error}")
             version = None
@@ -225,15 +230,10 @@ def main(argv):
         else:
             fail("restore did not report restore_ok")
         post_line = next((line for line in lines if line.startswith("restore_post_check ")), None)
-        post_fields = dict(part.split("=", 1) for part in post_line.split()[1:] if "=" in part) if post_line else {}
-        schema_ok = post_line is not None and (
-            (version is not None and post_fields.get("fork") == str(version))
-            or (version is not None and post_fields.get("schema") == str(version) and post_fields.get("fork") == "0")
-        )
-        if schema_ok:
+        if version and post_line and f"{post_line} ".startswith(f"restore_post_check {version} "):
             pass_(f"restore reported {post_line}")
         else:
-            fail(f"restore did not report restore_post_check schema=<schemaVersion> fork={version}")
+            fail(f"restore reported {post_line}, expected restore_post_check {version}")
 
         restored = home / "gateway.db"
         if restored.is_file():
@@ -247,10 +247,10 @@ def main(argv):
                 pass_("restored gateway.db integrity_check: ok")
             else:
                 fail(f"restored gateway.db integrity_check failed: detail={detail_r} error={error_r}")
-            if version_r == version:
-                pass_(f"restored gateway.db schema version={version_r}")
+            if version and version_r == version:
+                pass_(f"restored gateway.db {version_r}")
             else:
-                fail(f"restored schema version={version_r}, backup version={version}")
+                fail(f"restored gateway.db {version_r}, backup {version}")
         else:
             fail(f"restored database missing: {restored}")
 
