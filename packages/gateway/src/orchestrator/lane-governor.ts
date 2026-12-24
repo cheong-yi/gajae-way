@@ -2906,7 +2906,8 @@ async function removeGjcRuntimeState(root: CheckoutRoot, reportedPath = root.wor
 
 type CheckoutReadout =
 	| { readonly ok: false; readonly reason: string }
-	| { readonly ok: true; readonly changes: string[] };
+	/** `gone`: the root is absent, or git cannot inspect it and it was proven to hold no task work. */
+	| { readonly ok: true; readonly changes: string[]; readonly gone?: true };
 
 async function readCheckoutNode(node: CheckoutTreeNode): Promise<CheckoutReadout> {
 	let root: string;
@@ -2914,7 +2915,7 @@ async function readCheckoutNode(node: CheckoutTreeNode): Promise<CheckoutReadout
 		root = realpathSync(node.root.workTree);
 	} catch (error) {
 		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-		if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, changes: [] };
+		if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, changes: [], gone: true };
 		return { ok: false, reason: diagnostic(error) };
 	}
 	let uninspectable: string | undefined;
@@ -2929,7 +2930,7 @@ async function readCheckoutNode(node: CheckoutTreeNode): Promise<CheckoutReadout
 	}
 	if (uninspectable !== undefined) {
 		const leftovers = workEntries(root);
-		if (leftovers === 0) return { ok: true, changes: [] };
+		if (leftovers === 0) return { ok: true, changes: [], gone: true };
 		const contents =
 			leftovers === undefined
 				? "its contents cannot be listed"
@@ -2964,31 +2965,12 @@ async function readCheckoutNode(node: CheckoutTreeNode): Promise<CheckoutReadout
 	return { ok: true, changes };
 }
 
-async function checkoutRootInspectable(root: CheckoutRoot): Promise<boolean> {
-	let resolved: string;
-	try {
-		resolved = realpathSync(root.workTree);
-	} catch {
-		return false;
-	}
-	const probe = await runCheckoutGit(root, ["rev-parse", "--show-toplevel"]).catch(() => undefined);
-	if (probe === undefined || probe.exitCode !== 0) return false;
-	try {
-		return realpathSync(stripGitNewline(probe.stdout)) === resolved;
-	} catch {
-		return false;
-	}
-}
-
 async function inspectCheckoutChanges(root: CheckoutRoot): Promise<CheckoutReadout> {
 	const top = await readCheckoutNode({ root });
-	if (!top.ok) return top;
+	if (!top.ok || top.gone) return top;
+	// The top-level status ignores submodules, so it proves nothing without the whole tree.
 	const tree = await collectCheckoutTree(root);
-	if (!tree.ok) {
-		// A destroyed repository leaves a directory git cannot inspect. readCheckoutNode already
-		// proved it holds no task work; only a valid root's submodule failure is a refusal.
-		return (await checkoutRootInspectable(root)) ? tree : top;
-	}
+	if (!tree.ok) return tree;
 	const changes: string[] = [];
 	for (const [index, node] of tree.nodes.entries()) {
 		const readout = index === 0 ? top : await readCheckoutNode(node);
