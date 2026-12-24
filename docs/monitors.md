@@ -81,14 +81,14 @@ The scheduler evaluates absolute UTC minute slots against local wall-clock field
 { "kind": "script", "command": ["/absolute/path/to/check"], "intervalMs": 60000 }
 ```
 
-A script that prints nothing, or only whitespace, does not submit an event. Print a line only when the watched signal changed. A script that prints on every tick still authors every tick. A run that exits with another code than 0 or 79, runs longer than 30 seconds or prints more than 65536 characters submits one failure line instead of its output. The same failure is not submitted again until a run succeeds. Exit code 79 is a success that ends the watch: the gateway admits the output, if any, as the last event and disables the monitor. `scripts/pr-watch.py` is a working example for one pull request:
+A script that prints nothing, or only whitespace, does not submit an event. Print a line only when the watched signal changed. A script that prints on every tick still authors every tick. A run that exits with another code than 0 or 79, runs longer than 30 seconds or prints more than 65536 characters submits one failure line instead of its output (a `continuousCoverage` monitor submits nothing). The same failure is not submitted again until a run succeeds. Exit code 79 is a success that ends the watch: the gateway admits the output, if any, as the last event and disables the monitor. `scripts/pr-watch.py` is a working example for one pull request:
 
 ```json
 {
   "name": "pr-966-watch",
   "trigger": {
     "kind": "script",
-    "command": ["/srv/automations/gajaeway/scripts/pr-watch.py", "--repo", "Yeachan-Heo/gajae-way", "--pr", "966", "--state", "/srv/automations/gajaeway/pr-966.json"],
+    "command": ["/srv/automations/gajaeway/scripts/pr-watch.py", "--repo", "Yeachan-Heo/gajae-way", "--pr", "966", "--state", "/srv/automations/gajaeway/pr-watch/pr-966.json"],
     "intervalMs": 600000
   },
   "eventTypes": ["pr.changed"],
@@ -97,11 +97,12 @@ A script that prints nothing, or only whitespace, does not submit an event. Prin
     "origin": { "platform": "discord", "kind": "channel", "conversationId": "1511208447939706972" },
     "mentionUserIds": ["1557246454714736723"]
   },
+  "reportTo": null,
   "enabled": true
 }
 ```
 
-The script prints on the first run, a new change request, a new inline review comment, a check or commit status that newly failed or failed again on a new head, and the close or merge. A head change alone, a dismissal, an approval or an issue comment only updates the state file. The printed output becomes one event, and the persona authors and delivers the note. The mention comes from `channelTarget.mentionUserIds`, not from the script. Every note pings the review bot only: `1557246454714736723`, the id the old `--mention` flag took. Write the instruction so the persona writes its own sentence: a note that only restates the instruction or quotes the watcher line is suppressed as `contract_unmet`, because the echo guard cannot tell a faithful copy from a restatement. The watch has no age limit. It ends when the PR merges or closes, when the owner says to give up, or when someone takes the PR over. On the merge or close the script prints one final line and exits with code 79, so the gateway disables the monitor even when nobody answers the note. The disabled monitor and its state file stay until the monitor is removed. Removal deletes the state file when it is inside a `pr-watch` directory, was saved for the same repository and PR, and is not named by another monitor. The monitor's `instruction` tells the persona to remove the monitor when it posts that final line, and to remove it when the owner says give up or someone takes the PR over. A quiet tick does not call a model.
+The script prints on the first run, a new change request, a new inline review comment, a check or commit status that newly failed or failed again on a new head, and the close or merge. A head change alone, a dismissal, an approval or an issue comment only updates the state file. The printed output becomes one event, and the persona authors and delivers the note. `"reportTo": null` keeps the note one-way: without it the channel's own persona also receives the note and may answer it. The mention comes from `channelTarget.mentionUserIds`, not from the script. Every note pings the review bot only: `1557246454714736723`, the id the old `--mention` flag took. Write the instruction so the persona writes its own sentence: a note that only restates the instruction or quotes the watcher line is suppressed as `contract_unmet`, because the echo guard cannot tell a faithful copy from a restatement. The watch has no age limit. It ends when the PR merges or closes, when the owner says to give up, or when someone takes the PR over. On the merge or close the script prints one final line and exits with code 79, so the gateway disables the monitor even when nobody answers the note. The disabled monitor and its state file stay until the monitor is removed. Removal deletes the state file when it is inside a `pr-watch` directory, was saved for the same repository and PR, and is not named by another monitor. The monitor's `instruction` tells the persona to remove the monitor when it posts that final line, and to remove it when the owner says give up or someone takes the PR over. A quiet tick does not call a model.
 
 Cron slots use the trigger's configured IANA timezone and are claimed exactly once in `monitor_slots` together with their event; `firedAt` is the exact scheduled slot time. On startup and after a suspended tick, the gateway replays every due slot since that monitor's durable cursor (newest claimed or policy-skipped slot, never earlier than creation), not just the last hour and not as one coalesced event. `monitorCatchUp` limits replay to the newest `maxSlots` within `maxAgeMs`; older or over-limit slots are durably counted and logged as `monitor_slots_skipped`, and `gajaeway monitors inspect <id>` reports them under `catchUp`. See [deployment](deployment.md) for bounds and defaults.
 
