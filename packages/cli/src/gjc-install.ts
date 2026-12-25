@@ -14,8 +14,8 @@ import {
 	symlink,
 	writeFile,
 } from "node:fs/promises";
-import { dirname, join, sep } from "node:path";
-import { homeLayout } from "@gajae-gateway/home";
+import { basename, dirname, join, sep } from "node:path";
+import { homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
 import laneSwitchPatch0233 from "./patches/gajae-code/0.23.3-lane-switch.patch" with { type: "text" };
 import noSoulPatch0233 from "./patches/gajae-code/0.23.3-no-soul.patch" with { type: "text" };
@@ -167,8 +167,22 @@ async function currentVersion(prefix: string, current: string): Promise<string |
 	}
 }
 
-async function pruneVersions(prefix: string, keep: readonly string[]): Promise<void> {
-	const retained = new Set(keep);
+/**
+ * The one place that deletes installs, reached only from an install. It keeps the install just
+ * asked for, the one `current` reaches and every one a running process may use. The broker and
+ * the gateway resolve `current` once, after taking their lease, so one that started before the
+ * last move of `current` may use any directory. Every other process names its directory, or
+ * `current`, in its command line.
+ */
+async function pruneVersions(home: string, installed: string): Promise<void> {
+	const { gjcPrefix: prefix, gjcCurrent } = homeLayout(home);
+	const moved = (await lstat(gjcCurrent).catch(() => undefined))?.mtimeMs ?? Number.POSITIVE_INFINITY;
+	for (const name of ["broker", "gateway"] as const) {
+		if (!(await leaseHeld(home, name))) continue;
+		if (!(Date.parse((await readLeaseOwner(home, name))?.startedAt ?? "") > moved)) return;
+	}
+	const active = await realpath(gjcCurrent).catch(() => undefined);
+	const retained = new Set(active === undefined ? [installed] : [installed, basename(active)]);
 	const entries = await readdir(prefix, { withFileTypes: true });
 	const versions = entries
 		.filter((entry) => entry.isDirectory() && VERSION_PATTERN.test(entry.name))
@@ -178,8 +192,17 @@ async function pruneVersions(prefix: string, keep: readonly string[]): Promise<v
 		if (retained.size >= 2) break;
 		retained.add(version);
 	}
-	for (const version of versions)
-		if (!retained.has(version)) await rm(join(prefix, version), { recursive: true, force: true });
+	const unused = versions.filter((version) => !retained.has(version));
+	if (unused.length === 0) return;
+	const processes = await defaultRunner(["env", "LC_ALL=C", "ps", "-A", "-ww", "-o", "lstart=,command="], prefix);
+	if (processes.exitCode !== 0) return;
+	const roots = [prefix, await realpath(prefix)];
+	const running = (name: string) =>
+		processes.stdout.split("\n").filter((line) => roots.some((root) => line.includes(`${join(root, name)}/`)));
+	// A process started through `current` uses what it named then. `lstart` is 24 characters, exact to about a second.
+	if (running("current").some((line) => !(Date.parse(line.slice(0, 24)) > moved + 2_000))) return;
+	for (const version of unused)
+		if (running(version).length === 0) await rm(join(prefix, version), { recursive: true, force: true });
 }
 
 function errorMessage(error: unknown): string {
@@ -197,12 +220,13 @@ async function reclaimStaleStaging(prefix: string): Promise<void> {
 }
 
 /**
- * Every directory installed for `version`, the one `current` runs first. An install is
+ * Every real directory installed for `version`, the one `current` runs first. An install is
  * never replaced in place: a second one is published beside it as `<version>+<id>`.
  */
 async function installedDirs(prefix: string, version: string, running: string | undefined): Promise<string[]> {
-	return (await readdir(prefix).catch(() => []))
-		.filter((name) => name === version || name.startsWith(`${version}+`))
+	return (await readdir(prefix, { withFileTypes: true }).catch(() => []))
+		.filter((entry) => entry.isDirectory() && (entry.name === version || entry.name.startsWith(`${version}+`)))
+		.map((entry) => entry.name)
 		.sort((left, right) => Number(right === running) - Number(left === running));
 }
 
@@ -239,7 +263,10 @@ async function ensureInstalled(options: {
 
 	const names = await installedDirs(gjcPrefix, version, await currentVersion(gjcPrefix, gjcCurrent));
 	const installed = await firstVerified(gjcPrefix, names, version, runner);
-	if (installed !== undefined) return installed;
+	if (installed !== undefined) {
+		await pruneVersions(home, installed);
+		return installed;
+	}
 
 	const staging = await mkdtemp(join(gjcPrefix, `.staging-${process.pid}-`));
 	try {
@@ -257,8 +284,10 @@ async function ensureInstalled(options: {
 		await mkdir(binDir, { mode: 0o700 });
 		await symlink("../node_modules/.bin/gjc", join(binDir, "gjc"), "file");
 		await verifyInstall(staging, version, runner);
-		const name = names.includes(version) ? `${version}+${randomUUID().slice(0, 8)}` : version;
+		const taken = await lstat(join(gjcPrefix, version)).catch(() => undefined);
+		const name = taken ? `${version}+${randomUUID().slice(0, 8)}` : version;
 		await rename(staging, join(gjcPrefix, name));
+		await pruneVersions(home, name);
 		return name;
 	} finally {
 		await rm(staging, { recursive: true, force: true });
@@ -279,11 +308,9 @@ export async function installPinnedGjcWithoutFlip(options: {
 	return homeLayout(options.home).gjcExecutable();
 }
 
-/** Point gjc/current at an installed directory with one rename. The directory it leaves is kept. */
+/** Point gjc/current at an installed directory with one rename. Nothing is deleted. */
 export async function pointGjcCurrent(home: string, name: string): Promise<void> {
 	const { gjcPrefix, gjcCurrent } = homeLayout(home);
-	const previous = await currentVersion(gjcPrefix, gjcCurrent);
-	await pruneVersions(gjcPrefix, [name, ...(previous === undefined ? [] : [previous])]);
 	const temporaryLink = join(gjcPrefix, `.current-${randomUUID()}`);
 	try {
 		await symlink(name, temporaryLink, "dir");

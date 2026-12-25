@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
 	access,
+	lutimes,
 	mkdir,
 	mkdtemp,
 	readdir,
@@ -17,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { homeLayout } from "@gajae-gateway/home";
+import { acquireLease, homeLayout } from "@gajae-gateway/home";
 import {
 	flipGjcPin,
 	type GjcInstallRunner,
@@ -735,6 +736,171 @@ test("installPinnedGjc prunes old versions while retaining current and its prede
 		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+/** A process whose command line names the installed copy, as the broker and its workers do. */
+function runFrom(executable: string) {
+	return Bun.spawn(["/bin/sh", "-c", "read _; exit", executable], { stdin: "pipe" });
+}
+
+test("repairs without a restart keep the copy a broker still runs, and remove it once the broker stopped", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	const layout = homeLayout(directory);
+	const repair = async () => {
+		await rm(join(layout.gjcCurrent, ".lane-switch-patch.sha256"));
+		await installPinnedGjc({ home: directory, version: "0.23.3", runner });
+	};
+	await installPinnedGjc({ home: directory, version: "0.23.3", runner });
+	const executable = join(layout.gjcPrefix, "0.23.3", "node_modules", ".bin", "gjc");
+	const broker = runFrom(executable);
+	try {
+		const inode = (await stat(executable)).ino;
+		for (let round = 0; round < 4; round++) {
+			await repair();
+			expect((await stat(executable)).ino).toBe(inode);
+		}
+		// The copies in between, which nothing runs, do not pile up.
+		expect((await readdir(layout.gjcPrefix)).length).toBeLessThanOrEqual(4);
+		broker.kill();
+		await broker.exited;
+		await repair();
+		expect(existsSync(executable)).toBe(false);
+	} finally {
+		broker.kill();
+		await broker.exited;
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+for (const [when, kept] of [
+	["before the last move of current", true],
+	["after it", false],
+] as const) {
+	test(`a process started through current ${when} ${kept ? "keeps" : "does not keep"} the older installs`, async () => {
+		const directory = await home();
+		const { runner } = installRunner();
+		const layout = homeLayout(directory);
+		for (const version of ["0.18.8", "0.19.0"]) await installPinnedGjc({ home: directory, version, runner });
+		// The link's own time is when current last moved.
+		await lutimes(layout.gjcCurrent, new Date(), new Date(Date.now() + (kept ? 60_000 : -60_000)));
+		const daemon = runFrom(layout.gjcExecutable());
+		try {
+			await installPinnedGjc({ home: directory, version: "0.23.3", runner });
+			expect(existsSync(join(layout.gjcPrefix, "0.18.8"))).toBe(kept);
+		} finally {
+			daemon.kill();
+			await daemon.exited;
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+}
+
+for (const name of ["broker", "gateway"] as const) {
+	test(`a ${name} that has not restarted since current moved keeps every install, one that has does not`, async () => {
+		const directory = await home();
+		const { runner } = installRunner();
+		const { gjcPrefix, gjcCurrent } = homeLayout(directory);
+		await installPinnedGjc({ home: directory, version: "0.18.8", runner });
+		await Bun.sleep(5);
+		const lease = await acquireLease(directory, name);
+		try {
+			for (const version of ["0.19.0", "0.20.0", "0.21.0"])
+				await installPinnedGjc({ home: directory, version, runner });
+			expect((await readdir(gjcPrefix)).sort()).toEqual(["0.18.8", "0.19.0", "0.20.0", "0.21.0", "current"]);
+			// The restart that never came happens now: the holder is newer than the last move.
+			await lutimes(gjcCurrent, new Date(0), new Date(0));
+			await installPinnedGjc({ home: directory, version: "0.23.3", runner });
+			expect((await readdir(gjcPrefix)).sort()).toEqual(["0.21.0", "0.23.3", "current"]);
+		} finally {
+			await lease.release();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+}
+
+test("a flip deletes nothing", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const { gjcPrefix } = homeLayout(directory);
+		for (const version of ["0.18.8", "0.19.0", "0.20.0", "0.21.0"]) {
+			await mkdir(join(gjcPrefix, version), { recursive: true });
+			await writeFile(join(gjcPrefix, version, "package.json"), `{"dependencies":{"gajae-code":"${version}"}}`);
+			await mkdir(join(gjcPrefix, version, "bin"));
+			await writeFile(join(gjcPrefix, version, "bin", "gjc"), "gjc shim");
+		}
+		const before = await readdir(gjcPrefix);
+		for (const version of ["0.18.8", "0.21.0", "0.19.0"]) await flipGjcPin({ home: directory, version, runner });
+		expect((await readdir(gjcPrefix)).filter((name) => name !== "current").sort()).toEqual(before.sort());
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+for (const name of ["4.0.0", "4.0.0+0a0b0c0d"]) {
+	test(`${name} as a link to another version is never a candidate, and the next install works beside it`, async () => {
+		const directory = await home();
+		const { runner } = installRunner();
+		try {
+			const layout = homeLayout(directory);
+			for (const version of ["1.0.0", "2.0.0"]) await installPinnedGjc({ home: directory, version, runner });
+			// The linked copy reports the version that the link is named after.
+			await writeFile(join(layout.gjcPrefix, "1.0.0", "package.json"), '{"dependencies":{"gajae-code":"4.0.0"}}');
+			await symlink("1.0.0", join(layout.gjcPrefix, name));
+			await expect(flipGjcPin({ home: directory, version: "4.0.0", runner })).rejects.toThrow("not installed");
+			expect(await readlink(layout.gjcCurrent)).toBe("2.0.0");
+
+			await installPinnedGjc({ home: directory, version: "4.0.0", runner });
+			expect(await readFile(layout.gjcExecutable(), "utf8")).toBe("gjc shim");
+			expect(await readlink(layout.gjcCurrent)).not.toBe(name);
+			expect(await readlink(join(layout.gjcPrefix, name))).toBe("1.0.0");
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+}
+
+test("an install keeps the directory that current reaches through a linked version name", async () => {
+	const directory = await home();
+	const { runner } = installRunner();
+	try {
+		const layout = homeLayout(directory);
+		await installPinnedGjc({ home: directory, version: "1.0.0", runner });
+		await symlink("1.0.0", join(layout.gjcPrefix, "9.0.0"));
+		await rm(layout.gjcCurrent);
+		await symlink("9.0.0", layout.gjcCurrent);
+		for (const version of ["2.0.0", "3.0.0", "4.0.0"])
+			await installPinnedGjcWithoutFlip({ home: directory, version, runner });
+		expect(await readFile(layout.gjcExecutable(), "utf8")).toBe("gjc shim");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+for (const listing of ["readable", "unreadable"]) {
+	test(`an install with ${listing === "readable" ? "a readable process list removes the unused copy" : "an unreadable process list removes nothing"}`, async () => {
+		const directory = await home();
+		const { runner } = installRunner();
+		try {
+			const { gjcPrefix } = homeLayout(directory);
+			for (const version of ["0.18.8", "0.19.0"]) await installPinnedGjc({ home: directory, version, runner });
+			await mkdir(join(gjcPrefix, "0.17.0"));
+			const fakes = join(directory, "fakes");
+			await mkdir(fakes);
+			if (listing === "unreadable") await writeFile(join(fakes, "ps"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+			const script = `import { installPinnedGjcWithoutFlip } from ${JSON.stringify(join(import.meta.dir, "../src/gjc-install.ts"))};
+await installPinnedGjcWithoutFlip({ home: ${JSON.stringify(directory)}, version: "0.19.0", runner: async () => ({ exitCode: 0, stdout: "gjc/0.19.0", stderr: "" }) });`;
+			const child = Bun.spawn([process.execPath, "-e", script], {
+				env: { ...process.env, PATH: `${fakes}:${process.env.PATH}` },
+				stderr: "pipe",
+			});
+			expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
+			expect(existsSync(join(gjcPrefix, "0.17.0"))).toBe(listing === "unreadable");
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+}
 
 test("the gateway's GJC pin carries the install patches, and installing the pin applies them", async () => {
 	// A renewal that takes upstream's newer pin without porting the patch fails here.
