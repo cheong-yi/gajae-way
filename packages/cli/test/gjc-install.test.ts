@@ -18,8 +18,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { acquireLease, describeGjcCopy, GJC_INSTALL_RECORD, homeLayout } from "@gajae-gateway/home";
+import { acquireLease, homeLayout } from "@gajae-gateway/home";
 import {
+	describeGjcCopy,
 	flipGjcPin,
 	type GjcInstallRunner,
 	installPinnedGjc,
@@ -81,7 +82,8 @@ test("installPinnedGjc installs in a versioned prefix, verifies it, and flips cu
 		expect(commands[1]?.[1]).toBe("--version");
 		expect(commands.every((command) => command[0] !== "patch")).toBe(true);
 		expect(await readdir(layout.gjcPrefix)).toContain("0.18.8");
-		expect(describeGjcCopy(directory)).toContain("official version 0.18.8 without patches, in the normal folder");
+		// This build has no patches for that version, so it cannot confirm the copy.
+		expect(describeGjcCopy(directory)).toContain("names gjc/0.18.8: unknown.");
 		expect((await readdir(layout.gjcPrefix)).some((entry) => entry.startsWith(".staging-"))).toBe(false);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -143,13 +145,9 @@ test("installPinnedGjc applies the 0.23.3 patches after bun install and before v
 		expect(installedPolicy).not.toContain("__GAJAEWAY_RUNTIME_ADAPTERS__");
 		const receipt = await readFile(join(layout.gjcPrefix, "0.23.3", ".lane-switch-patch.sha256"), "utf8");
 		expect(receipt).toBe(await combinedDigest());
-		expect(JSON.parse(await readFile(join(layout.gjcPrefix, "0.23.3", GJC_INSTALL_RECORD), "utf8"))).toEqual({
-			folder: "0.23.3",
-			version: "0.23.3",
-			patches: ["await-hold", "lane-switch", "no-soul"],
-			digest: receipt,
-			repaired: false,
-		});
+		expect(describeGjcCopy(directory)).toBe(
+			`gjc/current in ${directory} names the normal folder gjc/0.23.3: official version 0.23.3 with our patches await-hold, lane-switch, no-soul (set ${receipt.slice(0, 8)}).`,
+		);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -510,7 +508,9 @@ test("an existing pin with a stale receipt is not reused", async () => {
 		]);
 		expect(await readlink(layout.gjcCurrent)).toMatch(/^0\.23\.3\+[0-9a-f]{8}$/);
 		expect(await readFile(join(layout.gjcCurrent, ".lane-switch-patch.sha256"), "utf8")).toBe(await combinedDigest());
-		expect(describeGjcCopy(directory)).toContain(`in the repaired folder gjc/${await readlink(layout.gjcCurrent)}.`);
+		expect(describeGjcCopy(directory)).toContain(
+			`names the repaired folder gjc/${await readlink(layout.gjcCurrent)}: official version 0.23.3 `,
+		);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

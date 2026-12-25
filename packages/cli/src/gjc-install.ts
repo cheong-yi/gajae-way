@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
 import {
 	access,
 	chmod,
@@ -15,7 +16,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
-import { GJC_INSTALL_RECORD, type GjcInstallRecord, homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
+import { homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
 import awaitHoldPatch0233 from "./patches/gajae-code/0.23.3-await-hold.patch" with { type: "text" };
 import laneSwitchPatch0233 from "./patches/gajae-code/0.23.3-lane-switch.patch" with { type: "text" };
@@ -67,6 +68,34 @@ function laneSwitchDigest(version: string): string | undefined {
 	const hash = createHash("sha256");
 	for (const patch of patches) hash.update(`${patch.text}\0`);
 	return hash.update(LANE_POLICY_SOURCE).digest("hex");
+}
+
+/**
+ * One line for the owner on the folder that `gjc/current` names, read from the folder's name
+ * and its patch receipt. A receipt that is not this build's reads as unknown, never official.
+ * The running broker may still use the folder that `current` named when it started.
+ */
+export function describeGjcCopy(home: string): string {
+	const { gjcPrefix, gjcCurrent } = homeLayout(home);
+	let dir: string;
+	try {
+		dir = realpathSync(gjcCurrent);
+	} catch {
+		return `gjc/current in ${home} names no folder: unknown.`;
+	}
+	const folder = basename(dir);
+	const [, version = "", id] = /^(\d+\.\d+\.\d+)(\+[0-9a-f]{8})?$/.exec(folder) ?? [];
+	const digest = laneSwitchDigest(version);
+	let receipt: string | undefined;
+	try {
+		if (dir === join(realpathSync(gjcPrefix), folder)) receipt = readFileSync(join(dir, LANE_SWITCH_RECEIPT), "utf8");
+	} catch {
+		// A folder without a receipt is reported as unknown below.
+	}
+	if (digest === undefined || receipt !== digest)
+		return `gjc/current in ${home} names gjc/${folder}: unknown. Its name and patch receipt do not match this build, so its version and patches are not confirmed.`;
+	const patches = installPatches(version)?.map((patch) => patch.name);
+	return `gjc/current in ${home} names the ${id === undefined ? "normal" : "repaired"} folder gjc/${folder}: official version ${version} with our patches ${patches?.join(", ")} (set ${digest.slice(0, 8)}).`;
 }
 
 async function defaultRunner(command: readonly string[], cwd: string): Promise<GjcInstallRunResult> {
@@ -290,14 +319,6 @@ async function ensureInstalled(options: {
 		await verifyInstall(staging, version, runner);
 		const taken = await lstat(join(gjcPrefix, version)).catch(() => undefined);
 		const name = taken ? `${version}+${randomUUID().slice(0, 8)}` : version;
-		const record: GjcInstallRecord = {
-			folder: name,
-			version,
-			patches: (installPatches(version) ?? []).map((patch) => patch.name),
-			digest: laneSwitchDigest(version) ?? null,
-			repaired: taken !== undefined,
-		};
-		await writeFile(join(staging, GJC_INSTALL_RECORD), `${JSON.stringify(record)}\n`, { mode: 0o600 });
 		await rename(staging, join(gjcPrefix, name));
 		await pruneVersions(home, name);
 		return name;
