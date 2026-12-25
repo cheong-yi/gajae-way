@@ -4259,7 +4259,7 @@ for (const code of ["output_pending", "transport_error"] as const) {
 	});
 }
 
-test("FirstMate attempt that gjc stopped at its deadline settles after the ordinary reads", async () => {
+test("FirstMate attempt that gjc stopped at its deadline settles after the ordinary reads and admits no correction", async () => {
 	let clock = Date.now();
 	const f = await firstmateFixture({ now: () => clock });
 	const start = await startWorker(f);
@@ -4290,6 +4290,11 @@ test("FirstMate attempt that gjc stopped at its deadline settles after the ordin
 		output: { disposition: "unavailable", reads: 3 },
 	});
 	expect(f.job().attempts.at(-1)?.endedAt).toBeDefined();
+	// The helpers that gjc stopped may still be unwinding, so no correction may follow this attempt.
+	await expect(f.manager.startFirstmateCorrection(correctionInput(f, start.opRef))).rejects.toMatchObject({
+		detail: { reason: "correction_predecessor_not_settled" },
+	});
+	expect(f.port.sends).toHaveLength(1);
 });
 
 test("FirstMate force retirement with a never-settled receipt settles its output as unavailable", async () => {
