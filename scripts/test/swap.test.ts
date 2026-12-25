@@ -290,6 +290,13 @@ function swap(h: Home, args: string[]) {
 	);
 }
 
+/** Points gjc/current at a folder `name` that holds this release's patched copy. */
+function installPatchedCurrent(h: Home, name = "0.23.3+0a0b0c0d"): void {
+	Bun.spawnSync(["cp", "-a", h.stage, join(h.state, "gjc", name)]);
+	rmSync(join(h.state, "gjc", "current"));
+	symlinkSync(name, join(h.state, "gjc", "current"));
+}
+
 function output(result: ReturnType<typeof swap>): string {
 	return `${result.stdout.toString()}${result.stderr.toString()}`;
 }
@@ -315,18 +322,8 @@ function seenEnvs(h: Home): string[] {
 describe("swap.sh", () => {
 	test("clean swap with separate bin and state dirs installs the release and keeps the old files", () => {
 		const h = makeHome();
-		// The stage was installed as a repaired copy elsewhere. The swap records what it installs here.
-		writeFileSync(join(h.stage, ".gajaeway-install.json"), '{"folder":"0.23.3+0a0b0c0d","repaired":true}\n');
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(0);
-		expect(JSON.parse(readFileSync(join(h.state, "gjc", "0.23.3", ".gajaeway-install.json"), "utf8"))).toEqual({
-			folder: "0.23.3",
-			version: "0.23.3",
-			patches: ["await-hold", "lane-switch", "no-soul"],
-			digest: laneSwitchReceipt(),
-			repaired: false,
-		});
-		expect(readFileSync(join(h.stage, ".gajaeway-install.json"), "utf8")).toContain("0a0b0c0d");
 		const text = output(result);
 		expect(text).toContain("RESULT OK");
 		expect(text).toContain('"forkSchemaVersion":1006');
@@ -368,6 +365,7 @@ describe("swap.sh", () => {
 
 	test("a binary-only failed health check rolls back and exits 1", () => {
 		const h = makeHome({ releaseReady: "false" });
+		installPatchedCurrent(h);
 		const result = swap(h, []);
 		expect(result.exitCode).toBe(1);
 		expect(output(result)).toContain("RESULT ROLLED_BACK");
@@ -406,6 +404,41 @@ describe("swap.sh", () => {
 		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
 		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
 		expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("old-gjc\n");
+	});
+
+	test("without --gjc an installed gjc copy that this release did not patch is refused before any stop", () => {
+		for (const [reason, spoil] of [
+			["gjc-receipt-mismatch 0.23.3", (dir: string) => rmSync(join(dir, ".lane-switch-patch.sha256"))],
+			[
+				"gjc-receipt-mismatch 0.23.3",
+				(dir: string) => writeFileSync(join(dir, ".lane-switch-patch.sha256"), "stale-receipt\n"),
+			],
+			[
+				"gjc-version-mismatch expect=0.23.3 got=0.21.1",
+				(dir: string) => writeFileSync(join(dir, "bin", "gjc"), "#!/usr/bin/env bash\nprintf 'gjc/0.21.1\\n'\n"),
+			],
+		] as const) {
+			const h = makeHome();
+			installPatchedCurrent(h);
+			spoil(join(h.state, "gjc", "current"));
+			const result = swap(h, []);
+			expect(result.exitCode).toBe(2);
+			expect(output(result)).toContain(`RESULT REFUSED reason=${reason}`);
+			expect(output(result)).toContain("pass --gjc");
+			expect(readFileSync(h.units, "utf8")).toContain("gajaeway-broker active");
+			expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+			expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		}
+	});
+
+	test("without --gjc a copy that this release patched stays, and the binaries are swapped", () => {
+		const h = makeHome();
+		installPatchedCurrent(h);
+		const result = swap(h, []);
+		expect(output(result)).toContain("RESULT OK");
+		expect(result.exitCode).toBe(0);
+		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.23.3+0a0b0c0d");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("new-admin\n");
 	});
 
 	test("stale staging leftovers from an interrupted swap are reclaimed and a success leaves none", () => {
@@ -495,6 +528,7 @@ describe("swap.sh", () => {
 
 	test("a binary-only rollback failure never tells the operator to remove the gjc pin", () => {
 		const h = makeHome({ releaseReady: "false", sticky: true });
+		installPatchedCurrent(h);
 		const result = swap(h, []);
 		expect(result.exitCode).toBe(3);
 		const text = output(result);
@@ -932,6 +966,7 @@ describe("swap.sh", () => {
 	test("--test swaps Promy's home, also when --state and --bin name that same home", () => {
 		for (const order of ["alone", "before", "after"]) {
 			const { h, run } = testModeHome();
+			installPatchedCurrent(h);
 			const same = ["--state", h.state, "--bin", h.bin];
 			const result = run(
 				order === "alone" ? ["--test"] : order === "before" ? [...same, "--test"] : ["--test", ...same],
@@ -1110,6 +1145,7 @@ describe("swap.sh", () => {
 
 	test("a rollback that cannot stop a unit fails loudly with the manual steps", () => {
 		const h = makeHome({ releaseReady: "false", sticky: true });
+		installPatchedCurrent(h);
 		const result = swap(h, []);
 		expect(result.exitCode).toBe(3);
 		const text = output(result);
@@ -1126,6 +1162,7 @@ describe("swap.sh", () => {
 		writeFileSync(join(h.state, "gjc", "0.23.3"), "untouched file\n");
 		rmSync(join(h.state, "gjc", "current"));
 		symlinkSync("-", join(h.state, "gjc", "current"));
+		installPatchedCurrent(h, "-");
 		const result = swap(h, []);
 		expect(result.exitCode).toBe(3);
 		const text = output(result);

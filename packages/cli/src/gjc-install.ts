@@ -333,8 +333,8 @@ export async function pointGjcCurrent(home: string, name: string): Promise<void>
 }
 
 /**
- * Point gjc/current at a verified install of `version`. When the only install is the one
- * already running it stays, verified or not. Returns true when `current` moved.
+ * Point gjc/current at a verified install of `version`, and throw when none verifies.
+ * Returns true when `current` moved.
  */
 export async function flipGjcPin(options: {
 	readonly home: string;
@@ -348,9 +348,11 @@ export async function flipGjcPin(options: {
 	const names = await installedDirs(gjcPrefix, version, running);
 	if (names.length === 0)
 		throw new Error(`pinned gjc version ${version} is not installed (current: ${running ?? "unknown"})`);
-	const verified = await firstVerified(gjcPrefix, names, version, options.runner ?? defaultRunner);
-	const target = verified ?? (names.length === 1 && names[0] === running ? running : undefined);
-	if (target === undefined) throw new Error(`no install of gjc ${version} verifies: ${names.join(", ")}`);
+	const target = await firstVerified(gjcPrefix, names, version, options.runner ?? defaultRunner);
+	if (target === undefined)
+		throw new Error(
+			`no install of gjc ${version} verifies: ${names.join(", ")}; run \`gajaeway update --force\` to install one`,
+		);
 	if (target === running) return false;
 	await pointGjcCurrent(home, target);
 	return true;

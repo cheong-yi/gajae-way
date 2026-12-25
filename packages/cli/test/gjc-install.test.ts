@@ -638,7 +638,7 @@ test("an install repairs a home whose current names a missing directory", async 
 	}
 });
 
-test("a failed replacement of the active pin leaves it running and stages nothing for the flip", async () => {
+test("a failed replacement of the active pin leaves it running, and the flip refuses it", async () => {
 	const directory = await home();
 	const { runner } = installRunner();
 	try {
@@ -647,7 +647,10 @@ test("a failed replacement of the active pin leaves it running and stages nothin
 		await expect(installPinnedGjcWithoutFlip({ home: directory, version: "0.23.3", runner: failing })).rejects.toThrow(
 			"registry unavailable",
 		);
-		await flipGjcPin({ home: directory, version: "0.23.3", runner });
+		// The only install is the one already running, and it does not verify.
+		await expect(flipGjcPin({ home: directory, version: "0.23.3", runner })).rejects.toThrow(
+			"no install of gjc 0.23.3 verifies: 0.23.3",
+		);
 		expect(await running()).toBe("old gjc");
 		expect((await readdir(layout.gjcPrefix)).sort()).toEqual(["0.23.3", "current"]);
 	} finally {
