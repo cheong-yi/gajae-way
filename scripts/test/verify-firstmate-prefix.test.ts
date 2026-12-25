@@ -195,6 +195,7 @@ function freshReplyHome(kind: string, folder = `${PIN}+0a0b0c0d`) {
 [[ $3 == work && $4 == retire ]] && { echo "$*" >>'${s.root}/retired'; pkill -f '${s.gjc}/.*session-host-internal'; exit 0; }
 [[ $3 == work && $4 == start ]] || exit 0
 kind='${kind}' cwd=$7 text=\${*: -1}
+[[ $kind != refused ]] || { echo 'error: lane already belongs to another repository' >&2; exit 1; }
 codes=(\${text##*: })
 want=\${codes[1]}-\${codes[0]} at=$(date -u +%FT%T.000Z) run=${folder}
 [[ $kind != reused ]] || at=2026-12-01T00:00:00.000Z
@@ -218,7 +219,7 @@ test("the fresh reply check passes a new session that a model answered from the 
 	const { exitCode, text, s, repo } = freshReplyHome("ok");
 	expect(text).toContain(`fresh-reply-check: ok copy=${s.gjc}/${PIN}+0a0b0c0d`);
 	expect(exitCode).toBe(0);
-	expect(readFileSync(join(s.root, "retired"), "utf8")).toContain("work retire fresh-run-1");
+	expect(readFileSync(join(s.root, "retired"), "utf8")).toMatch(/work retire fresh-run-1-[0-9a-f]{8}\n$/);
 	expect(existsSync(repo)).toBe(false);
 });
 
@@ -235,6 +236,16 @@ for (const [kind, reason] of [
 		expect(exitCode).toBe(1);
 	});
 }
+
+test("the fresh reply check retires nothing when its lane did not start", () => {
+	const { exitCode, text, s, repo } = freshReplyHome("refused");
+	expect(text).toContain("FAIL work start fresh-run-1");
+	expect(exitCode).toBe(1);
+	expect(existsSync(join(s.root, "retired"))).toBe(false);
+	// The start may have been accepted without an answer, so the repository stays for the operator.
+	expect(text).toContain(`its repository ${repo} stays`);
+	expect(existsSync(repo)).toBe(true);
+});
 
 test("the fresh reply check refuses the normal folder and starts nothing", () => {
 	const { exitCode, text, repo } = freshReplyHome("ok", PIN);

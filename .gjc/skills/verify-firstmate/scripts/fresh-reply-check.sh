@@ -9,7 +9,7 @@
 #   - that session's host process runs from that folder, read from its command line
 #   - a model answered in that session with a text the prompt does not contain
 # Readiness, curl and an older session prove none of these. Retires the lane and removes the
-# repository at the end.
+# repository at the end. When the lane did not start, it retires nothing and keeps the repository.
 #
 # Exit codes: 0 pass; 1 no such session, host or reply within the wait; 2 refused, nothing was
 # started; 64 usage.
@@ -33,7 +33,8 @@ if [[ ! ${COPY##*/} =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9a-f]{8}$ ]]; then
 fi
 CLI_TS=$COPY/node_modules/@gajae-code/coding-agent/src/cli.ts
 REPO=/home/cheongnet/gajaeway/verify-scratch/$RUN/repo
-NAME=fresh-$RUN
+# A name no other lane has, so the cleanup can only reach this run's lane.
+NAME=fresh-$RUN-$(od -An -N4 -tx1 /dev/urandom | tr -d ' ')
 first=$(od -An -N4 -tx1 /dev/urandom | tr -d ' ')
 second=$(od -An -N4 -tx1 /dev/urandom | tr -d ' ')
 since=$(date +%s)
@@ -41,17 +42,20 @@ since=$(date +%s)
 "$scripts/disposable-repo.sh" create "$REPO" || exit 2
 # shellcheck disable=SC2329 # called by the trap
 cleanup() {
+	((started)) || { echo "WARN lane $NAME was not confirmed as started, so nothing was retired; its repository $REPO stays" >&2; return; }
 	"$scripts/gw.sh" work retire "$NAME" >/dev/null 2>&1 ||
 		"$scripts/gw.sh" work retire --force "$NAME" >/dev/null 2>&1 ||
 		{ echo "WARN could not retire $NAME; its repository $REPO stays" >&2; return; }
 	"$scripts/disposable-repo.sh" destroy "$REPO" || echo "WARN could not remove $REPO" >&2
 }
+started=0
 trap cleanup EXIT
 "$scripts/gw.sh" work start "$NAME" --cwd "$REPO" --no-prewalk \
 	"Do not use any tool. Reply with these two codes joined by one hyphen, the second code first: $first $second" || {
 	echo "FAIL work start $NAME"
 	exit 1
 }
+started=1
 
 # Prints the id of a session in $REPO that began at or after $since.
 new_session() {
