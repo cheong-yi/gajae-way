@@ -54,6 +54,10 @@ The guard prints the path only when it accepts the test home and exits 2 otherwi
 
 Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, the installed system prompt has no `<soul>` block, the OpenSnitch rule `100-app-gajaeway-gjc.json` (when this host has it) accepts the session-host command of the gjc folder in use, the daemon binary, that the daemon started after `config.json`, and that `config.json` and `broker/agent/config.yml` match the saved copy from `config-guard.sh save`. On a test home without a saved copy, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` once first.
 
+## Repaired copy, on every release
+
+A release is not verified until `.gjc/skills/verify-firstmate/scripts/fresh-reply-check.sh RUN_ID` exits 0 while the test home runs a repaired copy, `gjc/X.Y.Z+<8 hex>`. The steps are in `features/repaired-copy.md`. A reused session, a ready gateway or a `curl` answer does not replace it.
+
 ## Deterministic command
 
 ```sh
@@ -132,6 +136,7 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 - `gw.sh ARGS...` is the host-shell CLI entry point: it runs the test home's `bin/gajaeway --socket <test home>/gateway.sock ARGS...` after `test-home-guard.sh`. Use it for every host-shell CLI call in a drive. It refuses `--socket` (exit 2) because it owns the destination, and refuses any subcommand outside its allowlist (exit 2): `status`, `work start|status|jobs|inspect|directive|approve|retire|dispose`, `monitors add|inspect|list|remove`, and `--help` or `--version`.
 
 - `doctor-test-home.sh [test-home]` reads the deployment and writes nothing.
+- `fresh-reply-check.sh RUN_ID [--wait SECONDS]` starts one new lane on a repaired gjc copy and makes one model call. It passes when a model answers in that new session and the session host's command line names the folder that `gjc/current` resolves to. It refuses the normal folder (exit 2).
 - `disposable-repo.sh create [--local-origin] <absolute-path>` creates a repository with no remotes and one setup commit. `--local-origin` adds an empty bare `origin` at `<path>.origin/<basename>.git`, so the origin's repository name, and the pane's repo slug, is the path's basename. The correction drive and the pane-parent drive use it. `destroy` removes only a repository this helper created, and its local origin.
 - `correction-evidence.sh --lane NAME --session ID --prior OP_REF --since <UTC ISO>` checks that a correction kept the session id, appended a new attempt to the same JSONL, and created no replacement session. Exit codes are in the script header.
 - `live-evidence.sh --since <UTC ISO> [test-home]` reads session logs and work status.
