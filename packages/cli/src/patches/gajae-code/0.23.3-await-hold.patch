@@ -39,7 +39,7 @@
  			pendingToolExecutions?: (handle: string) => readonly string[];
 +			/** Last time the turn was held for awaited jobs; Infinity while it still is. */
 +			awaitedHoldAt?: () => number;
-+			cancelAwaitedJobs?: () => void;
++			cancelAwaitedJobs?: (epoch: number) => void;
  		};
  	} = {},
  ): void {
@@ -52,14 +52,23 @@
  						// Progress delivered while this timer was pending renews the lease, so
  						// re-arm instead of terminalizing a demonstrably live prompt.
  						if (Date.now() < promptDeadlineAt(lease)) {
-@@ -6438,7 +6446,10 @@
+@@ -6423,6 +6431,7 @@
+ 							// boundary event may have bumped it and this attempt is
+ 							// deliberately the current one.
+ 							after.deadlineAttempt = { lease, generation: lease.generation };
++							const turnEpoch = terminalAbortSeams?.getTerminalTurnEpoch?.();
+ 							// The durable claim is a reconciliation producer: shutdown's drain
+ 							// joins it instead of releasing the store while it is in flight.
+ 							trackReconciliationProducer(
+@@ -6438,7 +6447,11 @@
  									},
  									{ fence: true },
  									{ diagnostic: { reason: promptDeadlineDiagnosticReason(boundary) } },
 -								),
 +								).then(() => {
 +									// A job that outlived its turn must not hold the next one.
-+									if (current.terminal) terminalAbortSeams?.cancelAwaitedJobs?.();
++									const stopped = current.terminal && current.outcome?.provenance === "deadline";
++									if (stopped && turnEpoch !== undefined) terminalAbortSeams?.cancelAwaitedJobs?.(turnEpoch);
 +								}),
  							);
  						} finally {
@@ -71,38 +80,55 @@
  									return session.pendingToolExecutions(handle);
  								},
 +								awaitedHoldAt: () => session?.awaitedHoldAt ?? 0,
-+								cancelAwaitedJobs: () => session?.cancelAwaitedJobs(),
++								cancelAwaitedJobs: epoch => session?.cancelAwaitedJobs(epoch),
  								getImageAdmissionSession: () => {
  									if (!session) throw new Error("Image owner session is not initialized.");
  									return session;
 --- a/coding-agent/src/session/agent-session.ts
 +++ b/coding-agent/src/session/agent-session.ts
-@@ -5055,6 +5055,10 @@
+@@ -5048,6 +5048,7 @@
+ 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
+ 	// A switch may temporarily load a target while the predecessor's job finishes.
+ 	readonly #awaitedJobs = new AwaitedJobs(job => {
++		if (this.#activeHeldAwaitedTurn) this.#heldJobEpochs.set(job, this.#promptGeneration);
+ 		this.#awaitedOwners.set(job, {
+ 			manager: this.sessionManager,
+ 			id: this.sessionManager.getSessionId(),
+@@ -5055,6 +5056,12 @@
  		});
  	});
  	#activeHeldAwaitedTurn = false;
 +	/** Epoch of the last held prompt. A continuation of that turn keeps the epoch, so it is held too. */
 +	#heldTurnEpoch: number | undefined;
++	/** Awaited jobs launched by a held turn, with that turn's epoch. */
++	readonly #heldJobEpochs = new WeakMap<AsyncJob, number>();
 +	/** Last time a turn was held for awaited jobs; Infinity while it still is. */
 +	awaitedHoldAt = 0;
  	#deferHeldAwaitedResults = false;
  	#awaitedResultPending = false;
  	#awaitedResultGeneration = 0;
-@@ -9236,6 +9240,13 @@
+@@ -9236,6 +9243,20 @@
  		return this.#ownedAsyncJobManager;
  	}
  
-+	/** Stops this session's awaited jobs. Their outcomes reach the next turn. */
-+	cancelAwaitedJobs(): void {
++	/** Stops the awaited jobs that the held turn `epoch` launched. Their outcomes reach the next turn. */
++	cancelAwaitedJobs(epoch: number): void {
++		const manager = this.#ownedAsyncJobManager;
 +		const owner = this.#agentId ? { ownerId: this.#agentId } : undefined;
-+		for (const job of this.#ownedAsyncJobManager?.getRunningJobs(owner) ?? [])
-+			if (this.#awaitedJobs.hasJobId(job.id)) this.#ownedAsyncJobManager?.cancel(job.id, owner);
++		for (const job of manager?.getAllJobs(owner) ?? []) {
++			if (this.#heldJobEpochs.get(job) !== epoch) continue;
++			const subagent = job.status === "paused" ? job.metadata?.subagent?.id : undefined;
++			// A paused helper that waits for a slot to resume is cancelled through its record.
++			if (subagent && manager?.getSubagentRecord(subagent, owner)?.status === "queued")
++				manager.cancelSubagent(subagent, owner);
++			else manager?.cancel(job.id, owner);
++		}
 +	}
 +
  	/** One admission policy shared by reminder owners, timers and result delivery. */
  	get isAwaitingJobs(): boolean {
  		return this.#awaitedJobs.holding || this.#awaitedResultPending;
-@@ -9326,6 +9337,7 @@
+@@ -9326,6 +9347,7 @@
  		const unsubscribe = this.#ownedAsyncJobManager?.onChange(wake);
  		signal.addEventListener("abort", wake, { once: true });
  		this.emitNotice("info", "Waiting for awaited jobs.", "awaited-jobs-wait");
@@ -110,7 +136,7 @@
  		try {
  			while (!signal.aborted && this.#awaitedJobs.holding && !this.#awaitedJobs.ready) {
  				// The loop already polled steering. Promote accepted user input through
-@@ -9366,6 +9378,7 @@
+@@ -9366,6 +9388,7 @@
  		} finally {
  			unsubscribe?.();
  			signal.removeEventListener("abort", wake);
@@ -118,7 +144,7 @@
  			this.emitNotice("info", "Awaited job wait released.", "awaited-jobs-resume");
  		}
  	}
-@@ -11920,7 +11933,8 @@
+@@ -11920,7 +11943,8 @@
  							"prompt",
  							async () => {
  								const canContinue = (): boolean => {
@@ -128,7 +154,7 @@
  										skip("queue_drained");
  										return false;
  									}
-@@ -12200,7 +12214,16 @@
+@@ -12200,7 +12224,16 @@
  	}
  
  	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
@@ -146,7 +172,7 @@
  	}
  
  	#stripOverflowFailedTurnForRetry(): void {
-@@ -21254,7 +21277,8 @@
+@@ -21254,7 +21287,8 @@
  				...(options?.sdkRunToken ? { sdkRunToken: options.sdkRunToken } : {}),
  				onRunAccepted: (handle: AttemptRunHandle) => {
  					this.#deferHeldAwaitedResults = false;

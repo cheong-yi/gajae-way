@@ -435,3 +435,51 @@ for (const firstmate of [false, true]) {
 		240_000,
 	);
 }
+
+liveTest(
+	"a turn stopped at its deadline stops its own paused helper, not a helper of an earlier turn",
+	async () => {
+		const live = await liveLane("ok");
+		const settled = (opRef: string, timeoutMs?: number) =>
+			until(
+				() => live.db.work.workAttemptGet(opRef)?.settledAt !== null,
+				() => describeAttempt(live, opRef),
+				timeoutMs,
+			);
+		const attempt = async (text: string) => {
+			const started = await live.manager.start({ name: "a", text, cwd: live.repo, resume: true });
+			if (!started.started) throw new Error(`lane held: ${JSON.stringify(started)}`);
+			return started.opRef;
+		};
+		const first = await attempt("Say ready.");
+		await settled(first);
+		const { sessionId } = live.db.work.workAttemptGet(first)!;
+		const session = { sessionId, repo: live.repo };
+		// A prompt without the hold ends at its launch, and its helper keeps running.
+		await live.port.send({ ...session, text: "PARENT_TASK: launch.", opRef: first.replace(/.$/, "0") });
+		await until(
+			() => live.model.calls.includes("helper"),
+			() => JSON.stringify(live.model.calls),
+		);
+		const earlier = await live.port.runningJobs(session);
+		expect(earlier).toHaveLength(1);
+
+		const second = await attempt("PARENT_TASK: LAUNCH_PAUSABLE.");
+		await until(
+			() => live.model.calls.includes("pausable-helper"),
+			() => describeAttempt(live, second),
+		);
+		await live.port.steer({ ...session, text: "PARENT_TASK: PAUSE_THE_HELPER.", clientRef: "steer-1" });
+		await settled(second, 130_000);
+		expect(live.db.work.workAttemptGet(second)!.terminal?.reasonCode).toBe("prompt_deadline_exceeded");
+		expect(live.model.calls).toContain("parent-pause");
+		expect((await live.port.runningJobs(session)).map((job) => job.id)).toEqual(earlier.map((job) => job.id));
+
+		// With the earlier helper done, nothing is left that could hold the next attempt.
+		live.model.release();
+		const third = await attempt("PARENT_TASK: go on.");
+		await settled(third);
+		expect(live.db.work.workAttemptGet(third)!.terminal?.reasonCode).toBe("end_turn");
+	},
+	240_000,
+);
