@@ -166,7 +166,7 @@ test("the doctor fails a firewall rule that does not accept the session host of 
 	};
 	expect(firewall()).toEqual([expect.stringContaining("PASS firewall: no OpenSnitch rule")]);
 	rule("[0-9]+[.][0-9]+[.][0-9]+([+][0-9a-f]{8})?");
-	expect(firewall()).toEqual([expect.stringContaining("PASS firewall")]);
+	expect(firewall()).toEqual([expect.stringMatching(/^PASS firewall: the command pattern in .* are not checked$/)]);
 	// The rule before the repaired form was known.
 	rule("[0-9]+[.][0-9]+[.][0-9]+");
 	expect(firewall()).toEqual([expect.stringMatching(/^FAIL firewall: .* does not accept .*session-host-internal$/)]);

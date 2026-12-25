@@ -5,7 +5,7 @@ A release must work when `gjc/current` names a repaired copy, `gjc/X.Y.Z+<8 hex>
 ## Sub-features
 
 - `fresh-reply` gets a new model reply from a new session whose host runs from the repaired folder.
-- `firewall-rule` is the doctor's check that the OpenSnitch rule accepts that host's command line.
+- `firewall-rule` is the doctor's check that the command pattern in the OpenSnitch rule accepts that host's command line. It does not check the rule's user, executable or destination conditions.
 - `owner-notice` sends the owner one line on the changed copy, and `gajaeway status` shows it.
 
 ## How to get to it (user POV)

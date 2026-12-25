@@ -90,6 +90,7 @@ fi
 
 # 4b. The firewall rule for the pinned gjc, when this host has one, accepts the command line
 #     that a session host in this folder has. Otherwise every model call from it is dropped.
+#     Only the command pattern is checked. A fresh model reply proves the rest.
 RULE=/etc/opensnitchd/rules/100-app-gajaeway-gjc.json
 BUN=$HOME/.bun/bin/bun
 PACKAGE_SRC=$GJC_LIVE/node_modules/@gajae-code/coding-agent/src
@@ -101,9 +102,9 @@ elif jq -e --arg command "$HOST_COMMAND" '
 	.enabled == true and .action == "allow"
 	and ([.operator | .. | objects | select(.operand? == "process.command")] | length > 0 and all(.[]; accepts))
 ' "$RULE" >/dev/null 2>&1; then
-	pass "firewall: $RULE accepts the session host in $GJC_LIVE"
+	pass "firewall: the command pattern in $RULE accepts the session host in $GJC_LIVE; its user, executable and destination conditions are not checked"
 else
-	fail "firewall: $RULE does not accept the session host command of the gjc folder in use, so its model calls would be blocked: $HOST_COMMAND"
+	fail "firewall: the command pattern in $RULE does not accept the session host command of the gjc folder in use, so its model calls would be blocked: $HOST_COMMAND"
 fi
 
 # 5. The deployed gateway binary carries the flag and the env names it forwards;
