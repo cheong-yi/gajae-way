@@ -52,7 +52,7 @@ The guard prints the path only when it accepts the test home and exits 2 otherwi
 .gjc/skills/verify-firstmate/scripts/doctor-test-home.sh
 ```
 
-Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, the installed system prompt has no `<soul>` block, the daemon binary, that the daemon started after `config.json`, and that `config.json` and `broker/agent/config.yml` match the saved copy from `config-guard.sh save`. On a test home without a saved copy, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` once first.
+Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, the installed system prompt has no `<soul>` block, the OpenSnitch rule `100-app-gajaeway-gjc.json` (when this host has it) accepts the session-host command of the gjc folder in use, the daemon binary, that the daemon started after `config.json`, and that `config.json` and `broker/agent/config.yml` match the saved copy from `config-guard.sh save`. On a test home without a saved copy, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` once first.
 
 ## Deterministic command
 

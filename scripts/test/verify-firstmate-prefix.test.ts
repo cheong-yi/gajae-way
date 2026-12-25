@@ -46,6 +46,7 @@ function scratch() {
 			.replaceAll("/home/cheongnet/gajaeway/test-state-firstmate-20261015", home)
 			.replaceAll("/home/cheongnet/gajaeway/state", join(root, "production"))
 			.replaceAll("/home/cheongnet/gajaeway/verify-scratch", join(root, "scratch"))
+			.replaceAll("/etc/opensnitchd", join(root, "opensnitchd"))
 			.replaceAll("PATH=/usr/bin:/bin", `PATH=${fakes}:/usr/bin:/bin`);
 		expect(body).not.toContain("/home/cheongnet");
 		writeFileSync(path, body);
@@ -131,6 +132,42 @@ test("the doctor fails an unpatched, outside, missing or other-version current b
 		expect(verdicts(text)[0]).toBe("FAIL");
 		if (kind !== "other version") expect(verdicts(text)).toEqual(["FAIL", "FAIL", "FAIL"]);
 	}
+});
+
+test("the doctor fails a firewall rule that does not accept the session host of the folder in use", () => {
+	const folder = `${PIN}+0a0b0c0d`;
+	const s = scratch();
+	s.prefix(join(s.gjc, folder));
+	s.current(folder);
+	const firewall = () =>
+		s
+			.run("doctor-test-home.sh")
+			.text.split("\n")
+			.filter((line) => /^(PASS|FAIL) firewall/.test(line));
+	const rule = (version: string, enabled = true, action = "allow") => {
+		const source = `${s.gjc}/${version}/node_modules/@gajae-code/coding-agent/src`;
+		const data = `^(bun ${s.gjc}/current/bin/gjc|${s.root}/[.]bun/bin/bun --no-env-file --config=${source}/sdk/broker/internal-source[.]bunfig[.]toml ${source}/cli[.]ts sdk session-host-internal)$`;
+		const list = [
+			{ operand: "process.path", type: "simple", data: "/other" },
+			{ operand: "process.command", type: "regexp", data },
+		];
+		file(
+			join(s.root, "opensnitchd/rules/100-app-gajaeway-gjc.json"),
+			JSON.stringify({ enabled, action, operator: { type: "list", operand: "list", list } }),
+		);
+	};
+	expect(firewall()).toEqual([expect.stringContaining("PASS firewall: no OpenSnitch rule")]);
+	rule("[0-9]+[.][0-9]+[.][0-9]+([+][0-9a-f]{8})?");
+	expect(firewall()).toEqual([expect.stringContaining("PASS firewall")]);
+	// The rule before the repaired form was known.
+	rule("[0-9]+[.][0-9]+[.][0-9]+");
+	expect(firewall()).toEqual([expect.stringMatching(/^FAIL firewall: .* does not accept .*session-host-internal$/)]);
+	rule(".*", false);
+	expect(firewall()[0]).toStartWith("FAIL");
+	rule(".*", true, "deny");
+	expect(firewall()[0]).toStartWith("FAIL");
+	file(join(s.root, "opensnitchd/rules/100-app-gajaeway-gjc.json"), "{");
+	expect(firewall()[0]).toStartWith("FAIL");
 });
 
 /** A home the rollback check accepts, and a swap that installs at gjc/<pin> and then runs `rollback`. */

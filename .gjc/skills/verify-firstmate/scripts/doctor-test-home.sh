@@ -88,6 +88,24 @@ else
 	fail "installed system prompt still has a <soul> block or is missing ($SYSTEM_PROMPT)"
 fi
 
+# 4b. The firewall rule for the pinned gjc, when this host has one, accepts the command line
+#     that a session host in this folder has. Otherwise every model call from it is dropped.
+RULE=/etc/opensnitchd/rules/100-app-gajaeway-gjc.json
+BUN=$HOME/.bun/bin/bun
+PACKAGE_SRC=$GJC_LIVE/node_modules/@gajae-code/coding-agent/src
+HOST_COMMAND="$BUN --no-env-file --config=$PACKAGE_SRC/sdk/broker/internal-source.bunfig.toml $PACKAGE_SRC/cli.ts sdk session-host-internal"
+if [[ ! -e $RULE ]]; then
+	pass "firewall: no OpenSnitch rule at $RULE, nothing to check"
+elif jq -e --arg command "$HOST_COMMAND" '
+	def accepts: if .type == "regexp" then .data as $re | $command | test($re) else .data == $command end;
+	.enabled == true and .action == "allow"
+	and ([.operator | .. | objects | select(.operand? == "process.command")] | length > 0 and all(.[]; accepts))
+' "$RULE" >/dev/null 2>&1; then
+	pass "firewall: $RULE accepts the session host in $GJC_LIVE"
+else
+	fail "firewall: $RULE does not accept the session host command of the gjc folder in use, so its model calls would be blocked: $HOST_COMMAND"
+fi
+
 # 5. The deployed gateway binary carries the flag and the env names it forwards;
 #    the CLI binary carries the policy module it installs beside the pinned host.
 for needle in prewalk GAJAEWAY_LANE_POLICY; do
