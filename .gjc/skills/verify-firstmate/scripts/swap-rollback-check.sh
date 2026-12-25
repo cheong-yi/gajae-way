@@ -10,7 +10,7 @@
 # units active and the doctor ok, program files and the gjc prefix byte-identical
 # to before (the staged copy parked under backups/swap-<stamp>/gjc/failed-<pin>-<stamp>),
 # and the database restored from the swap backup (restore_ok in swap.log, same
-# schemaVersion and integrity ok).
+# schemaVersion and forkSchemaVersion and integrity ok).
 #
 # Passes (exit 0) only when every check passes. Prints PASS/FAIL lines. Exit 2
 # is a setup or guard refusal. --out must resolve under verify-scratch and --swap
@@ -52,8 +52,6 @@ if [[ $OUT != "$SCRATCH_DIR"/* ]]; then
 	exit 2
 fi
 mkdir -p "$OUT" || exit 2
-REL=$OUT/release
-GJC_STAGE=$OUT/gjc-stage
 
 failures=0
 pass() { echo "PASS $*"; }
@@ -65,12 +63,6 @@ setup_fail() {
 	echo "FAIL setup: $*"
 	exit 2
 }
-
-cleanup() {
-	if [[ -n ${REL:-} && -d $REL ]]; then rm -rf -- "$REL" 2>/dev/null || true; fi
-	if [[ -n ${GJC_STAGE:-} && -d $GJC_STAGE ]]; then rm -rf -- "$GJC_STAGE" 2>/dev/null || true; fi
-}
-trap cleanup EXIT
 
 # Preconditions: doctor ok, ready before, no lane running (a running lane makes swap.sh refuse).
 if "$script_dir/doctor-test-home.sh" >"$OUT/doctor-before.txt" 2>&1; then
@@ -85,8 +77,9 @@ status_cmd() { env GAJAEWAY_HOME="$TEST_HOME" GAJAEWAY_SOCKET="$SOCK" "$CLI" --s
 status_cmd status >"$OUT/status-before.json" 2>"$OUT/status-before.err" || setup_fail "gateway status failed before swap"
 SCHEMA_BEFORE=$(jq -r '.schemaVersion // empty' "$OUT/status-before.json" 2>/dev/null)
 READY_BEFORE=$(jq -r '.readiness.ready // empty' "$OUT/status-before.json" 2>/dev/null)
-[[ $READY_BEFORE == true && -n $SCHEMA_BEFORE ]] || setup_fail "gateway not ready before swap: $(head -c 300 "$OUT/status-before.json")"
-echo "before: ready=$READY_BEFORE schemaVersion=$SCHEMA_BEFORE"
+FORK_BEFORE=$(jq -r '.forkSchemaVersion // empty' "$OUT/status-before.json" 2>/dev/null)
+[[ $READY_BEFORE == true && -n $SCHEMA_BEFORE && -n $FORK_BEFORE ]] || setup_fail "gateway not ready before swap: $(head -c 300 "$OUT/status-before.json")"
+echo "before: ready=$READY_BEFORE schemaVersion=$SCHEMA_BEFORE forkSchemaVersion=$FORK_BEFORE"
 
 jobs=""
 offset=0
@@ -101,8 +94,9 @@ running=$(awk '$2=="running" { if (match($0, / session=[^-][^ ]*/)) print $1 }' 
 
 PIN=$(jq -r '.gjc.version // empty' "$TEST_HOME/bin/package.json" 2>/dev/null)
 [[ -n $PIN && $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || setup_fail "no gjc.version in $TEST_HOME/bin/package.json"
-GJC_LIVE=$TEST_HOME/gjc/$PIN
-[[ -d $GJC_LIVE && ! -L $GJC_LIVE ]] || setup_fail "live gjc prefix is not a directory: $GJC_LIVE"
+GJC_LIVE=$(vfm_active_gjc) || setup_fail "$TEST_HOME/gjc/current names no installed folder of the test home"
+# The swap installs here. After a repair this is not the active folder, and it may be absent.
+GJC_PIN=$TEST_HOME/gjc/$PIN
 CURRENT_BEFORE=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || true)
 
 BIN_FILES=(gajaeway gajaeway-gateway.new gajaeway-discord gajaeway-admin package.json gajaeway-gateway)
@@ -136,6 +130,13 @@ gjc_manifest() {
 		done
 	)
 }
+# The active folder and the one the swap replaces, absence included.
+gjc_manifests() {
+	gjc_manifest "$GJC_LIVE" || return 1
+	[[ $GJC_PIN != "$GJC_LIVE" ]] || return 0
+	echo "$GJC_PIN: $(stat -c %F -- "$GJC_PIN" 2>/dev/null || echo absent)"
+	[[ ! -d $GJC_PIN ]] || gjc_manifest "$GJC_PIN"
+}
 db_integrity() {
 	python3 - "$1" <<'PY'
 import sqlite3, sys
@@ -157,12 +158,15 @@ PY
 }
 
 bin_manifest >"$OUT/bin-before.txt" || setup_fail "bin manifest failed"
-gjc_manifest "$GJC_LIVE" >"$OUT/gjc-before.txt" || setup_fail "gjc manifest failed"
+gjc_manifests >"$OUT/gjc-before.txt" || setup_fail "gjc manifest failed"
 printf '%s\n' "$CURRENT_BEFORE" >"$OUT/current-before.txt"
 
 # Build the deliberately broken release and the staged gjc copy.
-rm -rf -- "$REL" "$GJC_STAGE"
-mkdir -p "$REL" || setup_fail "mkdir $REL"
+STAGING=$(mktemp -d "$OUT/staging.XXXXXX") || setup_fail "mktemp under $OUT"
+trap 'rm -rf -- "$STAGING"' EXIT
+REL=$STAGING/release
+GJC_STAGE=$STAGING/gjc-stage
+mkdir "$REL" || setup_fail "mkdir $REL"
 for name in gajaeway gajaeway-discord gajaeway-admin package.json; do
 	[[ -f $TEST_HOME/bin/$name && ! -L $TEST_HOME/bin/$name ]] || setup_fail "installed bin file missing: $TEST_HOME/bin/$name"
 	cp -a -- "$TEST_HOME/bin/$name" "$REL/$name" || setup_fail "copy $name to release"
@@ -173,7 +177,7 @@ echo "vfm-swap-rollback: deliberately broken gateway exits before readiness" >&2
 exit 1
 EOF
 chmod 0755 "$REL/gajaeway-gateway" || setup_fail "chmod broken gateway"
-mkdir -p "$GJC_STAGE" || setup_fail "mkdir $GJC_STAGE"
+mkdir "$GJC_STAGE" || setup_fail "mkdir $GJC_STAGE"
 cp -al -- "$GJC_LIVE/." "$GJC_STAGE/" || setup_fail "hardlink copy of gjc prefix"
 : >"$GJC_STAGE/.vfm-stage-marker" || setup_fail "stage marker"
 stage_version=$("$GJC_STAGE/bin/gjc" --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?' | head -n 1 || true)
@@ -225,10 +229,10 @@ if [[ -n $R && -f $R ]]; then
 	else
 		fail "swap log has no restore_ok line"
 	fi
-	if grep -qE "^restore_post_check schema=$SCHEMA_BEFORE( |$)" "$R"; then
-		pass "restore post-check schema=$SCHEMA_BEFORE"
+	if grep -qE "^restore_post_check schema=$SCHEMA_BEFORE fork=$FORK_BEFORE( |$)" "$R"; then
+		pass "restore post-check schema=$SCHEMA_BEFORE fork=$FORK_BEFORE"
 	else
-		fail "restore post-check did not report schema=$SCHEMA_BEFORE"
+		fail "restore post-check did not report schema=$SCHEMA_BEFORE fork=$FORK_BEFORE"
 	fi
 	if grep -qF "gjc prefix $PIN replaced" "$R"; then
 		pass "swap log records gjc prefix $PIN replacement before rollback"
@@ -248,14 +252,14 @@ else
 	cat "$OUT/bin.diff"
 fi
 
-gjc_manifest "$GJC_LIVE" >"$OUT/gjc-after.txt" || fail "gjc manifest after failed"
+gjc_manifests >"$OUT/gjc-after.txt" || fail "gjc manifest after failed"
 if diff -u "$OUT/gjc-before.txt" "$OUT/gjc-after.txt" >"$OUT/gjc.diff" 2>&1; then
 	pass "gjc prefix $PIN restored byte-identical"
 else
 	fail "gjc prefix $PIN changed across rollback (see $OUT/gjc.diff)"
 	head -n 40 "$OUT/gjc.diff"
 fi
-if [[ ! -e $GJC_LIVE/.vfm-stage-marker ]]; then
+if [[ ! -e $GJC_LIVE/.vfm-stage-marker && ! -e $GJC_PIN/.vfm-stage-marker ]]; then
 	pass "live gjc prefix carries no stage marker"
 else
 	fail "live gjc prefix still carries the staged marker file"
@@ -295,15 +299,16 @@ fi
 status_cmd status >"$OUT/status-after.json" 2>"$OUT/status-after.err" || fail "gateway status failed after rollback"
 READY_AFTER=$(jq -r '.readiness.ready // empty' "$OUT/status-after.json" 2>/dev/null)
 SCHEMA_AFTER=$(jq -r '.schemaVersion // empty' "$OUT/status-after.json" 2>/dev/null)
+FORK_AFTER=$(jq -r '.forkSchemaVersion // empty' "$OUT/status-after.json" 2>/dev/null)
 if [[ $READY_AFTER == true ]]; then
 	pass "gateway ready after rollback"
 else
 	fail "gateway not ready after rollback: $(head -c 300 "$OUT/status-after.json")"
 fi
-if [[ $SCHEMA_AFTER == "$SCHEMA_BEFORE" ]]; then
-	pass "database schemaVersion restored: $SCHEMA_AFTER"
+if [[ $SCHEMA_AFTER == "$SCHEMA_BEFORE" && $FORK_AFTER == "$FORK_BEFORE" ]]; then
+	pass "database schemaVersion restored: $SCHEMA_AFTER fork $FORK_AFTER"
 else
-	fail "database schemaVersion before=$SCHEMA_BEFORE after=${SCHEMA_AFTER:-unknown}"
+	fail "database schemaVersion before=$SCHEMA_BEFORE fork $FORK_BEFORE after=${SCHEMA_AFTER:-unknown} fork ${FORK_AFTER:-unknown}"
 fi
 if detail=$(db_integrity "$TEST_HOME/gateway.db"); then
 	pass "live gateway.db integrity_check: $detail"

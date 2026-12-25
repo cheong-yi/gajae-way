@@ -14,10 +14,8 @@
 # or inside any git repository that has a remote other than its own helper-made
 # local origin. destroy also refuses a repository that create did not make.
 #
-# The local origin exists for the correction drive. With no origin at all the
-# gateway starts an awaiting_checks wait (pushed unknown), and a correction is
-# refused until that wait ends. An empty local origin reports the lane branch as
-# not pushed, so a completed attempt settles without that wait. Nothing is pushed.
+# The local origin exists for the drives that need a checks cycle or a repo slug.
+# With no remote a completed attempt settles attempt_ended and no checks run.
 set -euo pipefail
 
 SOURCE_ROOT=/home/cheongnet/gajaeway/state/workspace/source

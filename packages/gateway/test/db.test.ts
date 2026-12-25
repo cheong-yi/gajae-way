@@ -612,7 +612,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 				migrated
 					.query("SELECT version FROM schema_migrations WHERE version >= 55 AND version < 1000 ORDER BY version")
 					.values(),
-			).toEqual([[55], [56], [57], [59], [60], [61], [62], [63], [64], [65], [66], [67]]);
+			).toEqual([[55], [56], [57], [59], [60], [61], [62], [63], [64], [65], [66], [67], [68], [69]]);
 		} finally {
 			migrated.close();
 		}

@@ -1996,6 +1996,39 @@ test("a worktree whose repository is gone is held while it still holds files", a
 	}
 });
 
+test("a checkout scan that loses its repository after a clean status is held, not read as clean", async () => {
+	const base = await mkdtemp(join(tmpdir(), "dirty-checkout-incomplete-"));
+	const repo = join(base, "repo");
+	const nested = join(repo, "nested");
+	const originalPath = process.env.PATH;
+	try {
+		const git = (cwd: string, ...args: string[]) =>
+			execFileSync("git", ["-C", cwd, "-c", "user.email=a@b", "-c", "user.name=a", ...args]);
+		for (const path of [repo, nested]) {
+			execFileSync("git", ["init", "-q", path]);
+			git(path, "commit", "-q", "--allow-empty", "-m", "init");
+		}
+		git(repo, "-c", "advice.addEmbeddedRepo=false", "add", "nested");
+		git(repo, "commit", "-qm", "gitlink");
+		await writeFile(join(nested, "UNCOMMITTED.md"), "work\n");
+		expect(await dirtyCheckout(repo)).toMatch(/^dirty checkout at /);
+		// The top-level status ignores submodules and answers clean; then the repository moves away.
+		const bin = join(base, "bin");
+		await mkdir(bin);
+		const real = execFileSync("which", ["git"]).toString().trim();
+		await writeFile(
+			join(bin, "git"),
+			`#!/bin/sh\n"${real}" "$@"\ncode=$?\ncase " $* " in *" status "*) mv "${repo}/.git" "${base}/moved";; esac\nexit $code\n`,
+			{ mode: 0o755 },
+		);
+		process.env.PATH = `${bin}:${originalPath}`;
+		expect(await dirtyCheckout(repo)).toMatch(/^dirty checkout check failed at /);
+	} finally {
+		process.env.PATH = originalPath;
+		await rm(base, { recursive: true, force: true });
+	}
+});
+
 test("a worktree whose repository is gone is released when only gjc runtime state is left", async () => {
 	const base = await mkdtemp(join(tmpdir(), "dirty-checkout-gjc-runtime-"));
 	const worktree = join(base, "wt");

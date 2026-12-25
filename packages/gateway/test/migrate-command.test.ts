@@ -10,6 +10,7 @@ import { runCensus } from "../src/ops/census";
 import { runCutover } from "../src/ops/cutover";
 import { runMigrate } from "../src/ops/migrate";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
+import { FIRST_MATE_TABLES, FORK_LATEST_SCHEMA_VERSION } from "../src/store/fork-migrations";
 
 const homes: string[] = [];
 
@@ -17,7 +18,11 @@ afterEach(async () => {
 	await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true })));
 });
 
-async function schema64Fixture() {
+const TO_SCHEMA_64 =
+	"DROP TABLE monitor_first_attempt_bind_observations; DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000;";
+
+/** A stopped home at the current schema with `sql` applied to age or damage its history. */
+async function agedFixture(sql: string) {
 	const root = await mkdtemp(join(tmpdir(), "gajaeway-migrate-"));
 	homes.push(root);
 	const home = join(root, "home");
@@ -46,12 +51,7 @@ async function schema64Fixture() {
 	database.close();
 	const raw = new Database(layout.db);
 	try {
-		raw.exec(
-			"DROP TABLE monitor_first_attempt_bind_observations; DELETE FROM schema_migrations WHERE version >= 65 AND version < 1000;",
-		);
-		expect(raw.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
-			version: 64,
-		});
+		raw.exec(sql);
 	} finally {
 		raw.close();
 	}
@@ -66,12 +66,27 @@ async function schema64Fixture() {
 	};
 }
 
+async function schema64Fixture() {
+	const f = await agedFixture(TO_SCHEMA_64);
+	const raw = new Database(f.layout.db, { readonly: true });
+	try {
+		expect(raw.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
+			version: 64,
+		});
+	} finally {
+		raw.close();
+	}
+	return f;
+}
+
 test("migrate backs up and upgrades schema 64 while preserving recorded authority", async () => {
 	const f = await schema64Fixture();
 	const code = await runMigrate(f.config);
 	expect(code).toBe(0);
 	const backups = await readdir(f.layout.backupsDir);
-	const backupName = backups.find((name) => /^pre-migrate-schema-64-to-67-.*\.db$/.test(name));
+	const backupName = backups.find((name) =>
+		new RegExp(`^pre-migrate-schema-64-to-${LATEST_SCHEMA_VERSION}-.*\\.db$`).test(name),
+	);
 	expect(backupName).toBeDefined();
 	const backup = await Store.openReadonly(join(f.layout.backupsDir, backupName as string));
 	try {
@@ -100,7 +115,7 @@ test("migrate backs up and upgrades schema 64 while preserving recorded authorit
 			raw
 				.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
 				.values(),
-		).toEqual([[64], [65], [66], [67]]);
+		).toEqual([[64], [65], [66], [67], [68], [69]]);
 	} finally {
 		raw.close();
 	}
@@ -138,3 +153,79 @@ test("migrate refuses a held gateway lease before writing a backup or migrating"
 	expect(await readFile(f.layout.db)).toEqual(before);
 	await expect(readdir(f.layout.backupsDir)).rejects.toThrow();
 });
+
+function migrationState(path: string) {
+	const raw = new Database(path, { readonly: true });
+	try {
+		return {
+			versions: raw
+				.query("SELECT version FROM schema_migrations ORDER BY version")
+				.values()
+				.map(([version]) => version as number),
+			objects: raw
+				.query("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name")
+				.values()
+				.map(([name]) => name as string),
+		};
+	} finally {
+		raw.close();
+	}
+}
+
+async function preMigrateBackups(directory: string): Promise<string[]> {
+	return (await readdir(directory).catch(() => [])).filter((name) => name.startsWith("pre-migrate-"));
+}
+
+for (const [shape, sql, fork] of [
+	[
+		"an older fork schema",
+		"DROP INDEX monitor_fact_delivery; DELETE FROM schema_migrations WHERE version = 1006;",
+		1005,
+	],
+	["a recorded fork step whose object is missing", "DROP INDEX monitor_fact_delivery;", 1006],
+	[
+		"no fork history",
+		`${[...FIRST_MATE_TABLES]
+			.reverse()
+			.map((table) => `DROP TABLE ${table};`)
+			.join(" ")} DELETE FROM schema_migrations WHERE version >= 1000;`,
+		0,
+	],
+] as const) {
+	test(`migrate at the current upstream schema with ${shape} backs up, then runs the fork steps`, async () => {
+		const f = await agedFixture(sql);
+		const before = migrationState(f.layout.db);
+		expect(before.versions).toContain(LATEST_SCHEMA_VERSION);
+		expect(await runMigrate(f.config)).toBe(0);
+		const backups = await preMigrateBackups(f.layout.backupsDir);
+		expect(backups).toHaveLength(1);
+		expect(backups[0]).toContain(`-fork-${fork}-to-${FORK_LATEST_SCHEMA_VERSION}-`);
+		expect(migrationState(join(f.layout.backupsDir, backups[0] as string))).toEqual(before);
+		const after = migrationState(f.layout.db);
+		expect(after.versions.at(-1)).toBe(FORK_LATEST_SCHEMA_VERSION);
+		expect(after.objects).toEqual(expect.arrayContaining(["monitor_fact_delivery", ...FIRST_MATE_TABLES]));
+		// Nothing is pending now, so the next run is a no-op and writes no second backup.
+		expect(await runMigrate(f.config)).toBe(0);
+		expect(await preMigrateBackups(f.layout.backupsDir)).toHaveLength(1);
+		const live = await Store.openReadonly(f.layout.db);
+		try {
+			expect(live.bindings.authority?.canonicalAgentDir).toBe(await realpath(f.oldAgent));
+			expect(live.monitors.eventGet(f.eventId)).toBeDefined();
+		} finally {
+			live.close();
+		}
+	});
+}
+
+for (const [track, version] of [
+	["fork", FORK_LATEST_SCHEMA_VERSION + 1],
+	["upstream", LATEST_SCHEMA_VERSION + 1],
+] as const) {
+	test(`migrate refuses a newer ${track} schema without a backup or a change`, async () => {
+		const f = await agedFixture(`INSERT INTO schema_migrations(version, applied_at) VALUES (${version}, 'future');`);
+		const before = await readFile(f.layout.db);
+		expect(await runMigrate(f.config)).toBe(1);
+		expect(await readFile(f.layout.db)).toEqual(before);
+		expect(await preMigrateBackups(f.layout.backupsDir)).toEqual([]);
+	});
+}

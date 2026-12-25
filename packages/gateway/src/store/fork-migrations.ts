@@ -385,14 +385,23 @@ export function runForkMigrations(host: ForkMigrationHost): void {
 					)
 					.get()?.sql ?? "";
 			if (contextSql !== "" && !contextSql.includes("context_row_id")) {
+				// Upstream schema 68 adds author_is_bot before this fork step runs. A rebuild that
+				// dropped it would leave a schema-69 stamp without the column its readers query.
+				const carriesAuthor = host.database
+					.statement<{ name: string }>("PRAGMA table_info(conversation_context)")
+					.all()
+					.some((row) => row.name === "author_is_bot");
+				const authorColumn = carriesAuthor ? "author_is_bot INTEGER," : "";
+				const authorValue = carriesAuthor ? "author_is_bot, " : "";
 				host.database.execute(`
 				CREATE TABLE conversation_context_v45 (
 					context_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
 					message_id TEXT UNIQUE, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT,
+					${authorColumn}
 					body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT
 				);
-				INSERT INTO conversation_context_v45 (context_row_id, message_id, origin_key, author_id, author_name, body, received_at, consumed_at)
-					SELECT rowid, message_id, origin_key, author_id, author_name, body, received_at, consumed_at FROM conversation_context;
+				INSERT INTO conversation_context_v45 (context_row_id, message_id, origin_key, author_id, author_name, ${authorValue}body, received_at, consumed_at)
+					SELECT rowid, message_id, origin_key, author_id, author_name, ${authorValue}body, received_at, consumed_at FROM conversation_context;
 				DROP TABLE conversation_context;
 				ALTER TABLE conversation_context_v45 RENAME TO conversation_context;
 				CREATE INDEX conversation_context_unread ON conversation_context (origin_key, consumed_at, received_at);

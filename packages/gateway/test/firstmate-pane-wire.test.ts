@@ -9,11 +9,14 @@ import {
 	type WorkFirstmateAssignmentParams,
 	type WorkFirstmateRetireResult,
 } from "@gajae-gateway/protocol";
+import { GjcCliError } from "@gajae-gateway/subsession";
 import { GajaewayClient } from "../../sdk/src/client";
 import type { GatewayConfig } from "../src/config";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { paneClosed, readChildPane, readLanePane } from "../src/orchestrator/firstmate-pane";
 import * as ghChecks from "../src/orchestrator/gh-checks";
+import type { SessionSendInput } from "../src/orchestrator/session-port";
+import { sessionPrincipalToken } from "../src/orchestrator/session-principal";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
@@ -21,118 +24,6 @@ import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.f
 async function until(predicate: () => boolean) {
 	for (let index = 0; index < 2000 && !predicate(); index++) await Bun.sleep(5);
 	expect(predicate()).toBe(true);
-}
-
-type Send = (where: OriginRef, messageId: string, text: string, authorId: string) => Promise<{ engaged: boolean }>;
-
-/**
- * A closed pane refuses the line before the inbox, binds nothing, and starts no turn.
- * The barrier is one completed turn in a fresh unrelated thread. Other sessions in the
- * same test may still send, so that turn is not required to be the only send.
- */
-function noPersona(db: Store, port: ScriptedSessionPort, client: () => GajaewayClient, child: OriginRef) {
-	const childKey = originKey(child);
-	const childBinds = () => port.binds.filter((bind) => bind.originKey === childKey).length;
-	const send: Send = (where, messageId, text, authorId) =>
-		client().request<{ engaged: boolean }>("chat.send", {
-			origin: where,
-			messageId,
-			text,
-			engagement: { mentioned: where !== child, group: true, authorId },
-		});
-	return async (messageId: string, text: string) => {
-		const attemptsBefore = port.sendAttempts.length;
-		const bindsBefore = childBinds();
-		expect((await send(child, messageId, text, "human")).engaged).toBe(false);
-		const barrier: OriginRef = { ...child, conversationId: `barrier-${messageId}` };
-		const barrierId = `${messageId}-barrier`;
-		expect((await send(barrier, barrierId, "Status?", "observer")).engaged).toBe(true);
-		await until(() => db.inbox.messageDisposition(originKey(barrier), barrierId)?.message.turn_state === "done");
-		const barrierSession = db.bindings.getSessionRecord(originKey(barrier))?.sessionId;
-		expect(barrierSession).toBeTruthy();
-		expect(port.sendAttempts.slice(attemptsBefore).some((input) => input.sessionId === barrierSession)).toBe(true);
-		expect(db.inbox.messageDisposition(childKey, messageId)).toBeUndefined();
-		expect(childBinds()).toBe(bindsBefore);
-		expect(db.bindings.getSessionRecord(childKey)?.sessionId).toBeFalsy();
-	};
-}
-
-/** Every Discord-bound frame the gateway pushes to the in-process adapter connection. */
-function recordAdapterEvents(adapter: GajaewayClient) {
-	const events: { event: string; origin?: string; text?: string }[] = [];
-	for (const event of ["chat.message", "chat.progress", "monitor.event", "discord.thread.open"])
-		adapter.on(event, (value) => {
-			const payload = value as { origin?: OriginRef; text?: string };
-			events.push({
-				event,
-				...(payload.origin ? { origin: originKey(payload.origin) } : {}),
-				...(payload.text ? { text: payload.text } : {}),
-			});
-		});
-	return events;
-}
-
-/**
- * Discord is reached only through frames to the in-process adapter: the pane opens it answered,
- * and ordinary chat frames. No other frame kind went out (nothing was fetched: see noNetwork).
- */
-function expectAdapterOnly(events: readonly { event: string }[], paneOpens: number) {
-	expect(events.filter((frame) => frame.event === "discord.thread.open")).toHaveLength(paneOpens);
-	expect(events.every((frame) => ["discord.thread.open", "chat.message", "chat.progress"].includes(frame.event))).toBe(
-		true,
-	);
-}
-
-const SENTINEL = "owner-work.txt";
-const SENTINEL_BODY = "uncommitted owner work\n";
-
-/** A spawned command that could discard checkout work: git reset/merge/rm and kin, or a plain rm. */
-function destructive(command: readonly string[]): boolean {
-	const [executable = "", ...rest] = command;
-	const base = executable.split("/").at(-1);
-	if (base === "rm") return true;
-	if (base !== "git") return false;
-	if (rest.includes("worktree") && rest.includes("remove")) return true;
-	return rest.some((arg) => ["reset", "merge", "rm", "clean", "restore", "stash", "checkout", "switch"].includes(arg));
-}
-
-/**
- * Watches one task checkout and the process's outside reach: every spawned argv and every fetch.
- * The gateway's only Discord surface in these fixtures is the in-process adapter connection.
- */
-function watchCheckout(path: string, head: () => string) {
-	const spawn = spyOn(Bun, "spawn");
-	const spawnSync = spyOn(Bun, "spawnSync");
-	const fetch = spyOn(globalThis, "fetch");
-	const argv = (call: unknown[]): string[] => {
-		const first = call[0] as string[] | { cmd: string[] };
-		return [...(Array.isArray(first) ? first : first.cmd)].map(String);
-	};
-	const spawned = () => [...spawn.mock.calls, ...spawnSync.mock.calls].map((call) => argv(call as unknown[]));
-	return {
-		/** Positive control: the recorder sees the gateway's own dirty-checkout probe of this path. */
-		sawDirtyProbe: () =>
-			expect(
-				spawn.mock.calls.some((call) => {
-					const command = argv(call as unknown[]);
-					return command.includes(path) && command.includes("--untracked-files=all");
-				}),
-			).toBe(true),
-		write: () => Bun.write(join(path, SENTINEL), SENTINEL_BODY),
-		/** The sentinel is still there with its bytes, HEAD is where it was, and nothing destructive ran. */
-		intact: async (expectedHead: string) => {
-			expect(await Bun.file(join(path, SENTINEL)).exists()).toBe(true);
-			expect(await Bun.file(join(path, SENTINEL)).text()).toBe(SENTINEL_BODY);
-			expect(head()).toBe(expectedHead);
-			expect(spawned().filter(destructive)).toEqual([]);
-		},
-		noNetwork: () => expect(fetch).not.toHaveBeenCalled(),
-		restore: () => {
-			spawn.mockRestore();
-			spawnSync.mockRestore();
-			fetch.mockRestore();
-		},
-	};
 }
 
 test("pane wire records gateway creation, kicks off the child persona once, and waits for a running child turn before close", async () => {
@@ -198,8 +89,11 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 	let holdChildTurn = false;
 	let heldChildOpRef: string | undefined;
 	const directive = `[POST:${originKey(child)}] Owner pane note\n[WAKE:lane:pane] Information only\n[WATCH:${originKey(child)}] 30m wait for human child input`;
+	/** No turn is open or waiting there, so the next message starts a turn instead of steering one. */
+	const settled = (where: OriginRef) =>
+		db.inbox.pendingOldest(originKey(where)) === undefined && db.inbox.nonterminalTurns(originKey(where)).length === 0;
 	const port = new ScriptedSessionPort({
-		onSend: (input, scripted) => {
+		onSend: async (input, scripted) => {
 			if (input.sessionId === db.bindings.getSessionRecord("work/task/pane")?.sessionId) return;
 			if (holdChildTurn && input.sessionId === db.bindings.getSessionRecord(originKey(child))?.sessionId) {
 				holdChildTurn = false;
@@ -207,6 +101,8 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 				return;
 			}
 			if (input.text.includes("Do not change the public API")) {
+				// The same human line fired FirstMate's watch. The pane's wake must not join that turn as a steer.
+				await until(() => settled(assignment.thread));
 				scripted.complete(input.opRef, "Noted.\n[WAKE:firstmate] the owner narrowed the ask");
 				return;
 			}
@@ -269,6 +165,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		await until(() => childBinds === 1);
 		expect(childBinds).toBe(1);
 		await until(() => childSends().length === 1);
+		await until(() => settled(child));
 		const kickoffText =
 			"The task thread for FirstMate lane `pane` is open. Work has not started; its notice gives the ordinary start command.";
 		const kickoff = db.inbox.messageDisposition(originKey(child), "firstmate-pane-kickoff:pane")?.message;
@@ -355,6 +252,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 				engagement: { mentioned: false, group: true, authorId: "human" },
 			});
 		// An unmentioned human line in the pane reaches its own persona through ordinary admission.
+		await until(() => settled(child));
 		expect((await send("human")).engaged).toBe(true);
 		await until(() => childSends().length === 3);
 		expect(childBinds).toBe(1);
@@ -808,5 +706,703 @@ test("concurrent and replayed FirstMate submissions claim the pane before the cr
 		await server?.stop();
 		db.close();
 		await rm(directory, { recursive: true, force: true });
+	}
+}, 30_000);
+const paneChild: OriginRef = {
+	platform: "discord",
+	kind: "thread",
+	conversationId: "close-pane",
+	parentId: "repo-channel",
+	threadVisibility: "public",
+};
+
+/** A served gateway whose Discord adapter answers each create request through `onOpen`. */
+async function paneGateway(
+	onOpen: (reply: () => Promise<unknown>, abandon: () => Promise<unknown>) => Promise<unknown>,
+	/** Scripts one persona turn; returns false to answer [SILENT] at once. */
+	onPersona: (input: SessionSendInput, port: ScriptedSessionPort) => boolean = () => false,
+) {
+	const directory = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-pane-close-")));
+	const repo = join(directory, "repo");
+	await mkdir(repo);
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(
+			["git", "-C", repo, "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", ...args],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		if (result.exitCode) throw new Error(result.stderr.toString());
+		return result.stdout.toString().trim();
+	};
+	git("init", "-q");
+	git("commit", "--allow-empty", "-qm", "fixture");
+	const path = join(directory, "assigned");
+	git("worktree", "add", "-qb", "firstmate/pane", path);
+	const assignment: WorkFirstmateAssignmentParams = {
+		taskId: "pane-task",
+		name: "pane",
+		ownerId: "owner",
+		messageId: "assignment",
+		thread: { platform: "discord", kind: "thread", conversationId: "parent-thread", parentId: "cockpit" },
+		mandate: { id: "mandate", text: "Fix the scoped parser", commit: false, push: false },
+		worktree: {
+			path,
+			commonDir: await realpath(git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir")),
+			gitDir: await realpath(git("-C", path, "rev-parse", "--absolute-git-dir")),
+			branch: "firstmate/pane",
+		},
+	};
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: {
+			"discord:cockpit": { engagement: "open", audience: "all" },
+			"discord:repo-channel": { engagement: "open", audience: "all" },
+		},
+	};
+	const db = await Store.open(config.dbPath);
+	const childKey = originKey(paneChild);
+	const port = new ScriptedSessionPort({
+		onBind: (input) => db.bindings.getSessionRecord(input.originKey)?.sessionId || crypto.randomUUID(),
+		onSend: (input, scripted) => {
+			if (input.sessionId === db.bindings.getSessionRecord("work/task/pane")?.sessionId) return;
+			if (!onPersona(input, scripted)) scripted.complete(input.opRef, "[SILENT]");
+		},
+	});
+	attachTestBrokerOwnership(db, port, join(directory, "agent"));
+	const checks = spyOn(ghChecks, "ghCheckStatusClient").mockReturnValue({ getCheckStatus: async () => null });
+	let server: GatewayServer | undefined;
+	let adapter: GajaewayClient | undefined;
+	let client: GajaewayClient | undefined;
+	const stop = async () => {
+		await client?.close();
+		await adapter?.close();
+		await server?.stop();
+		client = adapter = undefined;
+		server = undefined;
+	};
+	const abandon = () => client!.request("work.retire", { abandon: "pane" });
+	const start = async () => {
+		server = await startUnixServer({ config, database: db, sessionPort: port });
+		const opened = await GajaewayClient.connectSocket(config.socketPath, { clientName: "adapter-discord" });
+		adapter = opened;
+		opened.on("discord.thread.open", (value) => {
+			const { requestId } = value as { requestId: string };
+			void onOpen(
+				() =>
+					opened.request("discord.thread.opened", {
+						requestId,
+						threadId: paneChild.conversationId,
+						parentChannelId: "repo-channel",
+					}),
+				abandon,
+			);
+		});
+		client = await GajaewayClient.connectSocket(config.socketPath);
+	};
+	await start();
+	return {
+		db,
+		port,
+		assignment,
+		childKey,
+		start,
+		stop,
+		abandon,
+		request: <T = unknown>(verb: string, params: unknown) => client!.request<T>(verb, params),
+		/** One call on a connection carrying the session token of `key`, as that session's own shell does. */
+		as: async <T = unknown>(key: string, verb: string, params: unknown, connected = () => {}): Promise<T> => {
+			const token = sessionPrincipalToken(db, key, db.bindings.getSessionRecord(key)!.epoch);
+			const connection = await GajaewayClient.connectSocket(config.socketPath, { sessionToken: token });
+			try {
+				connected();
+				return await connection.request<T>(verb, params);
+			} finally {
+				await connection.close();
+			}
+		},
+		open: () => client!.workStart({ firstmate: assignment }),
+		chat: (messageId: string) =>
+			client!.request<{ engaged: boolean }>("chat.send", {
+				origin: paneChild,
+				messageId,
+				text: "Status?",
+				engagement: { mentioned: false, group: true, authorId: "owner" },
+			}),
+		/** A turn in FirstMate's own thread, or in another one, which binds its session. */
+		firstmateSession: async (messageId: string, text = "Status?", origin = assignment.thread): Promise<string> => {
+			const key = originKey(origin);
+			await client!.request("chat.send", {
+				origin,
+				messageId,
+				text,
+				engagement: { mentioned: true, group: true, authorId: "owner" },
+			});
+			await until(() => db.inbox.messageDisposition(key, messageId)?.message.turn_state === "done");
+			return db.bindings.getSessionRecord(key)!.sessionId;
+		},
+		edit: (messageId: string) =>
+			client!.request<{ engaged: boolean }>("chat.edit", {
+				origin: paneChild,
+				messageId,
+				text: "Status now?",
+				engagement: { mentioned: false, group: true, authorId: "owner" },
+			}),
+		answered: (messageId: string) => db.inbox.messageDisposition(childKey, messageId)?.message.turn_state === "done",
+		paneSession: () => db.bindings.getSessionRecord(childKey)?.sessionId,
+		watch: () =>
+			new MonitorRegistry(db).add({
+				name: "pane-watch",
+				trigger: { kind: "cron", schedule: "0 0 1 1 *" },
+				eventTypes: ["pr.review"],
+				reportTo: paneChild,
+			}).monitorId,
+		watched: (monitorId: string) => new MonitorRegistry(db).get(monitorId) !== undefined,
+		/** The pane starts its worker, the worker settles, and the pane and FirstMate consume its report. */
+		settledWorker: async () => {
+			const kickoff = "firstmate-pane-kickoff:pane";
+			await until(() => db.inbox.messageDisposition(childKey, kickoff)?.message.turn_state === "done");
+			const started = await client!.workStart({
+				name: "pane",
+				text: assignment.mandate.text,
+				cwd: path,
+				callerSessionId: db.bindings.getSessionRecord(childKey)!.sessionId,
+			});
+			if (!started.started) throw new Error("unexpected hold");
+			port.complete(started.opRef, "local result");
+			await until(() => Boolean(db.work.workAttemptGet(started.opRef)?.settledAt));
+			const { reportId } = db.work.workAttemptGet(started.opRef)!;
+			await until(() => db.inbox.reportConsumed(childKey, reportId));
+			// FirstMate's own copy must not absorb the next message to its thread as a steer.
+			await until(() => db.inbox.reportConsumed(originKey(assignment.thread), `${reportId}:firstmate`));
+			return started;
+		},
+		/** Texts delivered to a conversation, in order. */
+		texts: (key: string): string[] =>
+			db.outbox
+				.rows()
+				.filter((row) => row.origin_key === key)
+				.map((row) => JSON.parse(row.payload_json).text),
+		preflight: () =>
+			client!.request<{ engaged: boolean }>("chat.preflight", {
+				origin: paneChild,
+				engagement: { mentioned: true, group: true, authorId: "owner" },
+			}),
+		/** The exact approval of a settled attempt, and the release that names its receipt. */
+		closeout: async (opRef: string) => {
+			const observed = await client!.workInspect({ name: "pane", taskId: assignment.taskId, opRef });
+			if (!observed.identity || observed.evidence.completeness === "unavailable") throw new Error("no lane evidence");
+			const { sessionKey: _sessionKey, ...identity } = observed.identity;
+			const binding = {
+				name: "pane",
+				identity,
+				ownerId: assignment.ownerId,
+				thread: assignment.thread,
+				mandateId: assignment.mandate.id,
+				scope: "Accept only the scoped local result",
+			};
+			return {
+				approval: {
+					...binding,
+					messageId: "approval-message",
+					decision: "accept_outcome",
+					evidence: { ...observed.evidence, reasons: observed.reasons },
+				},
+				release: (approvalId: string) => ({
+					firstmate: {
+						...binding,
+						messageId: "release-message",
+						approvalId,
+						action: "release_session_preserve_work",
+					},
+				}),
+			};
+		},
+		cleanup: async () => {
+			await stop();
+			checks.mockRestore();
+			db.close();
+			await rm(directory, { recursive: true, force: true });
+		},
+	};
+}
+
+const busyClose = () => new GjcCliError("refused", 0, "", { code: "busy", refused: true });
+
+test("a worker that refuses to close leaves the pane answering in its own session with its monitors", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const worker = await g.settledWorker();
+		const session = g.paneSession();
+		const monitor = g.watch();
+		g.port.closeOutcomes.set(worker.sessionId, [busyClose()]);
+		await expect(g.abandon()).rejects.toThrow("session_busy");
+		expect(g.db.work.firstmate.abandoned("pane")).toBe(false);
+		expect(paneClosed(g.db, paneChild)).toBe(false);
+		expect(g.watched(monitor)).toBe(true);
+		expect((await g.chat("after-refusal")).engaged).toBe(true);
+		await until(() => g.answered("after-refusal"));
+		expect(g.paneSession()).toBe(session!);
+		// The retry closes both, removes the monitors and refuses later chat and edits.
+		expect(await g.abandon()).toEqual({ abandoned: true, name: "pane" });
+		expect(paneClosed(g.db, paneChild)).toBe(true);
+		expect(g.paneSession()).toBe("");
+		expect(g.watched(monitor)).toBe(false);
+		expect((await g.chat("after-close")).engaged).toBe(false);
+		expect((await g.edit("after-refusal")).engaged).toBe(false);
+		expect(g.db.inbox.pendingOldest(g.childKey)).toBeUndefined();
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a message that arrives while the pane closes is answered and holds the abandonment", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const worker = await g.settledWorker();
+		const session = g.paneSession()!;
+		// First while the pane session closes, then while the worker closes.
+		for (const [message, closing] of [
+			["during-pane-close", session],
+			["during-worker-close", worker.sessionId],
+		] as const) {
+			let release!: () => void;
+			g.port.closeGate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const before = g.port.closes.length;
+			const abandoning = g.abandon().then(
+				() => "abandoned",
+				(error: Error) => error.message,
+			);
+			await until(() => g.port.closes.length > before);
+			if (closing !== session) {
+				const paneRelease = release;
+				g.port.closeGate = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				paneRelease();
+				await until(() => g.port.closes.at(-1)?.sessionId === closing);
+			}
+			expect((await g.chat(message)).engaged).toBe(true);
+			g.port.closeGate = undefined;
+			release();
+			expect(await abandoning).toContain("pane_session_busy");
+			await until(() => g.answered(message));
+			expect(g.db.work.firstmate.abandoned("pane")).toBe(false);
+			expect(g.paneSession()).toBe(session);
+		}
+		expect(await g.abandon()).toEqual({ abandoned: true, name: "pane" });
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a pane created after its task was abandoned is recorded closed, with no notice or kickoff", async () => {
+	const g = await paneGateway(async (reply, abandon) => {
+		await abandon();
+		await reply();
+	});
+	try {
+		const opened = await g.open();
+		expect(opened).toMatchObject({ started: false, held: true, state: "pane_unavailable" });
+		expect((opened as { reason: string }).reason).toContain("task_ended");
+		expect(readLanePane(g.db, "pane")?.childOrigin).toEqual(paneChild);
+		expect(paneClosed(g.db, paneChild)).toBe(true);
+		expect(g.db.outbox.rows()).toHaveLength(0);
+		expect(g.db.inbox.messageDisposition(g.childKey, "firstmate-pane-kickoff:pane")).toBeUndefined();
+		expect((await g.chat("late")).engaged).toBe(false);
+		expect(g.port.binds).toHaveLength(0);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a task abandoned before its pane is requested opens no Discord thread", async () => {
+	let opens = 0;
+	const g = await paneGateway(async (reply) => {
+		opens++;
+		return await reply();
+	});
+	const write = g.db.core.metaSet.bind(g.db.core);
+	const claim = spyOn(g.db.core, "metaSet").mockImplementation((key, value) => {
+		write(key, value);
+		// The claim is committed when this runs, and the gateway is still reading the repository name.
+		if (key.includes("pane") && value.includes('"state":"requested"'))
+			queueMicrotask(() =>
+				g.db.transaction((tx) =>
+					g.db.work.firstmate.recordAbandonment(tx, "pane", "no_outcome", new Date().toISOString()),
+				),
+			);
+	});
+	try {
+		expect(await g.open()).toMatchObject({
+			started: false,
+			reason: expect.stringMatching(/^pane_task_ended;/),
+		});
+		expect(g.db.work.firstmate.abandoned("pane")).toBe(true);
+		expect(opens).toBe(0);
+	} finally {
+		claim.mockRestore();
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a crash before the close commits restarts with an answering pane; after it, with a closed one", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		await g.settledWorker();
+		const session = g.paneSession()!;
+		const monitor = g.watch();
+		// Both sessions are closed, then the gateway dies inside the committing transaction.
+		const record = spyOn(g.db.work.firstmate, "recordAbandonment").mockImplementation(() => {
+			throw new Error("crash");
+		});
+		await expect(g.abandon()).rejects.toThrow("crash");
+		record.mockRestore();
+		await g.stop();
+		await g.start();
+		expect(paneClosed(g.db, paneChild)).toBe(false);
+		expect(g.watched(monitor)).toBe(true);
+		expect((await g.chat("after-crash")).engaged).toBe(true);
+		await until(() => g.answered("after-crash"));
+		expect(g.paneSession()).toBe(session);
+		// The task end committed, and the gateway died before the monitor removal.
+		await g.stop();
+		g.db.transaction((tx) => g.db.work.firstmate.recordAbandonment(tx, "pane", "no_outcome", new Date().toISOString()));
+		await g.start();
+		expect(paneClosed(g.db, paneChild)).toBe(true);
+		expect(g.watched(monitor)).toBe(false);
+		expect((await g.chat("after-commit")).engaged).toBe(false);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("work.retire refuses an abandonment mixed with another request, and a name beside allDead", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const monitor = g.watch();
+		for (const extra of [{ name: "pane" }, { force: true }, { allDead: true }, { firstmate: {} }, { other: 1 }])
+			await expect(g.request("work.retire", { abandon: "pane", ...extra })).rejects.toMatchObject({
+				code: "invalid_params",
+			});
+		expect(g.db.work.firstmate.abandoned("pane")).toBe(false);
+		expect(paneClosed(g.db, paneChild)).toBe(false);
+		expect(g.watched(monitor)).toBe(true);
+		await expect(g.request("work.retire", { allDead: true, name: "pane" })).rejects.toMatchObject({
+			code: "invalid_params",
+		});
+		expect(await g.request("work.retire", { allDead: true })).toMatchObject({ retired: false, count: 0 });
+		expect(await g.request<unknown>("work.retire", { abandon: "pane", callerSessionId: "unbound" })).toEqual({
+			abandoned: true,
+			name: "pane",
+		});
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("FirstMate verbs act for the authenticated session, whatever caller the request claims", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const worker = await g.settledWorker();
+		const firstmate = originKey(g.assignment.thread);
+		const session = await g.firstmateSession("bind-firstmate");
+		const firstmateCorrection = {
+			name: "pane",
+			taskId: g.assignment.taskId,
+			ownerId: g.assignment.ownerId,
+			messageId: "unrecorded-wake",
+			thread: g.assignment.thread,
+			mandateId: g.assignment.mandate.id,
+			priorOpRef: worker.opRef,
+			text: "Correct the result",
+		};
+		const attempts = () => g.db.work.firstmate.attemptsForTask(g.assignment.taskId).length;
+		const { approval, release } = await g.closeout(worker.opRef);
+		// The pane's shell drops its session id, claims an unbound one, or claims FirstMate's.
+		for (const claim of [{}, { callerSessionId: "unbound" }, { callerSessionId: session }]) {
+			await expect(g.as(g.childKey, "work.start", { firstmateCorrection, ...claim })).rejects.toMatchObject({
+				detail: { reason: "correction_wake_unrecorded" },
+			});
+			await expect(g.as(g.childKey, "work.retire", { abandon: "pane", ...claim })).rejects.toThrow(
+				"lane_less_caller_not_firstmate",
+			);
+		}
+		expect(await g.as<unknown>(g.childKey, "work.approve", approval)).toEqual({
+			recorded: false,
+			held: true,
+			reason: "approval_caller_not_firstmate",
+		});
+		expect(attempts()).toBe(1);
+		expect(g.db.work.firstmate.abandoned("pane")).toBe(false);
+		// FirstMate's own shell approves; the pane still cannot release what FirstMate approved.
+		const approved = await g.as<WorkApproveResult>(firstmate, "work.approve", approval);
+		if (!approved.recorded) throw new Error(approved.reason);
+		expect(await g.as<unknown>(g.childKey, "work.retire", release(approved.approval.approvalId))).toEqual({
+			retired: false,
+			held: true,
+			reason: "release_caller_not_firstmate",
+		});
+		expect(g.paneSession()).toBeTruthy();
+		// A session whose binding moved after it connected acts for nobody.
+		await expect(
+			g.as(firstmate, "work.retire", { abandon: "pane" }, () =>
+				g.db.transaction((tx) => g.db.bindings.rotateEpoch(tx, firstmate)),
+			),
+		).rejects.toThrow("no longer bound");
+		expect(g.db.work.firstmate.abandoned("pane")).toBe(false);
+		await g.firstmateSession("rebind-firstmate");
+		const released = await g.as<unknown>(firstmate, "work.retire", release(approved.approval.approvalId));
+		expect(released).toMatchObject({ retired: true });
+		// The completed release replays for its owner and for a local caller, and for no other session.
+		const other = { ...g.assignment.thread, conversationId: "other-thread" };
+		await g.firstmateSession("bind-other", "Status?", other);
+		expect(await g.as<unknown>(originKey(other), "work.retire", release(approved.approval.approvalId))).toEqual({
+			retired: false,
+			held: true,
+			reason: "release_caller_not_firstmate",
+		});
+		expect(await g.as<unknown>(firstmate, "work.retire", release(approved.approval.approvalId))).toEqual(released);
+		expect(await g.request<unknown>("work.retire", release(approved.approval.approvalId))).toEqual(released);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a local caller without a session token keeps its own authority over FirstMate verbs", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const worker = await g.settledWorker();
+		// The session id a caller claims still narrows it to that session.
+		await expect(g.request("work.retire", { abandon: "pane", callerSessionId: g.paneSession()! })).rejects.toThrow(
+			"lane_less_caller_not_firstmate",
+		);
+		const { approval, release } = await g.closeout(worker.opRef);
+		const approved = await g.request<WorkApproveResult>("work.approve", approval);
+		if (!approved.recorded) throw new Error(approved.reason);
+		expect(await g.request<unknown>("work.retire", release(approved.approval.approvalId))).toMatchObject({
+			retired: true,
+		});
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+/** Answers a FirstMate turn whose prompt holds `SAY <key>` with the scripted reply. */
+const scriptedReplies =
+	(replies: Record<string, string>) =>
+	(input: SessionSendInput, port: ScriptedSessionPort): boolean => {
+		const reply = Object.entries(replies).find(([key]) => input.text.includes(`SAY ${key}`))?.[1];
+		if (reply === undefined) return false;
+		port.complete(input.opRef, reply);
+		return true;
+	};
+
+test("a released pane takes no post, edit, preflight or replayed start", async () => {
+	const paneKey = originKey(paneChild);
+	let opens = 0;
+	const g = await paneGateway(
+		(reply) => {
+			opens++;
+			return reply();
+		},
+		scriptedReplies({
+			"open post": `[POST:${paneKey}] posted while open`,
+			"open reply": `[REPLY:${paneKey}] replied while open`,
+			"closed post": `[POST:${paneKey}] posted after close`,
+			"closed reply": `[REPLY:${paneKey}] replied after close`,
+		}),
+	);
+	try {
+		await g.open();
+		const worker = await g.settledWorker();
+		const firstmate = originKey(g.assignment.thread);
+		await g.firstmateSession("open-1", "SAY open post");
+		await g.firstmateSession("open-2", "SAY open reply");
+		expect(g.texts(paneKey)).toContain("posted while open");
+		expect(g.texts(paneKey)).toContain("replied while open");
+		expect(g.texts(firstmate)).not.toContain("replied while open");
+		expect((await g.chat("before-close")).engaged).toBe(true);
+		await until(() => g.answered("before-close"));
+		expect((await g.preflight()).engaged).toBe(true);
+		const { approval, release } = await g.closeout(worker.opRef);
+		const approved = await g.request<WorkApproveResult>("work.approve", approval);
+		if (!approved.recorded) throw new Error(approved.reason);
+		expect(await g.request<unknown>("work.retire", release(approved.approval.approvalId))).toMatchObject({
+			retired: true,
+		});
+		const delivered = g.texts(paneKey);
+		// The words stay with the persona that wrote them, as for every other refused target.
+		await g.firstmateSession("closed-1", "SAY closed post");
+		await g.firstmateSession("closed-2", "SAY closed reply");
+		expect(g.texts(paneKey)).toEqual(delivered);
+		expect(g.texts(firstmate)).toContain("posted after close");
+		expect(g.texts(firstmate)).toContain("replied after close");
+		expect((await g.preflight()).engaged).toBe(false);
+		expect((await g.edit("before-close")).engaged).toBe(false);
+		expect(g.db.inbox.pendingOldest(paneKey)).toBeUndefined();
+		// The same assignment again names the ended task, not an open pane or a missing lane.
+		const replay = await g.open();
+		expect(replay).toMatchObject({ started: false, held: true, state: "pane_unavailable" });
+		expect((replay as { reason: string }).reason).toBe("pane_closed; the task already ended");
+		expect(opens).toBe(1);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a post held mid-turn stays with FirstMate when its pane closes before the turn ends", async () => {
+	const paneKey = originKey(paneChild);
+	let turn: SessionSendInput | undefined;
+	const g = await paneGateway(
+		(reply) => reply(),
+		(input, port) => {
+			if (!input.text.includes("SAY held")) return false;
+			turn = input;
+			port.emitTool(input.sessionId);
+			port.emitAssistant(input.sessionId, `[POST:${paneKey}] held for the pane`, "held-mid", input.opRef);
+			return true;
+		},
+	);
+	try {
+		await g.open();
+		await g.settledWorker();
+		const answered = g.firstmateSession("held", "SAY held");
+		await until(() => turn !== undefined && g.db.core.metaGet(`held-posts:${turn.opRef}`) !== undefined);
+		expect(await g.abandon()).toEqual({ abandoned: true, name: "pane" });
+		g.port.complete(turn!.opRef, "Done.");
+		await answered;
+		expect(g.texts(paneKey)).not.toContain("held for the pane");
+		expect(g.texts(originKey(g.assignment.thread))).toEqual(["Done.", "held for the pane"]);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a pane's wake joins the turn FirstMate is already running, once", async () => {
+	let held: SessionSendInput | undefined;
+	const g = await paneGateway(
+		(reply) => reply(),
+		(input, port) => {
+			if (input.text.includes("SAY busy")) {
+				held = input;
+				return true;
+			}
+			if (!input.text.includes("Status?")) return false;
+			port.complete(input.opRef, "Noted.\n[WAKE:firstmate] the owner narrowed the ask");
+			return true;
+		},
+	);
+	try {
+		await g.open();
+		await g.settledWorker();
+		const answered = g.firstmateSession("busy", "SAY busy");
+		await until(() => held !== undefined);
+		await g.chat("narrowed");
+		await until(() => g.port.steers.length === 1);
+		expect(g.port.steers[0]).toMatchObject({
+			sessionId: held!.sessionId,
+			text: expect.stringContaining("the owner narrowed the ask"),
+		});
+		g.port.complete(held!.opRef, "Done.");
+		await answered;
+		expect(g.db.inbox.pendingOldest(originKey(g.assignment.thread))).toBeUndefined();
+		expect(g.port.steers).toHaveLength(1);
+		expect(g.port.sendAttempts.some((input) => input.text.includes("the owner narrowed the ask"))).toBe(false);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a post to the pane survives the language rewrite of the reply that carried it", async () => {
+	const paneKey = originKey(paneChild);
+	let rejected = 0;
+	const g = await paneGateway(
+		(reply) => reply(),
+		(input, port) => {
+			if (!input.text.includes("SAY rewrite")) return false;
+			if (rejected++ > 0) port.complete(input.opRef, "Done.");
+			else {
+				// Only the terminal answer carries the post: no mid-turn frame held a copy of it.
+				const answer = `修正内容と判定結果の独立確認も始めました。\n[POST:${paneKey}] Check the parser`;
+				port.seedOperation(input.opRef, input.sessionId, "terminal_ok", answer);
+				port.emitTurnEnd(input.sessionId, input.opRef, "agent_end");
+			}
+			return true;
+		},
+	);
+	try {
+		await g.open();
+		await g.settledWorker();
+		await g.firstmateSession("rewrite", "SAY rewrite please, in English");
+		expect(rejected).toBe(2);
+		expect(g.texts(originKey(g.assignment.thread))).toEqual(["Done."]);
+		expect(g.texts(paneKey).filter((text) => text === "Check the parser")).toHaveLength(1);
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("a pane whose provenance is damaged takes no edit or preflight, like chat.send", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		expect((await g.chat("before-damage")).engaged).toBe(true);
+		await until(() => g.answered("before-damage"));
+		g.db.core.metaSet(`firstmate-pane/child/${g.childKey}`, "{}");
+		expect((await g.chat("after-damage")).engaged).toBe(false);
+		expect((await g.edit("before-damage")).engaged).toBe(false);
+		expect((await g.preflight()).engaged).toBe(false);
+		expect(g.db.inbox.pendingOldest(g.childKey)).toBeUndefined();
+	} finally {
+		await g.cleanup();
+	}
+}, 30_000);
+
+test("no enabled monitor can be pointed at a closed pane", async () => {
+	const g = await paneGateway((reply) => reply());
+	try {
+		await g.open();
+		const spec = {
+			name: "late-watch",
+			trigger: { kind: "cron", schedule: "0 0 1 1 *" },
+			eventTypes: ["pr.review"],
+		};
+		const disabled = await g.request<{ monitorId: string }>("monitor.add", {
+			...spec,
+			reportTo: paneChild,
+			enabled: false,
+		});
+		const elsewhere = await g.request<{ monitorId: string }>("monitor.add", { ...spec, reportTo: g.assignment.thread });
+		expect(await g.abandon()).toEqual({ abandoned: true, name: "pane" });
+		const refused = { code: "invalid_params", message: expect.stringContaining("closed FirstMate pane") };
+		for (const [verb, params] of [
+			["monitor.add", { ...spec, reportTo: paneChild }],
+			// With no reportTo the report follows the channel target.
+			["monitor.add", { ...spec, channelTarget: { origin: paneChild } }],
+			["monitor.update", { monitorId: disabled.monitorId, enabled: true }],
+			["monitor.update", { monitorId: elsewhere.monitorId, reportTo: paneChild }],
+		] as const)
+			await expect(g.request(verb, params)).rejects.toMatchObject(refused);
+		const registry = new MonitorRegistry(g.db);
+		expect(registry.reportingTo(g.childKey)).toEqual([]);
+		expect(registry.get(elsewhere.monitorId)?.reportTo).toEqual(g.assignment.thread);
+		// A disabled monitor reports nowhere, so it can still be edited.
+		await g.request("monitor.update", { monitorId: disabled.monitorId, name: "renamed" });
+		expect(registry.get(disabled.monitorId)?.name).toBe("renamed");
+	} finally {
+		await g.cleanup();
 	}
 }, 30_000);

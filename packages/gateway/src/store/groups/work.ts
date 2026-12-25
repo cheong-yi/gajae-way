@@ -56,29 +56,9 @@ function approvalRequest(approval: FirstmateApproval) {
 	return request;
 }
 
-/**
- * An approval hold names the one settled attempt an owner's approval may resolve. Opened when
- * a FirstMate attempt settles; a later settled attempt supersedes it.
- */
-export interface FirstmateApprovalHold {
-	readonly kind: "approval";
-	readonly key: string;
-	readonly taskId: string;
-	readonly opRef: string;
-	readonly ordinal: number;
-	readonly sessionId: string;
-	readonly epoch: number;
-	readonly state: "open" | "resolved" | "superseded";
-	readonly approvalId?: string;
-	readonly messageId?: string;
-}
-
 /** Lanes with a confirmed preserving release: the one definition every released-lane read uses. */
 const RELEASED_LANES =
 	"SELECT a.lane_name FROM firstmate_release_receipts r JOIN firstmate_release_intents i ON i.release_id = r.release_id JOIN firstmate_attempts a ON a.op_ref = i.op_ref";
-
-const HOLD_PREFIX = "firstmate-hold/";
-const holdPrefix = (name: string) => `${HOLD_PREFIX}approval/${name}/`;
 
 /** Why the task's checks cycle ended red, for the correction that answers it. */
 export interface FirstmateChecksRed {
@@ -90,11 +70,15 @@ export interface FirstmateChecksRed {
 }
 
 const CHECKS_RED_PREFIX = "firstmate-checks-red/";
-const CHECKS_CORRECTION_PREFIX = "firstmate-checks-corrections/";
+export type FirstmateCorrectionBudget = "checks" | "monitor";
 /** One key per charged correction attempt, valued by its task, so only that attempt's slot returns. */
-const CHECKS_CORRECTION_CHARGE_PREFIX = "firstmate-checks-charge/";
-const MONITOR_CORRECTION_PREFIX = "firstmate-monitor-corrections/";
-const MONITOR_CORRECTION_CHARGE_PREFIX = "firstmate-monitor-charge/";
+const CORRECTION_BUDGET_META: Record<
+	FirstmateCorrectionBudget,
+	{ readonly countPrefix: string; readonly chargePrefix: string }
+> = {
+	checks: { countPrefix: "firstmate-checks-corrections/", chargePrefix: "firstmate-checks-charge/" },
+	monitor: { countPrefix: "firstmate-monitor-corrections/", chargePrefix: "firstmate-monitor-charge/" },
+};
 /**
  * A correction that prepares a fresh session. Recorded before its bind and updated with the bound
  * session, so a restart between the binding write and the attempt record still recognizes that
@@ -132,42 +116,6 @@ export class FirstmateStore {
 		this.#bindings = new BindingsGroup(core);
 	}
 
-	#holds(name: string): FirstmateApprovalHold[] {
-		const prefix = holdPrefix(name);
-		return this.#core.metaKeysInRange(prefix, `${prefix}\uffff`).map((key) => {
-			const hold = JSON.parse(this.#core.metaGet(key)!) as FirstmateApprovalHold;
-			firstmateAssert(hold.kind === "approval" && hold.key === key, "hold_corrupt");
-			return hold;
-		});
-	}
-
-	#putHold(tx: WriteTx, hold: FirstmateApprovalHold): void {
-		this.#core.assertActive(tx);
-		this.#core.metaSet(hold.key, receiptJson(hold));
-	}
-
-	approvalHolds(name: string): FirstmateApprovalHold[] {
-		return this.#holds(name);
-	}
-
-	/** Records the settled attempt as the lane's one open approval hold; earlier open holds are superseded. */
-	openApprovalHold(tx: WriteTx, name: string, attempt: FirstmateAttempt): void {
-		const key = `${holdPrefix(name)}${String(attempt.ordinal).padStart(10, "0")}`;
-		if (this.#core.metaGet(key) !== undefined) return;
-		for (const hold of this.approvalHolds(name))
-			if (hold.state === "open") this.#putHold(tx, { ...hold, state: "superseded" });
-		this.#putHold(tx, {
-			kind: "approval",
-			key,
-			taskId: attempt.taskId,
-			opRef: attempt.opRef,
-			ordinal: attempt.ordinal,
-			sessionId: attempt.sessionId,
-			epoch: attempt.epoch,
-			state: "open",
-		});
-	}
-
 	/** A confirmed preserving release: the lane keeps its records but no longer reserves its checkout or thread. */
 	released(name: string): boolean {
 		return (
@@ -175,6 +123,11 @@ export class FirstmateStore {
 				.prepare(`SELECT 1 FROM firstmate_assignments WHERE lane_name = ? AND lane_name IN (${RELEASED_LANES})`)
 				.get(name) !== null
 		);
+	}
+
+	/** An abandonment or preserving release settles the task; it no longer requires the owner's decision. */
+	settled(name: string): "abandoned" | "released" | undefined {
+		return this.released(name) ? "released" : this.abandoned(name) ? "abandoned" : undefined;
 	}
 
 	approval(approvalId: string): FirstmateApproval | undefined {
@@ -298,14 +251,9 @@ export class FirstmateStore {
 	 * A closed lane (empty session binding) stays decidable. Closing rotates the epoch
 	 * (abandonment, release, a lost session), so the epoch cannot be required to match.
 	 */
-	allowClosedDecision(binding: FirstmateDecisionBinding): boolean {
-		const row = this.#bindings.getSessionRecord(`work/task/${binding.name}`);
-		return row !== undefined && !row.sessionId;
-	}
-
 	#assertLiveBinding(binding: FirstmateDecisionBinding): void {
-		if (this.allowClosedDecision(binding)) return;
 		const row = this.#bindings.getSessionRecord(`work/task/${binding.name}`);
+		if (row && !row.sessionId) return;
 		firstmateAssert(
 			row?.sessionId === binding.identity.sessionId && row.epoch === binding.identity.epoch,
 			"decision_binding_stale",
@@ -390,15 +338,6 @@ export class FirstmateStore {
 				approval.messageId,
 				receiptJson(approval),
 			);
-		// The approval answers its attempt's hold; an outcome approval opens the one finish hold.
-		for (const hold of this.approvalHolds(approval.name))
-			if (hold.state === "open" && hold.opRef === approval.identity.opRef)
-				this.#putHold(tx, {
-					...hold,
-					state: "resolved",
-					approvalId: approval.approvalId,
-					messageId: approval.messageId,
-				});
 	}
 
 	releaseIntent(releaseId: string): FirstmateReleaseIntent | undefined {
@@ -556,56 +495,32 @@ export class FirstmateStore {
 		this.#core.metaDelete(CHECKS_RED_PREFIX + taskId);
 	}
 
-	/** Check-driven corrections already admitted for this task; the cap outlives a settled cycle. */
-	checksCorrections(taskId: string): number {
-		const raw = this.#core.metaGet(CHECKS_CORRECTION_PREFIX + taskId);
+	/** Corrections of the given budget already admitted for this task; the bound outlives a settled cycle. */
+	corrections(budget: FirstmateCorrectionBudget, taskId: string): number {
+		const raw = this.#core.metaGet(CORRECTION_BUDGET_META[budget].countPrefix + taskId);
 		if (raw === undefined) return 0;
 		const count = Number(raw);
-		firstmateAssert(Number.isSafeInteger(count) && count >= 0, "checks_correction_count_corrupt");
+		firstmateAssert(Number.isSafeInteger(count) && count >= 0, `${budget}_correction_count_corrupt`);
 		return count;
 	}
 
 	/** Spends one slot for `opRef`, the attempt that spends it; the receipt makes the refund exact. */
-	chargeChecksCorrection(taskId: string, opRef: string): void {
-		const spent = this.checksCorrections(taskId);
-		this.#core.metaSet(CHECKS_CORRECTION_PREFIX + taskId, String(spent + 1));
-		this.#core.metaSet(CHECKS_CORRECTION_CHARGE_PREFIX + opRef, taskId);
-	}
-	/** Returns the slot a refused send never used. A second settle of the same attempt refunds nothing. */
-	refundChecksCorrection(opRef: string): boolean {
-		const key = CHECKS_CORRECTION_CHARGE_PREFIX + opRef;
-		const taskId = this.#core.metaGet(key);
-		if (taskId === undefined) return false;
-		this.#core.metaDelete(key);
-		const spent = this.checksCorrections(taskId);
-		if (spent > 0) this.#core.metaSet(CHECKS_CORRECTION_PREFIX + taskId, String(spent - 1));
-		return true;
-	}
-
-	/** Monitor-report corrections already admitted for this task, separate from the checks bound. */
-	monitorCorrections(taskId: string): number {
-		const raw = this.#core.metaGet(MONITOR_CORRECTION_PREFIX + taskId);
-		if (raw === undefined) return 0;
-		const count = Number(raw);
-		firstmateAssert(Number.isSafeInteger(count) && count >= 0, "monitor_correction_count_corrupt");
-		return count;
-	}
-
-	/** Spends one slot for `opRef`, the attempt that spends it; the receipt makes the refund exact. */
-	chargeMonitorCorrection(taskId: string, opRef: string): void {
-		const spent = this.monitorCorrections(taskId);
-		this.#core.metaSet(MONITOR_CORRECTION_PREFIX + taskId, String(spent + 1));
-		this.#core.metaSet(MONITOR_CORRECTION_CHARGE_PREFIX + opRef, taskId);
+	chargeCorrection(budget: FirstmateCorrectionBudget, taskId: string, opRef: string): void {
+		const meta = CORRECTION_BUDGET_META[budget];
+		const spent = this.corrections(budget, taskId);
+		this.#core.metaSet(meta.countPrefix + taskId, String(spent + 1));
+		this.#core.metaSet(meta.chargePrefix + opRef, taskId);
 	}
 
 	/** Returns the slot a refused send never used. A second settle of the same attempt refunds nothing. */
-	refundMonitorCorrection(opRef: string): boolean {
-		const key = MONITOR_CORRECTION_CHARGE_PREFIX + opRef;
+	refundCorrection(budget: FirstmateCorrectionBudget, opRef: string): boolean {
+		const meta = CORRECTION_BUDGET_META[budget];
+		const key = meta.chargePrefix + opRef;
 		const taskId = this.#core.metaGet(key);
 		if (taskId === undefined) return false;
 		this.#core.metaDelete(key);
-		const spent = this.monitorCorrections(taskId);
-		if (spent > 0) this.#core.metaSet(MONITOR_CORRECTION_PREFIX + taskId, String(spent - 1));
+		const spent = this.corrections(budget, taskId);
+		if (spent > 0) this.#core.metaSet(meta.countPrefix + taskId, String(spent - 1));
 		return true;
 	}
 
@@ -677,7 +592,9 @@ export class FirstmateStore {
 	recordAssignment(tx: WriteTx, assignment: FirstmateAssignment): void {
 		this.#core.assertActive(tx);
 		this.assertAssignment(assignment);
-		if (this.assignment(assignment.name)) return;
+		if (!this.assignment(assignment.name)) this.#insertAssignment(tx, assignment);
+	}
+	#insertAssignment(tx: WriteTx, assignment: FirstmateAssignment): void {
 		this.#db
 			.prepare(
 				"INSERT INTO firstmate_assignments (task_id, lane_name, owner_id, message_id, thread_key, worktree_path, git_dir, assignment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -696,6 +613,18 @@ export class FirstmateStore {
 	}
 	abandoned(name: string): boolean {
 		return this.#db.prepare("SELECT lane_name FROM firstmate_abandonments WHERE lane_name = ?").get(name) !== null;
+	}
+	/** An abandoned task frees its worktree and thread. Its name, task id and message stay used. */
+	assertNotAbandoned(assignment: FirstmateAssignment): void {
+		firstmateAssert(
+			!this.#db
+				.prepare(
+					"SELECT 1 FROM firstmate_assignments WHERE lane_name IN (SELECT lane_name FROM firstmate_abandonments) AND (task_id = ? OR lane_name = ? OR (owner_id = ? AND message_id = ?))",
+				)
+				.get(assignment.taskId, assignment.name, assignment.ownerId, assignment.messageId),
+			"abandoned_task_reused",
+			"an abandoned task already used this lane name, task id or message id; use a new lane name, task id and message id",
+		);
 	}
 	recordAbandonment(tx: WriteTx, name: string, reason: string, at: string): void {
 		firstmateAssert(this.assignment(name) !== undefined, "assignment_missing");
@@ -935,81 +864,65 @@ export class FirstmateStore {
 			);
 			// FirstMate no longer prepares a checks-driven attempt; only a correction continues a task.
 			firstmateAssert(cause.kind === "correction", "cause_invalid");
-			if (cause.kind === "correction") {
-				firstmateAssert(!this.correction(assignment.taskId, cause, text), "correction_already_attempted");
-				const nativeJson = this.#work.laneJobJson(runtime.jobId);
-				const native = nativeJson === undefined ? undefined : parseLaneJobRecord(nativeJson);
-				const refused = refusedTail.length;
-				const priorRuntime = this.#work.workAttemptGet(cause.priorOpRef);
-				firstmateAssert(
-					(native?.state === "done" ||
-						native?.state === "attempt_ended" ||
-						(native?.state === "awaiting_operator" && refused > 0)) &&
-						native.awaitingChecks === undefined &&
-						native.attempts.every((attempt) => attempt.endedAt !== undefined) &&
-						prior.endState === "completed" &&
-						JSON.stringify(native.attempts) === JSON.stringify(record.attempts.slice(0, -1)) &&
-						record.state === "running" &&
-						record.awaitingChecks === undefined,
-					"correction_lineage_mismatch",
-				);
-				firstmateAssert(
-					JSON.stringify(parseLaneJobRecord(JSON.stringify(record))) ===
-						JSON.stringify(
-							parseLaneJobRecord(
-								JSON.stringify({
-									...native,
-									state: "running",
-									attempts: record.attempts,
-									sessions: record.sessions,
-									updatedAt: runtime.startedAt,
-								}),
-							),
+			firstmateAssert(!this.correction(assignment.taskId, cause, text), "correction_already_attempted");
+			const nativeJson = this.#work.laneJobJson(runtime.jobId);
+			const native = nativeJson === undefined ? undefined : parseLaneJobRecord(nativeJson);
+			const refused = refusedTail.length;
+			const priorRuntime = this.#work.workAttemptGet(cause.priorOpRef);
+			firstmateAssert(
+				(native?.state === "done" ||
+					native?.state === "attempt_ended" ||
+					(native?.state === "awaiting_operator" && refused > 0)) &&
+					native.awaitingChecks === undefined &&
+					native.attempts.every((attempt) => attempt.endedAt !== undefined) &&
+					prior.endState === "completed" &&
+					JSON.stringify(native.attempts) === JSON.stringify(record.attempts.slice(0, -1)) &&
+					record.state === "running" &&
+					record.awaitingChecks === undefined,
+				"correction_lineage_mismatch",
+			);
+			firstmateAssert(
+				JSON.stringify(parseLaneJobRecord(JSON.stringify(record))) ===
+					JSON.stringify(
+						parseLaneJobRecord(
+							JSON.stringify({
+								...native,
+								state: "running",
+								attempts: record.attempts,
+								sessions: record.sessions,
+								updatedAt: runtime.startedAt,
+							}),
 						),
-					"correction_native_history_changed",
-				);
-				const current = this.#bindings.getSessionRecord(`work/task/${assignment.name}`);
-				const continuedAfterClose =
-					current?.sessionId === runtime.sessionId &&
-					current.epoch === runtime.epoch &&
-					current.sessionId !== previous.sessionId &&
-					current.epoch > previous.epoch;
-				firstmateAssert(
-					priorRuntime?.opRef === cause.priorOpRef &&
-						priorRuntime.jobId === runtime.jobId &&
-						priorRuntime.sessionId === previous.sessionId &&
-						priorRuntime.epoch === previous.epoch &&
-						priorRuntime.sessionKey === runtime.sessionKey &&
-						priorRuntime.laneKey === runtime.laneKey &&
-						priorRuntime.cwd === runtime.cwd &&
-						priorRuntime.startedAt === prior.startedAt &&
-						previous.preparedAt === prior.startedAt &&
-						priorRuntime.settledAt === prior.endedAt &&
-						workAccepted(priorRuntime) &&
-						priorRuntime.terminal?.reasonCode === "end_turn" &&
-						(continuedAfterClose || (runtime.sessionId === previous.sessionId && runtime.epoch === previous.epoch)),
-					"correction_predecessor_mismatch",
-				);
-			}
+					),
+				"correction_native_history_changed",
+			);
+			const current = this.#bindings.getSessionRecord(`work/task/${assignment.name}`);
+			const continuedAfterClose =
+				current?.sessionId === runtime.sessionId &&
+				current.epoch === runtime.epoch &&
+				current.sessionId !== previous.sessionId &&
+				current.epoch > previous.epoch;
+			firstmateAssert(
+				priorRuntime?.opRef === cause.priorOpRef &&
+					priorRuntime.jobId === runtime.jobId &&
+					priorRuntime.sessionId === previous.sessionId &&
+					priorRuntime.epoch === previous.epoch &&
+					priorRuntime.sessionKey === runtime.sessionKey &&
+					priorRuntime.laneKey === runtime.laneKey &&
+					priorRuntime.cwd === runtime.cwd &&
+					priorRuntime.startedAt === prior.startedAt &&
+					previous.preparedAt === prior.startedAt &&
+					priorRuntime.settledAt === prior.endedAt &&
+					workAccepted(priorRuntime) &&
+					priorRuntime.terminal?.reasonCode === "end_turn" &&
+					(continuedAfterClose || (runtime.sessionId === previous.sessionId && runtime.epoch === previous.epoch)),
+				"correction_predecessor_mismatch",
+			);
 			ordinal = record.attempts.length - 1;
 		}
-		if (!assigned) {
-			this.#db
-				.prepare(
-					"INSERT INTO firstmate_assignments (task_id, lane_name, owner_id, message_id, thread_key, worktree_path, git_dir, assignment_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-				)
-				.run(
-					tx,
-					assignment.taskId,
-					assignment.name,
-					assignment.ownerId,
-					assignment.messageId,
-					originKey(assignment.thread),
-					assignment.worktree.path,
-					assignment.worktree.gitDir,
-					assignmentJson(assignment),
-				);
-		}
+		// Not recordAssignment: that repeats assertAssignment and its git subprocesses
+		// while this transaction holds the write lock.
+		if (!assigned) this.#insertAssignment(tx, assignment);
 		const attempt: FirstmateAttempt = {
 			opRef: runtime.opRef,
 			taskId: assignment.taskId,
@@ -1161,9 +1074,9 @@ export function terminalEvidence(
 	if (status.status !== "terminal_ok" && status.status !== "failed") return undefined;
 	let reasonCode: string;
 	if (status.status === "failed") {
-		const code = status.error?.code ?? status.outcome?.code;
+		const code = status.error?.code;
 		reasonCode =
-			code === "prompt_deadline_exceeded"
+			code === "prompt_deadline_exceeded" || status.outcome?.code === "prompt_deadline_exceeded"
 				? "prompt_deadline_exceeded"
 				: status.outcome?.category === "provider_transport"
 					? "provider_transport"
@@ -2257,8 +2170,8 @@ export class WorkGroup {
 		this.#workPutHistory(tx, next, record);
 		// A send that never reached its session returns the check-driven or monitor slot it reserved.
 		if (workAttemptNeverSubmitted(next)) {
-			this.firstmate.refundChecksCorrection(opRef);
-			this.firstmate.refundMonitorCorrection(opRef);
+			this.firstmate.refundCorrection("checks", opRef);
+			this.firstmate.refundCorrection("monitor", opRef);
 		}
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);
 		if (next.decision === "reported" && admission?.kind === "lane") {

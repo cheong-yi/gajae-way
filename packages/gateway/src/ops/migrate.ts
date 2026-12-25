@@ -5,6 +5,7 @@ import type { GatewayConfig } from "../config";
 import { assertNoRestoreJournal, withGatewayLease } from "../offline";
 import { Store } from "../store";
 import { DatabaseStartupError } from "../store/errors";
+import { assertSchemaCeilings, FORK_LATEST_SCHEMA_VERSION } from "../store/fork-migrations";
 import type { BrokerAuthority } from "../store/groups/bindings";
 import { LATEST_SCHEMA_VERSION } from "../store/migrations";
 import { writeBackup } from "./backup";
@@ -42,9 +43,14 @@ export async function runMigrate(config: GatewayConfig): Promise<number> {
 				throw new DatabaseStartupError("schema_mismatch", `database path is not a regular file: ${layout.db}`);
 			const before = await Store.openReadonly(layout.db);
 			let currentVersion: number;
+			let currentForkVersion: number;
+			let pending: boolean;
 			let recordedAuthority: BrokerAuthority | null;
 			try {
+				assertSchemaCeilings(before.core.schemaHistory);
 				currentVersion = before.schemaVersion;
+				currentForkVersion = before.core.forkSchemaVersion;
+				pending = currentVersion < LATEST_SCHEMA_VERSION || before.core.forkMigrationsPending;
 				try {
 					recordedAuthority = before.bindings.authority;
 				} catch (error) {
@@ -54,26 +60,22 @@ export async function runMigrate(config: GatewayConfig): Promise<number> {
 			} finally {
 				before.close();
 			}
-			if (currentVersion === LATEST_SCHEMA_VERSION) {
+			if (!pending) {
 				console.log(
 					JSON.stringify({
 						event: "migrate_noop",
 						schemaVersion: currentVersion,
+						forkSchemaVersion: currentForkVersion,
 						authority: recordedAuthority,
 					}),
 				);
 				return 0;
 			}
-			if (currentVersion > LATEST_SCHEMA_VERSION)
-				throw new DatabaseStartupError(
-					"newer_schema",
-					`database schema ${currentVersion} is newer than supported schema ${LATEST_SCHEMA_VERSION}`,
-				);
 			const backupsDir = await prepareBackupsDir(config.home);
 			const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 			const backupPath = join(
 				backupsDir,
-				`pre-migrate-schema-${currentVersion}-to-${LATEST_SCHEMA_VERSION}-${stamp}.db`,
+				`pre-migrate-schema-${currentVersion}-to-${LATEST_SCHEMA_VERSION}-fork-${currentForkVersion}-to-${FORK_LATEST_SCHEMA_VERSION}-${stamp}.db`,
 			);
 			const backupSource = await Store.openReadonly(layout.db);
 			let backup: { path: string; sha256: string; bytes: number };
@@ -91,6 +93,8 @@ export async function runMigrate(config: GatewayConfig): Promise<number> {
 						event: "migrate_completed",
 						fromSchema: currentVersion,
 						schemaVersion: database.schemaVersion,
+						fromForkSchema: currentForkVersion,
+						forkSchemaVersion: database.core.forkSchemaVersion,
 						authority: database.bindings.authority,
 						backup: { path: backup.path, sha256: backup.sha256 },
 					}),

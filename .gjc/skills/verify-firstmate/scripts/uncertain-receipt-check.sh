@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Local check that a FirstMate attempt with an uncertain receipt stays open, is re-read
-# slowly across a restart, is never resent, opens no approval hold, and settles on a late
+# slowly across a restart, is never resent, and settles on a late
 # receipt. Exit 0 means those unit tests passed. Exit 1 means one failed.
 # It makes no model call, posts nothing to Discord, and does not touch a test home.
 set -uo pipefail

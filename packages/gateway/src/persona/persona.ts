@@ -1,5 +1,6 @@
 import { mkdir, realpath, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import firstmateSkill from "./firstmate/SKILL.md" with { type: "text" };
 import selfOpsConfig from "./self-ops/config-and-restarts.md" with { type: "text" };
 import selfOpsSkill from "./self-ops/SKILL.md" with { type: "text" };
 import selfOpsService from "./self-ops/service-control.md" with { type: "text" };
@@ -14,11 +15,31 @@ const SELF_OPS_FILES = {
 	"state-inspection.md": selfOpsState,
 } as const;
 
+const FIRSTMATE_FILES = {
+	"SKILL.md": firstmateSkill,
+} as const;
+
+async function seedBundledSkill(directory: string, files: Readonly<Record<string, string>>): Promise<void> {
+	await mkdir(directory, { recursive: true, mode: 0o700 });
+	await Promise.all(
+		Object.entries(files).map(async ([name, body]) => {
+			try {
+				await writeFile(join(directory, name), body, { encoding: "utf8", flag: "wx", mode: 0o600 });
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+		}),
+	);
+}
+
 export const SELF_OPS_PREAMBLE_POINTER = [
 	"## Runtime operations",
 	"Use `/skill:self-ops` before restarting a service, before editing channel config, or when a reply appears lost.",
 	"The full procedures are on demand and are not part of this preamble.",
 ].join("\n");
+
+export const FIRSTMATE_NOTICE_POINTER =
+	"FirstMate assignments use `gajaeway work start --firstmate`, never the ordinary start; `/skill:firstmate` has the rest.";
 
 interface CachedSection {
 	mtimeMs: number | null;
@@ -58,17 +79,10 @@ export class PersonaLoader {
 			throw new Error(
 				`workspace_memory_path_conflict: ${workspaceMemory} resolves to ${actual}, not the canonical memory corpus ${expected}`,
 			);
-		const skillDirectory = join(this.#workspace, ".gjc", "skills", "self-ops");
-		await mkdir(skillDirectory, { recursive: true, mode: 0o700 });
-		await Promise.all(
-			Object.entries(SELF_OPS_FILES).map(async ([name, body]) => {
-				try {
-					await writeFile(join(skillDirectory, name), body, { encoding: "utf8", flag: "wx", mode: 0o600 });
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-				}
-			}),
-		);
+		await Promise.all([
+			seedBundledSkill(join(this.#workspace, ".gjc", "skills", "self-ops"), SELF_OPS_FILES),
+			seedBundledSkill(join(this.#workspace, ".gjc", "skills", "firstmate"), FIRSTMATE_FILES),
+		]);
 	}
 
 	async systemPreamble(): Promise<string> {

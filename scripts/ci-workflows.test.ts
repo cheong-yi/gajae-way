@@ -78,3 +78,23 @@ test("READMEs link the active CI workflows and document their branch coverage", 
 		for (const branch of ["main", "dev", "v*"]) expect(readme).toContain(`\`${branch}\``);
 	}
 });
+
+// Two upstream merges dropped this fork text by taking upstream's side of a conflict.
+test("the operator documents keep the fork's swap section and FirstMate evidence entry", () => {
+	expect(read("docs/deployment.md")).toContain("\n## Swapping a release\n");
+	expect(read("docs/runbooks/gajaeway-v1.md")).toContain(
+		"\n- **Mapped FirstMate evidence is partial or unavailable:**",
+	);
+});
+
+test("the swap section describes the state and the restore that swap.sh has", () => {
+	const section = read("docs/deployment.md").split("\n## Swapping a release\n")[1]?.split("\n## ")[0] ?? "";
+	const script = read("scripts/swap.sh");
+	expect(section).not.toContain("swap-<stamp>/prior");
+	expect(section).toContain("only if the script had begun to start the new gateway");
+	// Each message the section quotes is one the script prints.
+	for (const quoted of ["RESULT ROLLED_BACK", "RESULT ROLLBACK_FAILED", "database kept", "before:", "swap.log"]) {
+		expect(section).toContain(quoted);
+		expect(script).toContain(quoted);
+	}
+});

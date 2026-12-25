@@ -17,7 +17,12 @@ import * as watcherTrigger from "./triggers/watcher";
 import * as watcherPath from "./triggers/watcher-path";
 import { startWebhook, type WebhookMonitor } from "./triggers/webhook";
 
-type Stop = () => void;
+/** Stops a trigger. A script trigger first waits for its running poll, and drops that result on `discard`. */
+type Stop = (discard?: boolean) => void | Promise<void>;
+/** What a running trigger captured from its monitor. An unchanged key needs no restart. */
+function triggerKey(monitor: MonitorRecord): string {
+	return JSON.stringify([monitor.trigger, monitor.eventTypes, monitor.continuousCoverage === true]);
+}
 type WebhookTrigger = { kind: "webhook"; route: string; auth?: { kind: "hmac" | "bearer"; credentialFile: string } };
 
 export class MonitorRuntimeError extends Error {
@@ -97,7 +102,9 @@ export class MonitorRuntime {
 	readonly #config: GatewayConfig;
 	readonly #registry: MonitorRegistry;
 	readonly #propagator: MonitorPropagator;
-	#stops: Stop[] = [];
+	readonly #handles = new Map<string, { readonly monitor: MonitorRecord; readonly stop: Stop }>();
+	#webhookServer?: ReturnType<typeof startWebhook>;
+	#webhookRecords: readonly WebhookMonitor[] = [];
 	readonly #clock?: () => Date;
 	readonly #catchUp?: CronCatchUpPolicy;
 	#restartTail: Promise<void> = Promise.resolve();
@@ -117,7 +124,8 @@ export class MonitorRuntime {
 		this.#catchUp = options.catchUp;
 	}
 	/**
-	 * Restart every enabled monitor from the current registry. Restarts run one at a time; a call made
+	 * Bring the running triggers in line with the current registry: start the new monitors, restart the
+	 * changed ones, stop the rest, and leave an unchanged one alone. Restarts run one at a time; a call made
 	 * while one is in flight queues exactly one more restart, and calls made while that restart is still
 	 * queued share it. The queued restart reads the registry when it begins, so it sees every mutation
 	 * made before it starts.
@@ -140,19 +148,24 @@ export class MonitorRuntime {
 		return this.start();
 	}
 	async #restart(): Promise<void> {
-		this.#stopHandles();
 		const controller = new AbortController();
 		this.#activeAbort = controller;
 		const { signal } = controller;
 		try {
-			const monitors = this.#registry.list().filter((monitor) => monitor.enabled);
+			const listed = this.#registry.list().filter((monitor) => monitor.enabled);
+			await this.#stopChanged(listed);
+			if (signal.aborted) return;
+			// The stop can wait for a running poll, and a monitor can change or go meanwhile.
+			const monitors = listed
+				.flatMap(({ monitorId }) => this.#registry.get(monitorId) ?? [])
+				.filter((monitor) => monitor.enabled);
 			const notStartable = this.#registry.notStartable();
 			const notStartableIds = new Set(notStartable.map((record) => record.monitorId));
 			const webhooks = monitors.filter((monitor) => monitor.trigger.kind === "webhook");
 			// Start webhook group, tracking per-monitor failures. A shared config or bind error
 			// aborts all webhooks; per-monitor credential/preparation errors are isolated.
 			const webhookFailures = new Map<string, string>();
-			if (webhooks.length) {
+			if (webhooks.length || this.#webhookServer) {
 				try {
 					await this.#startWebhook(webhooks, webhookFailures, signal);
 				} catch (error) {
@@ -181,7 +194,7 @@ export class MonitorRuntime {
 				if (signal.aborted) return;
 				try {
 					// Skip monitors that genuinely cannot be started (cannot compile or never fire).
-					if (notStartableIds.has(monitor.monitorId)) continue;
+					if (notStartableIds.has(monitor.monitorId) || this.#handles.has(monitor.monitorId)) continue;
 					// Skip webhook monitors (they're handled by #startWebhook, failures tracked above).
 					if (monitor.trigger.kind === "webhook") {
 						if (webhookFailures.has(monitor.monitorId)) {
@@ -197,7 +210,8 @@ export class MonitorRuntime {
 						(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300),
 					);
 					console.error(`monitor_invalid id=${monitor.monitorId} kind=${monitor.trigger.kind} reason=${reason}`);
-					if (monitor.trigger.kind === "script")
+					const current = this.#registry.get(monitor.monitorId);
+					if (monitor.trigger.kind === "script" && current && triggerKey(current) === triggerKey(monitor))
 						this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
 				}
 			}
@@ -205,19 +219,37 @@ export class MonitorRuntime {
 			if (this.#activeAbort === controller) this.#activeAbort = null;
 		}
 	}
-	#registerStop(stop: Stop, signal: AbortSignal): void {
-		if (signal.aborted) stop();
-		else this.#stops.push(stop);
+	async #registerStop(monitor: MonitorRecord, stop: Stop, signal: AbortSignal): Promise<void> {
+		if (signal.aborted) await stop(true);
+		else this.#handles.set(monitor.monitorId, { monitor, stop });
 	}
-	#stopHandles(): void {
-		for (const stop of this.#stops.splice(0)) stop();
+	async #stopChanged(monitors: readonly MonitorRecord[]): Promise<void> {
+		const wanted = new Map(monitors.map((monitor) => [monitor.monitorId, triggerKey(monitor)]));
+		await Promise.all(
+			[...this.#handles].map(async ([monitorId, { monitor, stop }]) => {
+				if (wanted.get(monitorId) === triggerKey(monitor)) return;
+				// A changed watcher's running poll may already have saved its line as seen, so deliver it.
+				await stop(!wanted.has(monitorId));
+				this.#handles.delete(monitorId);
+				// The poll that just ended may have written the state file again after the removal.
+				if (!wanted.has(monitorId)) this.#registry.releaseWatchState(monitorId, monitor.trigger);
+			}),
+		);
+	}
+	async #stopAll(): Promise<void> {
+		this.#webhookServer?.stop(true);
+		this.#webhookServer = undefined;
+		const handles = [...this.#handles.values()];
+		this.#handles.clear();
+		await Promise.all(handles.map(({ stop }) => stop(true)));
 	}
 	async #startOne(monitor: ReturnType<MonitorRegistry["list"]>[number], signal: AbortSignal): Promise<void> {
 		if (signal.aborted) return;
 		const eventType = monitor.eventTypes[0];
 		if (eventType === undefined) throw new MonitorRuntimeError("monitor must declare at least one event type");
 		if (monitor.trigger.kind === "cron")
-			this.#registerStop(
+			await this.#registerStop(
+				monitor,
 				startCron(
 					monitor.trigger.schedule,
 					{
@@ -320,20 +352,39 @@ export class MonitorRuntime {
 					console.error(`monitor_checkpoint_unverified monitor=${monitor.monitorId} source=${checkpoint.source}`);
 				},
 			);
-			this.#registerStop(stop, signal);
+			await this.#registerStop(monitor, stop, signal);
 		}
 		if (monitor.trigger.kind === "script") {
 			if (!this.#config.scriptRoot) throw new MonitorRuntimeError("scriptRoot must be configured");
+			const { command } = monitor.trigger;
 			const stop = await startScript(
-				monitor.trigger.command,
+				command,
 				monitor.trigger.intervalMs,
 				this.#config.scriptRoot,
-				(stdout, complete) => {
-					if (!monitor.continuousCoverage) this.#propagator.submit(monitor.monitorId, eventType, { stdout });
-					else if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+				(stdout, complete, exit) => {
+					// A poll can finish after its monitor was removed or disabled.
+					const current = this.#registry.get(monitor.monitorId);
+					if (!current?.enabled) return;
+					// A continuous-coverage monitor does not end itself: 78 and 79 are failures like any other code.
+					if (monitor.continuousCoverage) {
+						if (complete && !exit) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+						return;
+					}
+					// A monitor whose command changed during the poll watches something else now.
+					const last =
+						exit === "finished" &&
+						current.trigger.kind === "script" &&
+						JSON.stringify(current.trigger.command) === JSON.stringify(command);
+					const line = stdout.trim() !== "";
+					const how = { once: exit === "repeated", last };
+					if (line && !this.#propagator.submitLine(monitor.monitorId, eventType, stdout, how)) return false;
+					if (!last) return;
+					// A stored last line disabled the monitor with it. Not removed: that would drop the line.
+					if (!line) this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
+					void this.refresh();
 				},
 			);
-			this.#registerStop(stop, signal);
+			await this.#registerStop(monitor, stop, signal);
 		}
 	}
 	/** Abort in-flight startup and cancel queued restarts without waiting for their teardown. */
@@ -343,9 +394,9 @@ export class MonitorRuntime {
 	}
 	async stop(): Promise<void> {
 		this.cancel();
-		this.#stopHandles();
+		await this.#stopAll();
 		await this.#restartTail;
-		this.#stopHandles();
+		await this.#stopAll();
 	}
 	async #startWebhook(
 		monitors: ReturnType<MonitorRegistry["list"]>,
@@ -384,16 +435,21 @@ export class MonitorRuntime {
 				failures.set(monitor.monitorId, reason);
 			}
 		}
-		// Only start webhook server if there are valid records.
-		if (records.length === 0 || signal.aborted) return;
-		const server = startWebhook({
+		if (signal.aborted) return;
+		// A running server reads the new records; it runs only while there are valid ones.
+		this.#webhookRecords = records;
+		if (records.length === 0) {
+			this.#webhookServer?.stop(true);
+			this.#webhookServer = undefined;
+		}
+		if (records.length === 0 || this.#webhookServer) return;
+		this.#webhookServer = startWebhook({
 			bind,
 			port: config.port,
 			exposeNonLoopback: config.exposeNonLoopback,
-			monitors: () => records,
+			monitors: () => this.#webhookRecords,
 			submit: (monitorId, eventType, payload, key) => this.#propagator.submit(monitorId, eventType, payload, key),
 			lookup: (monitorId, key) => this.#propagator.webhookReceipt(monitorId, key),
 		});
-		this.#registerStop(() => server.stop(true), signal);
 	}
 }

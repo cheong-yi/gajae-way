@@ -8,7 +8,7 @@
 #
 # Refuses (exit 2) when the home is not exactly
 # /home/cheongnet/gajaeway/test-state-firstmate-20261015, when it or its socket
-# resolves to the production home, or when gajaeway-test-gateway and
+# resolves to the production home, when that home or its bin is a link, or when gajaeway-test-gateway and
 # gajaeway-test-broker do not both run with GAJAEWAY_HOME set to that home.
 # An inherited GAJAEWAY_HOME or GAJAEWAY_SOCKET is overwritten with the test
 # home and socket so it cannot redirect the check. Prints one `guard: ok ...`
@@ -30,6 +30,10 @@ vfm_guard() {
 		echo "guard: refusing $home; only $want is a test home for these checks" >&2
 		return 2
 	fi
+	if [[ $want != "$VFM_TEST_HOME" || $(realpath -m -- "$want/bin") != "$want/bin" ]]; then
+		echo "guard: refusing $VFM_TEST_HOME; it or its bin is a link" >&2
+		return 2
+	fi
 	if [[ $want/gateway.sock -ef $VFM_PROD_HOME/gateway.sock ]]; then
 		echo "guard: the test socket resolves to the production socket" >&2
 		return 2
@@ -47,9 +51,16 @@ vfm_guard() {
 	CLI=$want/bin/gajaeway
 	UNITS=(gajaeway-test-broker gajaeway-test-gateway)
 	export GAJAEWAY_HOME=$want GAJAEWAY_SOCKET=$SOCK
-	# A host-shell call must not borrow the operator's own gjc session identity.
-	unset GJC_SESSION_ID
+	# A host-shell call must not borrow the operator's own gjc session identity or credential.
+	unset GJC_SESSION_ID GAJAEWAY_SESSION_TOKEN
 	echo "guard: ok home=$TEST_HOME socket=$SOCK units=${UNITS[*]}"
+}
+
+# Prints the gjc folder that `current` resolves to. Fails unless it lies directly in the test home's gjc/.
+vfm_active_gjc() {
+	local dir
+	dir=$(realpath -e -- "$TEST_HOME/gjc/current" 2>/dev/null) && [[ -d $dir && ${dir%/*} == "$TEST_HOME/gjc" ]] &&
+		printf '%s\n' "$dir"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

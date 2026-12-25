@@ -44,9 +44,9 @@ export interface FirstmateAttempt extends FirstmateResultIdentity {
 	readonly preparedAt: string;
 }
 
-export function firstmateAssert(condition: unknown, reason: string): asserts condition {
+export function firstmateAssert(condition: unknown, reason: string, advice?: string): asserts condition {
 	if (!condition) {
-		throw new ProtocolError("invalid_params", "FirstMate admission refused", {
+		throw new ProtocolError("invalid_params", `FirstMate admission refused${advice ? `: ${advice}` : ""}`, {
 			reasonCode: "firstmate_admission_refused",
 			reason,
 		});

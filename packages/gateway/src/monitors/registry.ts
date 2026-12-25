@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, unlinkSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -17,9 +17,11 @@ import {
 	type TriggerSpec,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
+import { paneKeyClosed } from "../orchestrator/firstmate-pane";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
+import { removePrWatchStateFile } from "./pr-watch-state";
 import { validateProcedureFiles } from "./procedure";
 import { cronMatches, cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
 import * as watcherPath from "./triggers/watcher-path";
@@ -132,22 +134,6 @@ export function normalizedWatcherCheckpointSource(
 	const canonical = canonicalWatcherCheckpointSource(source);
 	if (!caseInsensitive) return canonical;
 	return join(dirname(canonical), watcherPath.watcherPathKey(basename(canonical), true));
-}
-
-/** The pr-watch state file a script monitor owns, only inside a real pr-watch directory. */
-function prWatchStateFile(trigger: TriggerSpec | undefined): string | undefined {
-	if (trigger?.kind !== "script") return undefined;
-	const index = trigger.command.indexOf("--state");
-	const state = index >= 0 ? trigger.command[index + 1] : undefined;
-	if (!state) return undefined;
-	try {
-		if (!lstatSync(state).isFile()) return undefined;
-		const parent = dirname(state);
-		if (basename(parent) !== "pr-watch" || basename(realpathSync(parent)) !== "pr-watch") return undefined;
-		return state;
-	} catch {
-		return undefined;
-	}
 }
 
 function coverageSourceIdentity(trigger: TriggerSpec, source: string): string {
@@ -303,6 +289,7 @@ export class MonitorRegistry {
 			reportTo,
 			publication,
 		};
+		this.#assertReportTarget(record);
 		const publicationJson = spec.publication ? JSON.stringify(spec.publication) : null;
 		// Slot admission clamps to the persisted timestamp, including the first millisecond.
 		const persistedCreatedAt = this.#database.transaction((tx) => {
@@ -354,16 +341,27 @@ export class MonitorRegistry {
 		});
 		return { ...record, createdAt: persistedCreatedAt };
 	}
+	/** A closed pane answers nothing, so no enabled monitor may report to it. */
+	#assertReportTarget(monitor: Pick<MonitorRecord, "enabled" | "reportTo">): void {
+		if (monitor.enabled && monitor.reportTo && paneKeyClosed(this.#database, originKey(monitor.reportTo)))
+			throw new Error("reportTo is a closed FirstMate pane");
+	}
 	list(): MonitorRecord[] {
 		return this.#scan().records;
 	}
-	/** Enabled monitors whose reports go to the conversation `targetKey`. */
+	/**
+	 * Monitors that can still report to the conversation `targetKey`: enabled ones, and disabled ones with an
+	 * event that is not reported yet.
+	 */
 	reportingTo(targetKey: string): MonitorRecord[] {
 		return this.list().filter(
-			(monitor) => monitor.enabled && monitor.reportTo && originKey(monitor.reportTo) === targetKey,
+			(monitor) =>
+				monitor.reportTo &&
+				originKey(monitor.reportTo) === targetKey &&
+				(monitor.enabled || this.#database.monitors.eventInFlight(monitor.monitorId)),
 		);
 	}
-	/** Removes every enabled monitor reporting to `targetKey`; returns their ids. */
+	/** Removes every monitor that can still report to `targetKey`; returns their ids. */
 	removeReportingTo(targetKey: string): string[] {
 		const ids = this.reportingTo(targetKey).map((monitor) => monitor.monitorId);
 		for (const monitorId of ids) this.remove(monitorId);
@@ -557,6 +555,7 @@ export class MonitorRegistry {
 			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			this.#assertReportTarget(updated);
 			// Never persist the inferred mode as an explicit publication on unrelated edits.
 			const publicationJson =
 				patch.publication !== undefined
@@ -680,7 +679,7 @@ export class MonitorRegistry {
 	 * event whose turn is already in flight keeps its own terminal disposition.
 	 */
 	remove(monitorId: string): boolean {
-		const stateFile = prWatchStateFile(this.#monitorTrigger(monitorId));
+		const trigger = this.#monitorTrigger(monitorId);
 		const deleted = this.#database.transaction((tx) => {
 			this.#database.outbox.forgetMonitorFacts(tx, monitorId);
 			const deleted = this.#database.monitors.delete(tx, monitorId);
@@ -715,15 +714,13 @@ export class MonitorRegistry {
 			this.#database.monitors.slotsDelete(tx, monitorId);
 			return true;
 		});
-		if (deleted && stateFile) {
-			try {
-				unlinkSync(stateFile);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-					console.error(`monitor state file removal failed for ${monitorId}`);
-			}
-		}
+		if (deleted) this.releaseWatchState(monitorId, trigger);
 		return deleted;
+	}
+	/** Deletes a removed monitor's pr-watch state file unless a remaining monitor still names it. */
+	releaseWatchState(monitorId: string, trigger: TriggerSpec | undefined): void {
+		const remaining = this.#database.monitors.rows().map((row) => this.#monitorTrigger(row.monitor_id));
+		removePrWatchStateFile(monitorId, trigger, remaining);
 	}
 
 	watcherCheckpointStates(monitorId: string): Readonly<Record<string, WatcherCheckpointEligibility>> {

@@ -43,6 +43,7 @@ os.makedirs(out, exist_ok=True)
 cli = [f"{home}/bin/gajaeway", "--socket", f"{home}/gateway.sock"]
 env = {**os.environ, "GAJAEWAY_HOME": home, "GAJAEWAY_SOCKET": f"{home}/gateway.sock"}
 env.pop("GJC_SESSION_ID", None)
+env.pop("GAJAEWAY_SESSION_TOKEN", None)
 log = open(f"{out}/release-{name}.log", "w")
 
 

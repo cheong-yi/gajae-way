@@ -1,5 +1,5 @@
 import { type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/protocol";
-import type { Store } from "../store";
+import type { Store, WriteTx } from "../store";
 
 /** Gateway creation provenance, not a session binding or a native lane session. */
 export interface FirstmatePane {
@@ -13,7 +13,19 @@ export interface FirstmatePane {
 
 const CHILD_PREFIX = "firstmate-pane/child/";
 const LANE_PREFIX = "firstmate-pane/lane/";
-const CLOSED_PREFIX = "firstmate-pane/closed/";
+
+/**
+ * A pane fenced against new turns with its host closed and its session still bound. The task's
+ * end commits it closed; without that commit, `release` reopens it and a waiting message resumes
+ * the same session.
+ */
+export interface PaneClose {
+	/** A message arrived during the close, so the pane must reopen. Checked right before `commit`. */
+	readonly interrupted: () => boolean;
+	/** Unbinds the session in the transaction that records the task's end. */
+	readonly commit: (tx: WriteTx) => void;
+	readonly release: () => Promise<void>;
+}
 
 function parsePane(raw: string | undefined): FirstmatePane | undefined {
 	if (!raw) return undefined;
@@ -73,18 +85,10 @@ export function paneClosed(store: Store, origin: OriginRef): boolean {
 	return paneKeyClosed(store, originKey(origin));
 }
 
-/** The closed marker is keyed by the child's origin key; no origin row is needed to read it. */
+/** A pane is closed exactly when its task ended, so no separate mark can disagree with the task. */
 export function paneKeyClosed(store: Store, key: string): boolean {
-	return store.core.metaGet(CLOSED_PREFIX + key) === "1";
-}
-
-export function markPaneClosed(store: Store, pane: FirstmatePane): void {
-	store.core.metaSet(CLOSED_PREFIX + originKey(pane.childOrigin), "1");
-}
-
-/** Drops a close mark that a refused idle-fenced close must not keep. */
-export function clearPaneClosed(store: Store, pane: FirstmatePane): void {
-	store.core.metaDelete(CLOSED_PREFIX + originKey(pane.childOrigin));
+	const pane = parsePane(store.core.metaGet(CHILD_PREFIX + key));
+	return pane !== undefined && store.work.firstmate.settled(pane.laneName) !== undefined;
 }
 
 export function paneOriginRecorded(store: Store, origin: OriginRef): boolean {
@@ -93,6 +97,12 @@ export function paneOriginRecorded(store: Store, origin: OriginRef): boolean {
 		const pane = parsePane(store.core.metaGet(key));
 		return pane !== undefined && originKey(pane.childOrigin) === originKey(origin);
 	});
+}
+
+/** A closed pane, or a recorded one with damaged provenance, has no persona to answer a chat message. */
+export function paneUnavailable(store: Store, origin: OriginRef): boolean {
+	if (origin.kind !== "thread") return false;
+	return paneClosed(store, origin) || (paneOriginRecorded(store, origin) && !readChildPane(store, origin));
 }
 
 /** A damaged index is evidence of an unavailable pane, never authority to fall back. */

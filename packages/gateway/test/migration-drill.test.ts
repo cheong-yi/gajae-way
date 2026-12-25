@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type OriginRef, originKey } from "@gajae-gateway/protocol";
 import { createLaneJobRecord, LANE_JOB_SCHEMA_VERSION, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { runRestore } from "../src/ops/restore";
@@ -256,7 +257,7 @@ test("a fresh database records first-attempt bind observation coverage at schema
 		const database = await Store.open(path);
 		try {
 			expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(69);
 			const appliedAt65 = database.core.schemaMigrationAppliedAt(65);
 			const appliedAt66 = database.core.schemaMigrationAppliedAt(66);
 			expect(appliedAt65).toBeDefined();
@@ -276,7 +277,7 @@ test("a fresh database records first-attempt bind observation coverage at schema
 				after
 					.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
 					.values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68], [69]]);
 			expect(
 				after
 					.query(
@@ -811,7 +812,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 test("FirstMate is one fork migration at schema 1001 after upstream's steps", async () => {
 	const source = await Bun.file(new URL("../src/store/migrations.ts", import.meta.url)).text();
 	const forkSource = await Bun.file(new URL("../src/store/fork-migrations.ts", import.meta.url)).text();
-	expect(LATEST_SCHEMA_VERSION).toBe(67);
+	expect(LATEST_SCHEMA_VERSION).toBe(69);
 	expect(FORK_LATEST_SCHEMA_VERSION).toBe(1006);
 	expect(source).not.toContain("firstmate_");
 	for (const table of [
@@ -1032,9 +1033,9 @@ test("fork schema 1005 heals a database that recorded the fork's old schema 44 a
 			INSERT INTO work_journal_old SELECT * FROM work_journal;
 			DROP TABLE work_journal;
 			ALTER TABLE work_journal_old RENAME TO work_journal;
-			CREATE TABLE conversation_context_old (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
-			INSERT INTO conversation_context_old (message_id, origin_key, author_id, author_name, body, received_at, consumed_at)
-				SELECT message_id, origin_key, author_id, author_name, body, received_at, consumed_at FROM conversation_context;
+			CREATE TABLE conversation_context_old (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, author_is_bot INTEGER, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
+			INSERT INTO conversation_context_old (message_id, origin_key, author_id, author_name, author_is_bot, body, received_at, consumed_at)
+				SELECT message_id, origin_key, author_id, author_name, author_is_bot, body, received_at, consumed_at FROM conversation_context;
 			DROP TABLE conversation_context;
 			ALTER TABLE conversation_context_old RENAME TO conversation_context;
 			DELETE FROM schema_migrations WHERE version = 1005;
@@ -1046,7 +1047,7 @@ test("fork schema 1005 heals a database that recorded the fork's old schema 44 a
 			.run();
 		legacy
 			.query(
-				"INSERT INTO conversation_context (message_id, origin_key, body, received_at) VALUES ('m-1', 'loopback/loopback/one', 'old', '2026-12-01T00:00:00.000Z')",
+				"INSERT INTO conversation_context (message_id, origin_key, author_is_bot, body, received_at) VALUES ('m-1', 'loopback/loopback/one', 1, 'old', '2026-12-01T00:00:00.000Z')",
 			)
 			.run();
 		legacy.close();
@@ -1064,8 +1065,8 @@ test("fork schema 1005 heals a database that recorded the fork's old schema 44 a
 		const keptJob = after.query<{ state: string }, []>("SELECT state FROM lane_jobs WHERE job_id = 'job-1'").get();
 		const keptSeq = after.query<{ seq: number }, []>("SELECT seq FROM work_journal WHERE entity_key = 'job-1'").get();
 		const context = after
-			.query<{ context_row_id: number; message_id: string }, []>(
-				"SELECT context_row_id, message_id FROM conversation_context",
+			.query<{ context_row_id: number; message_id: string; author_is_bot: number | null }, []>(
+				"SELECT context_row_id, message_id, author_is_bot FROM conversation_context",
 			)
 			.all();
 		const heal = after
@@ -1076,7 +1077,7 @@ test("fork schema 1005 heals a database that recorded the fork's old schema 44 a
 		expect(journal).toContain("'lane_job_disposed'");
 		expect(keptJob).toEqual({ state: "done" });
 		expect(keptSeq?.seq).toBeGreaterThan(0);
-		expect(context).toEqual([{ context_row_id: 1, message_id: "m-1" }]);
+		expect(context).toEqual([{ context_row_id: 1, message_id: "m-1", author_is_bot: 1 }]);
 		expect(heal).toEqual([{ version: 1005 }]);
 		// The rebuilt journal still admits the disposition event upstream added.
 		const disposition = await Store.open(path);
@@ -1095,6 +1096,150 @@ test("fork schema 1005 heals a database that recorded the fork's old schema 44 a
 		} finally {
 			disposition.close();
 		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an existing upstream-67 / fork-1006 database migrates to 69/1006 preserving receipts and backfilling state", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-67-1006-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const parentKey = originKey({ platform: "slack", kind: "channel", conversationId: "C-67-1006" });
+		const humanMessageId = "C-67-1006:1700.500";
+		const botMessageId = "C-67-1006:1700.501";
+		const unknownMessageId = "C-67-1006:1700.502";
+		initial.transaction((tx) => {
+			for (const [messageId, body, authorId, authorIsBot] of [
+				[humanMessageId, "human root", "U-human", undefined],
+				[botMessageId, "bot root", "B-bot", true],
+			] as const) {
+				initial.inbox.enqueue(tx, {
+					messageId,
+					originKey: parentKey,
+					originRefJson: JSON.stringify({ platform: "slack", kind: "channel", conversationId: "C-67-1006" }),
+					body,
+					engagementJson: JSON.stringify({
+						mentioned: true,
+						group: true,
+						authorId,
+						...(authorIsBot ? { authorIsBot: true } : {}),
+					}),
+				});
+			}
+			for (const [messageId, body, authorId] of [
+				[humanMessageId, "human root", "U-human"],
+				[botMessageId, "bot root", "B-bot"],
+				[unknownMessageId, "legacy root", "U-legacy"],
+			] as const) {
+				initial.inbox.contextRecord(tx, {
+					messageId,
+					originKey: parentKey,
+					authorId,
+					authorName: authorId,
+					body,
+				});
+			}
+		});
+		initial.close();
+
+		const legacy = new Database(path);
+		const preserved = new Map<number, string>();
+		try {
+			legacy.exec(`
+				ALTER TABLE conversation_context DROP COLUMN author_is_bot;
+				ALTER TABLE deliveries DROP COLUMN handed_off;
+				DELETE FROM schema_migrations WHERE version IN (68, 69);
+			`);
+			legacy.query("UPDATE schema_migrations SET applied_at = '2026-12-01T00:00:00.000Z' WHERE version = 67").run();
+			for (const row of legacy
+				.query<{ version: number; applied_at: string }, []>(
+					"SELECT version, applied_at FROM schema_migrations WHERE version >= 1000 ORDER BY version",
+				)
+				.all())
+				preserved.set(row.version, row.applied_at);
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
+				version: 67,
+			});
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version >= 1000").get()).toEqual(
+				{ version: 1006 },
+			);
+			const at = "2020-01-01T00:00:00.000Z";
+			const insertDelivery = legacy.query(
+				"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at, last_error) VALUES (?, ?, 'loopback/dm/upgrade', '{}', NULL, ?, ?, ?, ?, NULL)",
+			);
+			const insertJournal = legacy.query(
+				"INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) VALUES ('delivery', ?, ?, ?, ?)",
+			);
+			insertDelivery.run("never-sent", "turn-never", "pending", 0, at, at);
+			insertDelivery.run("inflight", "turn-inflight", "inflight", 1, at, at);
+			insertJournal.run("never-sent", "delivery_queued", JSON.stringify({ state: "pending", attempts: 0 }), at);
+			insertJournal.run("inflight", "delivery_queued", JSON.stringify({ state: "pending", attempts: 0 }), at);
+			insertJournal.run("inflight", "delivery_inflight", JSON.stringify({ state: "inflight", attempts: 0 }), at);
+		} finally {
+			legacy.close();
+		}
+
+		const snapshot = () => {
+			const raw = new Database(path, { readonly: true });
+			try {
+				return raw
+					.query<{ version: number; applied_at: string }, []>(
+						"SELECT version, applied_at FROM schema_migrations ORDER BY version",
+					)
+					.all();
+			} finally {
+				raw.close();
+			}
+		};
+		const first = await Store.open(path);
+		try {
+			expect(first.schemaVersion).toBe(69);
+			expect(first.forkSchemaVersion).toBe(1006);
+			expect(first.core.quickCheckDetail()).toBe("ok");
+		} finally {
+			first.close();
+		}
+		const afterFirst = snapshot();
+		const raw = new Database(path, { readonly: true });
+		try {
+			const context = raw
+				.query<{ message_id: string; author_is_bot: number | null }, []>(
+					"SELECT message_id, author_is_bot FROM conversation_context ORDER BY message_id",
+				)
+				.all();
+			expect(context).toEqual([
+				{ message_id: humanMessageId, author_is_bot: 0 },
+				{ message_id: botMessageId, author_is_bot: 1 },
+				{ message_id: unknownMessageId, author_is_bot: null },
+			]);
+			const handedOff = new Map(
+				raw
+					.query<{ delivery_id: string; handed_off: number }, []>(
+						"SELECT delivery_id, handed_off FROM deliveries ORDER BY delivery_id",
+					)
+					.all()
+					.map((row) => [row.delivery_id, row.handed_off]),
+			);
+			expect(handedOff).toEqual(
+				new Map([
+					["inflight", 1],
+					["never-sent", 0],
+				]),
+			);
+		} finally {
+			raw.close();
+		}
+		const versions = afterFirst.map((row) => row.version);
+		expect(versions.filter((version) => version === 68 || version === 69)).toEqual([68, 69]);
+		expect(afterFirst.find((row) => row.version === 67)?.applied_at).toBe("2026-12-01T00:00:00.000Z");
+		for (const [version, appliedAt] of preserved) {
+			expect(afterFirst.find((row) => row.version === version)?.applied_at).toBe(appliedAt);
+		}
+		const second = await Store.open(path);
+		second.close();
+		expect(snapshot()).toEqual(afterFirst);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -1443,7 +1588,7 @@ test("production-shape legacy 1-51 history relabels fork steps to 1001-1005 and 
 	}
 });
 
-test("a fresh database records upstream 1-67 (except 58), base 1000 and fork 1001-1006 exactly once", async () => {
+test("a fresh database records upstream 1-69 (except 58), base 1000 and fork 1001-1006 exactly once", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-fresh-fork-range-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -1453,7 +1598,7 @@ test("a fresh database records upstream 1-67 (except 58), base 1000 and fork 100
 		fresh.close();
 		const rows = schemaMigrationSnapshot(path);
 		expect(rows.map((row) => row.version)).toEqual([
-			...Array.from({ length: 67 }, (_, index) => index + 1).filter((version) => version !== 58),
+			...Array.from({ length: 69 }, (_, index) => index + 1).filter((version) => version !== 58),
 			1000,
 			1001,
 			1002,
@@ -1606,7 +1751,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		const migrated = await Store.open(path);
 		try {
 			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(69);
 			const persistedJson = migrated.work.laneJobJson(jobId);
 			if (persistedJson === undefined) throw new Error("migrated job missing");
 			const persisted = parseLaneJobRecord(persistedJson);
@@ -1711,7 +1856,7 @@ test("migrations 46, 47, 56, 61, 62, 63, and 64 are idempotent when a partially 
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61, 62, 63, 64, 65, 66, 67) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61, 62, 63, 64, 65, 66, 67, 68, 69) ORDER BY version",
 			)
 			.all();
 		versions.close();
@@ -1728,6 +1873,8 @@ test("migrations 46, 47, 56, 61, 62, 63, and 64 are idempotent when a partially 
 			{ version: 65 },
 			{ version: 66 },
 			{ version: 67 },
+			{ version: 68 },
+			{ version: 69 },
 		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -1949,7 +2096,7 @@ test("a publication-only schema-47 database upgrades through the merged change-o
 	}
 });
 
-test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 67/1006 with the fresh schema shape and preserves rows", async () => {
+test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 69/1006 with the fresh schema shape and preserves rows", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-drill-schema48-to-56-"));
 	const freshPath = join(directory, "fresh.db");
 	const oldPath = join(directory, "old.db");
@@ -2077,7 +2224,7 @@ test("a real e11bf9d89 database with schema 48 and fork 1005 upgrades to 67/1006
 		const preserved = new Map(migratedRows.map((row) => [row.version, row.applied_at]));
 		for (const [version, time] of oldTimes) expect(preserved.get(version)).toBe(time);
 		expect(migratedRows.filter((row) => !oldTimes.has(row.version)).map((row) => row.version)).toEqual([
-			49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63, 64, 65, 66, 67, 1006,
+			49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 1006,
 		]);
 		expect(after.query("SELECT name FROM monitors WHERE monitor_id = 'm-upgrade'").get()).toEqual({
 			name: "kept monitor",
@@ -2152,7 +2299,7 @@ test("a dev-56 database upgrades to the latest schema with retry budget generati
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(67);
+		expect(LATEST_SCHEMA_VERSION).toBe(69);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -2168,7 +2315,7 @@ test("a dev-56 database upgrades to the latest schema with retry budget generati
 				after
 					.query("SELECT version FROM schema_migrations WHERE version >= 56 AND version < 1000 ORDER BY version")
 					.values(),
-			).toEqual([[56], [57], [59], [60], [61], [62], [63], [64], [65], [66], [67]]);
+			).toEqual([[56], [57], [59], [60], [61], [62], [63], [64], [65], [66], [67], [68], [69]]);
 		} finally {
 			after.close();
 		}
@@ -2219,7 +2366,7 @@ test("a schema-62 database applies retry budget generation columns and legacy sh
 		const upgraded = await Store.open(path);
 		try {
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(69);
 			// The new monitor queries reference retry_budget_generation and must work
 			// immediately after a schema-62 upgrade.
 			expect(upgraded.monitors.eventGet(eventId)).toBeDefined();
@@ -2248,7 +2395,7 @@ test("a schema-62 database applies retry budget generation columns and legacy sh
 				after
 					.query("SELECT version FROM schema_migrations WHERE version >= 62 AND version < 1000 ORDER BY version")
 					.values(),
-			).toEqual([[62], [63], [64], [65], [66], [67]]);
+			).toEqual([[62], [63], [64], [65], [66], [67], [68], [69]]);
 		} finally {
 			after.close();
 		}
@@ -2330,7 +2477,7 @@ test("a schema-63 database keeps a base-shaped shutdown duplicate consumed and u
 				after
 					.query("SELECT version FROM schema_migrations WHERE version >= 63 AND version < 1000 ORDER BY version")
 					.values(),
-			).toEqual([[63], [64], [65], [66], [67]]);
+			).toEqual([[63], [64], [65], [66], [67], [68], [69]]);
 		} finally {
 			after.close();
 		}
@@ -2403,7 +2550,7 @@ test("a schema-63 database applies retry budget provenance at schema 64 before f
 				after
 					.query("SELECT version FROM schema_migrations WHERE version >= 62 AND version < 1000 ORDER BY version")
 					.values(),
-			).toEqual([[62], [63], [64], [65], [66], [67]]);
+			).toEqual([[62], [63], [64], [65], [66], [67], [68], [69]]);
 		} finally {
 			after.close();
 		}
@@ -2442,7 +2589,7 @@ test("a dev schema-65 database applies first-attempt bind observations at schema
 				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
 				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
 				DROP TABLE monitor_first_attempt_bind_observations;
-				DELETE FROM schema_migrations WHERE version IN (64, 66, 67);
+				DELETE FROM schema_migrations WHERE version IN (64, 66, 67, 68, 69);
 			`);
 			legacy.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 65").run(appliedAt65);
 			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations WHERE version < 1000").get()).toEqual({
@@ -2491,6 +2638,12 @@ test("a dev schema-65 database applies first-attempt bind observations at schema
 			expect(after.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 67").get()).toEqual({
 				count: 1,
 			});
+			expect(after.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 68").get()).toEqual({
+				count: 1,
+			});
+			expect(after.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 69").get()).toEqual({
+				count: 1,
+			});
 			expect(
 				after
 					.query(
@@ -2506,7 +2659,252 @@ test("a dev schema-65 database applies first-attempt bind observations at schema
 	}
 });
 
-test("a 0.5.6 schema-64 database repairs the skipped retry-budget migration while upgrading to schema 67", async () => {
+test("a schema-67 database without conversation-context bot provenance upgrades to schema 69 idempotently", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v67-to-68-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const legacy = new Database(path);
+		const appliedAt67 = "2000-01-01T00:00:00.000Z";
+		try {
+			legacy.exec(`
+				ALTER TABLE conversation_context DROP COLUMN author_is_bot;
+				DELETE FROM schema_migrations WHERE version >= 68;
+				DROP TABLE firstmate_release_receipts;
+				DROP TABLE firstmate_release_intents;
+				DROP TABLE firstmate_approvals;
+				DROP TABLE firstmate_attempts;
+				DROP TABLE firstmate_abandonments;
+				DROP TABLE firstmate_assignments;
+			`);
+			legacy.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 67").run(appliedAt67);
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 67 });
+			expect(
+				legacy
+					.query<{ name: string }, []>("PRAGMA table_info(conversation_context)")
+					.all()
+					.some((column) => column.name === "author_is_bot"),
+			).toBe(false);
+		} finally {
+			legacy.close();
+		}
+		const appliedAt68Values: string[] = [];
+		for (let reopen = 0; reopen < 2; reopen++) {
+			const upgraded = await Store.open(path);
+			try {
+				expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+				const appliedAt68 = upgraded.core.schemaMigrationAppliedAt(68);
+				if (appliedAt68 === undefined) throw new Error("schema 68 applied_at missing");
+				appliedAt68Values.push(appliedAt68 as string);
+				expect(upgraded.core.schemaMigrationAppliedAt(67)).toBe(appliedAt67);
+			} finally {
+				upgraded.close();
+			}
+		}
+		expect(appliedAt68Values).toHaveLength(2);
+		expect(appliedAt68Values[0]).toBe(appliedAt68Values[1]);
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(
+				after
+					.query<{ name: string }, []>("PRAGMA table_info(conversation_context)")
+					.all()
+					.some((column) => column.name === "author_is_bot"),
+			).toBe(true);
+			expect(after.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 68").get()).toEqual({
+				count: 1,
+			});
+			expect(after.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 69").get()).toEqual({
+				count: 1,
+			});
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema-69 migration preserves legacy handoff history through requeue and journal replay", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v68-handoff-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			const appliedAt68 = "2000-01-01T00:00:00.000Z";
+			legacy.exec(`
+				ALTER TABLE deliveries DROP COLUMN handed_off;
+				DELETE FROM schema_migrations WHERE version >= 69;
+				DROP TABLE firstmate_release_receipts;
+				DROP TABLE firstmate_release_intents;
+				DROP TABLE firstmate_approvals;
+				DROP TABLE firstmate_attempts;
+				DROP TABLE firstmate_abandonments;
+				DROP TABLE firstmate_assignments;
+			`);
+			legacy.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 68").run(appliedAt68);
+			const at = "2020-01-01T00:00:00.000Z";
+			const insertDelivery = legacy.query(
+				"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at, last_error) VALUES (?, ?, 'loopback/dm/migration', '{}', NULL, 'pending', 0, ?, ?, NULL)",
+			);
+			const insertJournal = legacy.query(
+				"INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) VALUES ('delivery', ?, ?, ?, ?)",
+			);
+			const snapshot = (deliveryId: string, state: string, attempts: number) =>
+				JSON.stringify({
+					delivery_id: deliveryId,
+					turn_id: `turn-${deliveryId}`,
+					origin_key: "loopback/dm/migration",
+					payload_json: "{}",
+					coordinator_origin_key: null,
+					state,
+					attempts,
+					created_at: at,
+					updated_at: at,
+					last_error: null,
+				});
+			for (const id of ["requeued", "never", "unproven"]) insertDelivery.run(id, `turn-${id}`, at, at);
+			insertJournal.run("requeued", "delivery_queued", snapshot("requeued", "pending", 0), at);
+			insertJournal.run("requeued", "delivery_inflight", snapshot("requeued", "inflight", 0), at);
+			insertJournal.run("requeued", "delivery_failed", snapshot("requeued", "failed_ambiguous", 1), at);
+			insertJournal.run("requeued", "delivery_requeued", snapshot("requeued", "pending", 0), at);
+			insertJournal.run("never", "delivery_queued", snapshot("never", "pending", 0), at);
+			insertJournal.run("unproven", "baseline", snapshot("unproven", "pending", 0), at);
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			const handoff = () => new Map(upgraded.outbox.projectionRows().map((row) => [row.delivery_id, row.handed_off]));
+			expect(handoff()).toEqual(
+				new Map([
+					["requeued", 1],
+					["never", 0],
+					["unproven", 1],
+				]),
+			);
+			const raw = new Database(path);
+			try {
+				raw.exec("DELETE FROM deliveries");
+			} finally {
+				raw.close();
+			}
+			expect(upgraded.replayJournal()).toMatchObject({ deliveries: 3 });
+			expect(handoff()).toEqual(
+				new Map([
+					["requeued", 1],
+					["never", 0],
+					["unproven", 1],
+				]),
+			);
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema-68 migration backfills legacy context provenance only from matching platform inbound rows", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v67-context-backfill-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const parentKey = originKey({ platform: "slack", kind: "channel", conversationId: "C-legacy" });
+		const humanMessageId = "C-legacy:1700.500";
+		const botMessageId = "C-legacy:1700.501";
+		const unknownMessageId = "C-legacy:1700.502";
+		initial.transaction((tx) => {
+			initial.inbox.enqueue(tx, {
+				messageId: humanMessageId,
+				originKey: parentKey,
+				originRefJson: JSON.stringify({ platform: "slack", kind: "channel", conversationId: "C-legacy" }),
+				body: "human root",
+				engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "U-human" }),
+			});
+			initial.inbox.enqueue(tx, {
+				messageId: botMessageId,
+				originKey: parentKey,
+				originRefJson: JSON.stringify({ platform: "slack", kind: "channel", conversationId: "C-legacy" }),
+				body: "bot root",
+				engagementJson: JSON.stringify({
+					mentioned: true,
+					group: true,
+					authorId: "B-bot",
+					authorIsBot: true,
+				}),
+			});
+			initial.inbox.contextRecord(tx, {
+				messageId: humanMessageId,
+				originKey: parentKey,
+				authorId: "U-human",
+				authorName: "Alice",
+				body: "한국어로 부탁해요.",
+			});
+			initial.inbox.contextRecord(tx, {
+				messageId: botMessageId,
+				originKey: parentKey,
+				authorId: "B-bot",
+				authorName: "Other Bot",
+				body: "봇 루트입니다.",
+			});
+			initial.inbox.contextRecord(tx, {
+				messageId: unknownMessageId,
+				originKey: parentKey,
+				authorId: "U-legacy",
+				authorName: "Alice",
+				body: "한국어 레거시 루트입니다.",
+			});
+		});
+		initial.close();
+		const legacy = new Database(path);
+		try {
+			legacy.exec(`
+				ALTER TABLE conversation_context DROP COLUMN author_is_bot;
+				DELETE FROM schema_migrations WHERE version >= 68;
+				DROP TABLE firstmate_release_receipts;
+				DROP TABLE firstmate_release_intents;
+				DROP TABLE firstmate_approvals;
+				DROP TABLE firstmate_attempts;
+				DROP TABLE firstmate_abandonments;
+				DROP TABLE firstmate_assignments;
+			`);
+		} finally {
+			legacy.close();
+		}
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(upgraded.inbox.contextRowByMessage(parentKey, humanMessageId)?.author_is_bot).toBe(0);
+			expect(upgraded.inbox.contextRowByMessage(parentKey, botMessageId)?.author_is_bot).toBe(1);
+			expect(upgraded.inbox.contextRowByMessage(parentKey, unknownMessageId)?.author_is_bot).toBeNull();
+			const legacyUnknownThread: OriginRef = {
+				platform: "slack",
+				kind: "thread",
+				conversationId: unknownMessageId,
+				parentId: "C-legacy",
+			};
+			expect(upgraded.inbox.latestHumanBody(originKey(legacyUnknownThread))).toBeUndefined();
+			const legacyBotThread: OriginRef = {
+				platform: "slack",
+				kind: "thread",
+				conversationId: botMessageId,
+				parentId: "C-legacy",
+			};
+			expect(upgraded.inbox.latestHumanBody(originKey(legacyBotThread))).toBeUndefined();
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a 0.5.6 schema-64 database repairs the skipped retry-budget migration while upgrading to schema 69", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v64-repair-66-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -2567,7 +2965,7 @@ test("a 0.5.6 schema-64 database repairs the skipped retry-budget migration whil
 				after
 					.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
 					.values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68], [69]]);
 			expect(
 				after
 					.query(
@@ -2628,7 +3026,7 @@ function tableColumnNames(database: Database, table: string): string[] {
 		.map((column) => column.name);
 }
 
-test("a released v0.5.6 schema-64 database upgrades to schema 67 with retry-budget columns and monitor operations", async () => {
+test("a released v0.5.6 schema-64 database upgrades to schema 69 with retry-budget columns and monitor operations", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v056-schema64-retry-budget-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -2687,7 +3085,7 @@ test("a released v0.5.6 schema-64 database upgrades to schema 67 with retry-budg
 		const upgraded = await Store.open(path);
 		try {
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(69);
 			expect(upgraded.monitors.eventGet(eventId)).toMatchObject({
 				stage: "failed",
 				dispatch_attempts: 1,
@@ -2739,7 +3137,7 @@ test("a released v0.5.6 schema-64 database upgrades to schema 67 with retry-budg
 						"SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version",
 					)
 					.values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68], [69]]);
 		} finally {
 			after.close();
 		}
@@ -2850,7 +3248,7 @@ test("a base-stamped schema-65 database repairs retry-budget columns before moni
 						"SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version",
 					)
 					.values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68], [69]]);
 			expect(
 				after
 					.query(
@@ -2866,7 +3264,7 @@ test("a base-stamped schema-65 database repairs retry-budget columns before moni
 	}
 });
 
-test("a dev schema-64 database upgrades to schema 67 idempotently", async () => {
+test("a dev schema-64 database upgrades to schema 69 idempotently", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-dev-schema64-retry-budget-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -2939,7 +3337,7 @@ test("a dev schema-64 database upgrades to schema 67 idempotently", async () => 
 						"SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version",
 					)
 					.values(),
-			).toEqual([[64], [65], [66], [67]]);
+			).toEqual([[64], [65], [66], [67], [68], [69]]);
 			const generation = after
 				.query<{ retry_budget_generation: number | null }, [string]>(
 					"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
@@ -2954,7 +3352,7 @@ test("a dev schema-64 database upgrades to schema 67 idempotently", async () => 
 	}
 });
 
-test("a fresh database applies schema 67 with retry-budget columns and working monitor operations", async () => {
+test("a fresh database applies schema 69 with retry-budget columns and working monitor operations", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-fresh-schema65-retry-budget-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -2962,7 +3360,7 @@ test("a fresh database applies schema 67 with retry-budget columns and working m
 		let eventId = "";
 		try {
 			expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-			expect(LATEST_SCHEMA_VERSION).toBe(67);
+			expect(LATEST_SCHEMA_VERSION).toBe(69);
 			const monitor = new MonitorRegistry(fresh).add({
 				name: "fresh-schema65-retry",
 				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
@@ -3004,7 +3402,7 @@ test("a fresh database applies schema 67 with retry-budget columns and working m
 						"SELECT version FROM schema_migrations WHERE version >= 61 AND version < 1000 ORDER BY version",
 					)
 					.values(),
-			).toEqual([[61], [62], [63], [64], [65], [66], [67]]);
+			).toEqual([[61], [62], [63], [64], [65], [66], [67], [68], [69]]);
 		} finally {
 			after.close();
 		}
@@ -3013,7 +3411,7 @@ test("a fresh database applies schema 67 with retry-budget columns and working m
 	}
 });
 
-test("a schema-63 database upgrades to schema 67 with retry-budget columns and monitor operations", async () => {
+test("a schema-63 database upgrades to schema 69 with retry-budget columns and monitor operations", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v63-schema65-retry-budget-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -3090,7 +3488,7 @@ test("a schema-63 database upgrades to schema 67 with retry-budget columns and m
 						"SELECT version FROM schema_migrations WHERE version >= 63 AND version < 1000 ORDER BY version",
 					)
 					.values(),
-			).toEqual([[63], [64], [65], [66], [67]]);
+			).toEqual([[63], [64], [65], [66], [67], [68], [69]]);
 		} finally {
 			after.close();
 		}

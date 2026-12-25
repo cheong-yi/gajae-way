@@ -35,7 +35,10 @@ function deadPid(): number {
 	return Bun.spawnSync(["/bin/true"]).pid;
 }
 
-/** A fake `systemctl` that tracks unit state; a sticky marker keeps units active. */
+/**
+ * A fake `systemctl` that tracks unit state; a sticky marker keeps units active,
+ * and `SYSTEMCTL_HOOK` runs before the call `SYSTEMCTL_HOOK_AT` ("stop <unit>").
+ */
 function fakeSystemctl(dir: string): void {
 	const path = join(dir, "systemctl");
 	writeFileSync(
@@ -44,6 +47,7 @@ function fakeSystemctl(dir: string): void {
 set -u
 state=$FAKE_UNIT_STATE
 [[ \${1:-} == --user ]] && shift
+if [[ -n "\${SYSTEMCTL_HOOK:-}" && "$*" == "$SYSTEMCTL_HOOK_AT" ]]; then eval "$SYSTEMCTL_HOOK"; fi
 cmd=$1; shift
 case $cmd in
   is-enabled) exit 0 ;;
@@ -62,8 +66,8 @@ esac
 
 /**
  * A fake CLI: `work jobs`, `ops backup`, `status`. Readiness is baked into the
- * script so the installed copy carries its own answer, and every call records
- * the home and socket it saw.
+ * script so the installed copy carries its own answer, every call records the
+ * home and socket it saw, and `BACKUP_HOOK` runs during `ops backup`.
  */
 function fakeCli(path: string, ready: string, jobs: string): void {
 	writeFileSync(
@@ -81,6 +85,7 @@ case $1 in
   ops)
     [[ $2 == backup ]] || exit 1
     printf 'backup-db\\n' >"$3"
+    eval "\${BACKUP_HOOK:-}"
     ;;
   status)
     [ -n "\${FAKE_STICKY:-}" ] && touch "$FAKE_STICKY" 2>/dev/null
@@ -95,8 +100,10 @@ esac
 }
 
 /**
- * A fake `mv`: fails for `FAIL_MV_SOURCE`, and can make the moved-file manifest
- * unwritable before a chosen move so the append after it fails.
+ * A fake `mv`: fails for `FAIL_MV_SOURCE` and for the install onto
+ * `FAIL_INSTALL_DEST`, runs the `MV_HOOK` snippet before the
+ * move of `MV_HOOK_SOURCE` (a pattern), and can make the moved-file manifest unwritable
+ * before a chosen move so the append after it fails.
  */
 function fakeMv(dir: string): void {
 	const path = join(dir, "mv");
@@ -104,11 +111,13 @@ function fakeMv(dir: string): void {
 		path,
 		`#!/usr/bin/env bash
 set -u
+if [[ -n "\${MV_HOOK:-}" && "\${1:-}" == $MV_HOOK_SOURCE ]]; then eval "$MV_HOOK"; fi
 if [[ -n "\${FAIL_MV_SOURCE:-}" && "\${1:-}" == "$FAIL_MV_SOURCE" ]]; then
-  if [[ -n "\${BREAK_PRIOR:-}" ]]; then
-    for f in "$SWAP_STATE"/backups/swap-*/prior; do [ -e "$f" ] && chmod 000 "$f"; done
-  fi
   echo "injected mv failure" >&2
+  exit 1
+fi
+if [[ -n "\${FAIL_INSTALL_DEST:-}" && "$*" == *"/.swap-staging-"*" $FAIL_INSTALL_DEST" ]]; then
+  echo "injected install failure" >&2
   exit 1
 fi
 if [[ -n "\${BREAK_APPEND_SOURCE:-}" && "\${1:-}" == "$BREAK_APPEND_SOURCE" ]]; then
@@ -134,7 +143,7 @@ set -u
 here=$(dirname "$0")
 if [[ $1 == restore ]]; then
   echo "$2" >"$here/.restored"
-  cp "$2" "$GAJAEWAY_HOME/gateway.db"
+  cp "$2" "$GAJAEWAY_HOME/gateway.db" || exit 1
   exit 0
 fi
 if [[ $1 == broker-agent && $2 == provision ]]; then
@@ -515,16 +524,222 @@ describe("swap.sh", () => {
 		}
 	});
 
-	test("an unreadable prior record during rollback prints no removal steps", () => {
-		const h = makeHome();
-		h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway");
-		h.env.BREAK_PRIOR = "1";
+	for (const [damage, command] of [
+		["truncated", ': >"$f"'],
+		["unreadable", 'chmod 000 "$f"'],
+	] as const) {
+		test(`a ${damage} on-disk prior record cannot steer the rollback`, () => {
+			const h = makeHome();
+			h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway-admin");
+			h.env.MV_HOOK = `for f in "$SWAP_STATE"/backups/swap-*/prior; do [ -e "$f" ] && ${command}; done`;
+			h.env.FAIL_MV_SOURCE = join(h.bin, "gajaeway-admin");
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(1);
+			expect(output(result)).toContain("RESULT ROLLED_BACK");
+			expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("old-gjc\n");
+			expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.21.1");
+			expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("old-discord\n");
+			expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+			expect(readFileSync(h.units, "utf8")).toContain("gajaeway-gateway active");
+		});
+	}
+
+	test("a truncated broker entry list cannot steer the rollback", () => {
+		const h = makeHome({ brokerVersion: 2, releaseReady: "false" });
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway");
+		h.env.MV_HOOK = 'for f in "$SWAP_STATE"/backups/swap-*/broker/entries; do [ -e "$f" ] && : >"$f"; done';
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(1);
+		expect(output(result)).toContain("RESULT ROLLED_BACK");
+		const agent = join(h.state, "broker", "agent");
+		expect(readFileSync(join(agent, "agent.db"), "utf8")).toBe("v2-db\n");
+		expect(readFileSync(join(agent, "models.yml"), "utf8")).toBe("v2-models\n");
+		expect(existsSync(join(agent, "model-presets"))).toBe(false);
+	});
+
+	test("a missing broker copy stops the rollback before it deletes a live entry", () => {
+		const h = makeHome({ brokerVersion: 2, releaseReady: "false" });
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway");
+		h.env.MV_HOOK = 'rm "$SWAP_STATE"/backups/swap-*/broker/agent/models.yml';
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(3);
 		const text = output(result);
-		expect(text).toContain("RESULT ROLLBACK_FAILED");
-		expect(text).toContain("inspect");
-		expect(text).not.toContain("remove");
+		expect(text).toContain("RESULT ROLLBACK_FAILED stage=restore-broker");
+		expect(text).toContain("manual: replace");
+		const agent = join(h.state, "broker", "agent");
+		expect(readFileSync(join(agent, "agent.db"), "utf8")).toBe("v3-db\n");
+		expect(readFileSync(join(agent, "models.yml"), "utf8")).toBe("v3-models\n");
+		expect(readFileSync(join(backupDir(h), "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
+	});
+
+	/** A signal to swap.sh alone, or to it and its running child as Ctrl-C sends. */
+	const signals = {
+		TERM: 'kill -TERM "$PPID"',
+		INT: 'kill -INT "$PPID"; kill -INT "$$"',
+		HUP: 'kill -HUP "$PPID"',
+	} as const;
+	function expectOldStack(h: Home, result: ReturnType<typeof swap>): void {
+		const text = output(result);
+		expect(result.exitCode).toBe(1);
+		expect(text).toContain("RESULT ROLLED_BACK");
+		expect(text.match(/rolling back/g)).toHaveLength(1);
+		expect(text).not.toContain("RESULT OK");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("old-discord\n");
+		expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("old-gjc\n");
+		expect(readlinkSync(join(h.state, "gjc", "current"))).toBe("0.21.1");
+		for (const unit of ["gajaeway-broker", "gajaeway-gateway", "gajaeway-adapter-discord", "gajaeway-admin"])
+			expect(readFileSync(h.units, "utf8")).toContain(`${unit} active`);
+	}
+	for (const [signal, send] of Object.entries(signals)) {
+		// The stop and start hooks fire again inside the rollback, which must ignore them.
+		for (const at of ["stop gajaeway-gateway", "start gajaeway-gateway"]) {
+			test(`${signal} at "${at}" rolls back once`, () => {
+				const h = makeHome();
+				h.env.SYSTEMCTL_HOOK_AT = at;
+				h.env.SYSTEMCTL_HOOK = send;
+				expectOldStack(h, swap(h, ["--gjc", h.stage]));
+			}, 30_000);
+		}
+		for (const file of ["bin/gajaeway-admin", "state/gjc/0.23.3", "bin/.swap-staging-*/gjc"]) {
+			test(`${signal} at the move of ${file} rolls back once`, () => {
+				const h = makeHome();
+				h.env.MV_HOOK_SOURCE = join(h.root, file);
+				h.env.MV_HOOK = send;
+				expectOldStack(h, swap(h, ["--gjc", h.stage]));
+			}, 30_000);
+		}
+	}
+
+	test("a half-written backup copy never replaces the binary it was copied from", () => {
+		const h = makeHome();
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway-admin");
+		// A move across filesystems killed mid-copy leaves both the source and a partial copy.
+		h.env.MV_HOOK = 'printf partial >"$2"; kill -TERM "$PPID"; exit 1';
+		expectOldStack(h, swap(h, ["--gjc", h.stage]));
+	});
+
+	test("a half-written backup copy never replaces the prefix it was copied from", () => {
+		const h = makeHome();
+		h.env.MV_HOOK_SOURCE = join(h.state, "gjc", "0.23.3");
+		h.env.MV_HOOK = 'mkdir "$2"; printf partial >"$2/marker"; kill -TERM "$PPID"; exit 1';
+		expectOldStack(h, swap(h, ["--gjc", h.stage]));
+	});
+
+	test("an old prefix on another filesystem than the backups is refused before any stop", () => {
+		const h = makeHome();
+		const far = mkdtempSync("/dev/shm/swap-test-");
+		try {
+			expect(statSync(far).dev).not.toBe(statSync(h.state).dev);
+			Bun.spawnSync(["mv", join(h.state, "gjc"), join(far, "gjc")]);
+			symlinkSync(join(far, "gjc"), join(h.state, "gjc"));
+			const units = readFileSync(h.units, "utf8");
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(2);
+			expect(output(result)).toContain(`RESULT REFUSED reason=gjc-other-filesystem ${h.state}/gjc/0.23.3`);
+			expect(readFileSync(h.units, "utf8")).toBe(units);
+			expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+		} finally {
+			rmSync(far, { recursive: true, force: true });
+		}
+	});
+
+	for (const missing of ["bin/gajaeway-admin", "gjc/0.23.3"]) {
+		test(`a rollback without the old copy of ${missing} moves nothing and names it`, () => {
+			const h = makeHome({ releaseReady: "false" });
+			h.env.SYSTEMCTL_HOOK_AT = "start gajaeway-gateway";
+			h.env.SYSTEMCTL_HOOK = `rm -rf "$SWAP_STATE"/backups/swap-*/${missing}`;
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(3);
+			const text = output(result);
+			const path = join(backupDir(h), missing);
+			expect(text).toContain(`RESULT ROLLBACK_FAILED stage=missing-backup ${path}`);
+			expect(text).toContain(`manual: ${path} is missing; find that old copy before the next steps`);
+			expect(text).not.toContain("ROLLED_BACK");
+			expect(readFileSync(join(h.bin, "gajaeway-discord"), "utf8")).toBe("new-discord\n");
+			expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("new-gjc\n");
+			expect(readFileSync(h.units, "utf8")).not.toContain("active");
+		});
+	}
+
+	for (const current of ["0.23.3", "0.21.1"]) {
+		test(`the manual steps name every move that a lost copy leaves owed, with current at ${current}`, () => {
+			const h = makeHome({ releaseReady: "false", current });
+			h.env.SYSTEMCTL_HOOK_AT = "start gajaeway-gateway";
+			h.env.SYSTEMCTL_HOOK = 'rm -rf "$SWAP_STATE"/backups/swap-*/{gjc,bin}/*';
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(3);
+			const text = output(result);
+			const kept = backupDir(h);
+			for (const lost of ["gjc/0.23.3", "bin/gajaeway", "bin/package.json"])
+				expect(text).toContain(`manual: ${join(kept, lost)} is missing; find that old copy`);
+			const pin = join(h.state, "gjc", "0.23.3");
+			expect(text).toContain(`manual: move ${pin} aside and move ${join(kept, "gjc", "0.23.3")} back`);
+			expect(text).toContain(`manual: move each file in ${join(kept, "bin")} back to ${h.bin}`);
+			expect(/manual: point .*current at 0\.21\.1/.test(text)).toBe(current === "0.21.1");
+		});
+	}
+
+	test("a prefix already put back is not named when a later rollback step fails", () => {
+		const h = makeHome({ releaseReady: "false", binReady: "false" });
+		const text = output(swap(h, ["--gjc", h.stage]));
+		expect(text).toContain("RESULT ROLLBACK_FAILED stage=health-after-rollback");
+		expect(text).not.toMatch(/manual: move/);
+	});
+
+	test("a lost copy of the broker provision dir is named in the manual steps", () => {
+		const h = makeHome({ brokerVersion: 2, releaseReady: "false" });
+		h.env.SYSTEMCTL_HOOK_AT = "start gajaeway-gateway";
+		h.env.SYSTEMCTL_HOOK = 'rm -rf "$SWAP_STATE"/backups/swap-*/broker/provision';
+		const text = output(swap(h, ["--gjc", h.stage]));
+		expect(text).toContain("RESULT ROLLBACK_FAILED stage=restore-broker");
+		expect(text).toContain(`manual: replace ${h.state}/broker/provision with ${backupDir(h)}/broker/provision`);
+	});
+
+	test("an interrupted swap whose rollback fails prints the recovery steps", () => {
+		const h = makeHome({ binReady: "false" });
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway-admin");
+		h.env.MV_HOOK = signals.TERM;
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(3);
+		const text = output(result);
+		expect(text).toContain("RESULT ROLLBACK_FAILED stage=health-after-rollback");
+		expect(text).toContain("manual: stop");
+		expect(text).toContain("manual: start");
+	});
+
+	test("an interrupted broker snapshot leaves no credential copy behind", () => {
+		const h = makeHome({ brokerVersion: 2 });
+		const cp = join(h.root, "fakes", "cp");
+		writeFileSync(cp, '#!/usr/bin/env bash\n/bin/cp "$@"; [[ "$*" == *models.yml* ]] && kill -TERM "$PPID"\nexit 0\n');
+		chmodSync(cp, 0o755);
+		expectOldStack(h, swap(h, ["--gjc", h.stage]));
+		expect(existsSync(join(backupDir(h), "broker"))).toBe(false);
+		expect(readFileSync(join(h.state, "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
+	});
+
+	test("TERM before the stop changes nothing", () => {
+		const h = makeHome();
+		const flock = join(h.root, "fakes", "flock");
+		writeFileSync(flock, '#!/usr/bin/env bash\nkill -TERM "$PPID"\n');
+		chmodSync(flock, 0o755);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(143);
+		expect(output(result)).not.toContain("rolling back");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-gateway active");
+		expect(readdirSync(h.bin).filter((name) => name.startsWith(".swap-staging-"))).toEqual([]);
+	});
+
+	test("a new prefix with no predecessor is parked by the rollback, not deleted", () => {
+		const h = makeHome({ prefix: false, releaseReady: "false" });
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(1);
+		expect(existsSync(join(h.state, "gjc", "0.23.3"))).toBe(false);
+		expect(existsSync(join(h.state, "gjc", "current"))).toBe(false);
+		const parked = readdirSync(join(backupDir(h), "gjc"));
+		expect(parked).toHaveLength(1);
+		expect(readFileSync(join(backupDir(h), "gjc", parked[0], "marker"), "utf8")).toBe("new-gjc\n");
 	});
 
 	test("refuses while a lane is running and touches nothing", () => {
@@ -536,6 +751,86 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe(before);
 		expect(readdirSync(join(h.state, "backups")).filter((name) => name.endsWith(".db"))).toHaveLength(0);
 	});
+
+	test("refuses a lane admitted during the backup and stops nothing", () => {
+		const h = makeHome();
+		h.env.BACKUP_HOOK = 'echo "beta running session=abc accepted=x op=- prewalk=on last=- head=- /w" >"$here/.jobs"';
+		const units = readFileSync(h.units, "utf8");
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		expect(output(result)).toContain("RESULT REFUSED reason=lanes-running beta");
+		expect(readFileSync(h.units, "utf8")).toBe(units);
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("live-db-after-swap\n");
+		expect(readdirSync(h.bin).filter((name) => name.startsWith(".swap-staging-"))).toEqual([]);
+	});
+
+	for (const [when, env] of [
+		["the old binaries move", (h: Home) => ({ FAIL_MV_SOURCE: join(h.bin, "gajaeway") })],
+		["the new binaries install", (h: Home) => ({ FAIL_INSTALL_DEST: join(h.bin, "gajaeway-admin") })],
+		[
+			"the new broker starts",
+			() => ({ SYSTEMCTL_HOOK_AT: "start gajaeway-broker", SYSTEMCTL_HOOK: 'kill -TERM "$PPID"' }),
+		],
+	] as const) {
+		test(`a failure while ${when} keeps rows written after the backup`, () => {
+			const h = makeHome();
+			Object.assign(h.env, env(h));
+			h.env.BACKUP_HOOK = 'echo "row after backup" >>"$GAJAEWAY_HOME/gateway.db"';
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(1);
+			expect(output(result)).toContain("RESULT ROLLED_BACK");
+			expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("live-db-after-swap\nrow after backup\n");
+			expect(existsSync(join(h.bin, ".restored"))).toBe(false);
+			expect(readFileSync(h.units, "utf8")).toContain("gajaeway-gateway active");
+		});
+	}
+
+	test("a failure once the new gateway was started restores the backup", () => {
+		const h = makeHome();
+		h.env.SYSTEMCTL_HOOK_AT = "start gajaeway-gateway";
+		h.env.SYSTEMCTL_HOOK = 'kill -TERM "$PPID"';
+		expect(swap(h, ["--gjc", h.stage]).exitCode).toBe(1);
+		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
+	});
+
+	// `owed` is whether the database still has to go back when the rollback stops.
+	for (const [when, owed, arrange] of [
+		["before the new gateway was started", false, (h: Home) => ({ FAIL_MV_SOURCE: join(h.bin, "gajaeway") })],
+		[
+			"before the restore",
+			true,
+			() => ({
+				SYSTEMCTL_HOOK_AT: "start gajaeway-gateway",
+				SYSTEMCTL_HOOK: 'rm "$SWAP_STATE"/backups/swap-*/bin/gajaeway-admin',
+			}),
+		],
+		[
+			"during the restore",
+			true,
+			() => ({ SYSTEMCTL_HOOK_AT: "start gajaeway-gateway", SYSTEMCTL_HOOK: 'rm "$SWAP_STATE"/backups/swap-*.db' }),
+		],
+		[
+			"after the restore, at a unit start",
+			false,
+			(h: Home) => ({
+				SYSTEMCTL_HOOK_AT: "start gajaeway-broker",
+				SYSTEMCTL_HOOK: `[ -e "${h.bin}/.restored" ] && exit 1`,
+			}),
+		],
+		["after the restore, at the health check", false, () => ({})],
+	] as const) {
+		test(`a rollback that fails ${when} ${owed ? "names" : "does not name"} the database restore`, () => {
+			const h = makeHome({ binReady: "false", releaseReady: "false" });
+			Object.assign(h.env, arrange(h));
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(3);
+			const text = output(result);
+			expect(text).toContain("RESULT ROLLBACK_FAILED");
+			expect(/manual: env .* restore /.test(text)).toBe(owed);
+			expect(/manual: move each file in/.test(text)).toBe(when === "before the restore");
+		});
+	}
 
 	test("a lane waiting for checks does not block the swap", () => {
 		const h = makeHome({ jobs: "checks awaiting_checks session=abc accepted=x op=- prewalk=on last=- head=- /w\n" });
@@ -551,19 +846,254 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
 	});
 
+	test("a release file that cannot be read is refused before any stop", () => {
+		const h = makeHome({ prefix: false });
+		chmodSync(join(h.release, "gajaeway-admin"), 0o000);
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(2);
+		const text = output(result);
+		expect(text).toContain("RESULT REFUSED reason=stage-file gajaeway-admin");
+		expect(text).not.toContain("rolling back");
+		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+		expect(readFileSync(h.units, "utf8")).toContain("gajaeway-gateway active");
+		expect(readdirSync(join(h.state, "backups"))).toHaveLength(0);
+		expect(readdirSync(h.bin).filter((name) => name.startsWith(".swap-staging-"))).toEqual([]);
+	});
+
 	test("an install failure after the stop rolls back instead of refusing", () => {
 		const h = makeHome({ prefix: false });
-		// Inventory sees the file; install cannot read it once the units are stopped.
-		chmodSync(join(h.release, "gajaeway-admin"), 0o000);
+		h.env.FAIL_INSTALL_DEST = join(h.bin, "gajaeway-admin");
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(1);
 		const text = output(result);
+		expect(text).toContain("swap failed stage=install-bin gajaeway-admin");
 		expect(text).toContain("RESULT ROLLED_BACK");
 		expect(text).not.toContain("REFUSED");
 		expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
-		// No prefix existed before, so the failed one is removed and no link is left.
+		// No prefix existed before, so the new one is moved out and no link is left.
 		expect(existsSync(join(h.state, "gjc", "0.23.3"))).toBe(false);
 		expect(existsSync(join(h.state, "gjc", "current"))).toBe(false);
+	});
+
+	test("a release rebuilt during the swap does not change what is installed", () => {
+		const h = makeHome();
+		const files = ["gajaeway", "gajaeway-gateway", "gajaeway-admin", "gajaeway-discord", "package.json"];
+		const tested = files.map((file) => readFileSync(join(h.release, file), "utf8"));
+		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway");
+		h.env.MV_HOOK = `for f in ${files.join(" ")}; do echo "# rebuilt" >>"${h.release}/$f"; done`;
+		const result = swap(h, ["--gjc", h.stage]);
+		expect(result.exitCode).toBe(0);
+		expect(readFileSync(join(h.release, "gajaeway"), "utf8")).toContain("# rebuilt");
+		expect(files.map((file) => readFileSync(join(h.bin, file), "utf8"))).toEqual(tested);
+	});
+
+	/**
+	 * Promy's home as the target, with `other` standing in for production. The
+	 * script copy has every built-in /home path redirected into the fixture.
+	 */
+	function testModeHome() {
+		const h = makeHome({ coLocated: true });
+		const other = makeHome({ coLocated: true });
+		writeFileSync(join(h.bin, "gajaeway-gateway.new"), readFileSync(join(h.bin, "gajaeway-gateway")));
+		chmodSync(join(h.bin, "gajaeway-gateway.new"), 0o755);
+		writeFileSync(
+			h.units,
+			"gajaeway-test-broker active\ngajaeway-test-gateway active\ngajaeway-test-adapter-discord active\ngajaeway-gateway active\n",
+		);
+		const script = join(h.root, "scripts", "swap.sh");
+		mkdirSync(join(h.root, "scripts"));
+		symlinkSync(join(import.meta.dir, "..", "..", "packages"), join(h.root, "packages"));
+		const text = readFileSync(SWAP, "utf8")
+			.replaceAll("/home/cheongnet/gajaeway/test-state-firstmate-20261015", h.state)
+			.replaceAll("/home/cheongnet/gajaeway", join(h.root, "no-production"));
+		expect(text).not.toContain("/home/cheongnet");
+		writeFileSync(script, text);
+		const run = (args: string[]) =>
+			Bun.spawnSync(["bash", script, "--release", h.release, "--wait", "0", ...args], {
+				env: { ...process.env, ...h.env },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+		return { h, other, run };
+	}
+
+	test("--test swaps Promy's home, also when --state and --bin name that same home", () => {
+		for (const order of ["alone", "before", "after"]) {
+			const { h, run } = testModeHome();
+			const same = ["--state", h.state, "--bin", h.bin];
+			const result = run(
+				order === "alone" ? ["--test"] : order === "before" ? [...same, "--test"] : ["--test", ...same],
+			);
+			expect(result.exitCode).toBe(0);
+			expect(readFileSync(join(h.bin, "gajaeway-admin"), "utf8")).toBe("new-admin\n");
+			expect(existsSync(join(backupDir(h), "bin", "gajaeway-gateway.new"))).toBe(true);
+			expect(existsSync(join(backupDir(h), "bin", "gajaeway-gateway"))).toBe(false);
+		}
+	});
+
+	for (const flag of ["--state", "--bin"] as const) {
+		for (const order of ["before", "after"]) {
+			for (const kind of ["another home", "an empty value"]) {
+				test(`--test with ${flag} naming ${kind}, given ${order} it, is refused before anything runs`, () => {
+					const { h, other, run } = testModeHome();
+					const conflict = [flag, kind === "an empty value" ? "" : flag === "--state" ? other.state : other.bin];
+					const units = readFileSync(h.units, "utf8");
+					const result = run(order === "before" ? [...conflict, "--test"] : ["--test", ...conflict]);
+					expect(result.exitCode).toBe(2);
+					expect(output(result)).toContain("RESULT REFUSED reason=test-home-conflict");
+					expect(readFileSync(h.units, "utf8")).toBe(units);
+					for (const home of [h, other]) {
+						expect(readFileSync(join(home.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+						expect(readdirSync(join(home.state, "backups"))).toHaveLength(0);
+						expect(existsSync(join(home.bin, ".envs"))).toBe(false);
+						expect(existsSync(join(home.bin, ".swap.lock"))).toBe(false);
+					}
+				});
+			}
+		}
+	}
+
+	/** Refused with exit 2 before any CLI call, lock, backup or unit change in `homes`. */
+	function expectUntouched(result: ReturnType<typeof swap>, reason: string, homes: Home[], units: string): void {
+		expect(output(result)).toContain(`RESULT REFUSED reason=${reason}`);
+		expect(result.exitCode).toBe(2);
+		expect(readFileSync(homes[0].units, "utf8")).toBe(units);
+		for (const home of homes) {
+			expect(readFileSync(join(home.bin, "gajaeway-admin"), "utf8")).toBe("old-admin\n");
+			expect(readdirSync(join(home.state, "backups"))).toHaveLength(0);
+			expect(existsSync(join(home.bin, ".envs"))).toBe(false);
+			expect(existsSync(join(home.bin, ".swap.lock"))).toBe(false);
+		}
+	}
+
+	for (const part of ["", "bin", "gjc", "backups"]) {
+		test(`--test refuses Promy's home when ${part || "the home itself"} is a link to another home`, () => {
+			const { h, other, run } = testModeHome();
+			const units = readFileSync(h.units, "utf8");
+			rmSync(join(h.state, part), { recursive: true });
+			symlinkSync(join(other.state, part), join(h.state, part));
+			expectUntouched(run(["--test"]), "test-home-linked", [other], readFileSync(other.units, "utf8"));
+			expect(readFileSync(h.units, "utf8")).toBe(units);
+		});
+	}
+
+	for (const [name, args] of [
+		["home and bin", (h: Home) => ["--state", h.state, "--bin", h.bin]],
+		["home", (h: Home, other: Home) => ["--state", h.state, "--bin", other.bin]],
+		["bin", (h: Home, other: Home) => ["--state", other.state, "--bin", h.bin]],
+		["home through a link", (h: Home, other: Home) => ["--state", join(other.root, "to-promy"), "--bin", other.bin]],
+	] as const) {
+		test(`Promy's ${name} without --test is refused before anything runs`, () => {
+			const { h, other, run } = testModeHome();
+			symlinkSync(h.state, join(other.root, "to-promy"));
+			expectUntouched(run([...args(h, other)]), "test-home-without---test", [h, other], readFileSync(h.units, "utf8"));
+		});
+	}
+
+	for (const how of ["by its path", "by its real path", "through a link"]) {
+		test(`a prefix that another home runs, given ${how}, is copied and left as it was`, () => {
+			const { h, other, run } = testModeHome();
+			// The other home keeps its prefixes in a store outside it.
+			const store = join(other.root, "store");
+			Bun.spawnSync(["mv", join(other.state, "gjc"), store]);
+			symlinkSync(store, join(other.state, "gjc"));
+			Bun.spawnSync(["cp", "-a", `${h.stage}/.`, join(store, "0.23.3")]);
+			const installed = join(other.state, "gjc", "0.23.3");
+			symlinkSync(installed, join(other.root, "linked-stage"));
+			const source =
+				how === "by its path"
+					? installed
+					: join(other.root, how === "through a link" ? "linked-stage" : "store/0.23.3");
+			const inode = statSync(installed).ino;
+			const result = run(["--test", "--gjc", source]);
+			expect(output(result)).toContain("RESULT OK");
+			expect(result.exitCode).toBe(0);
+			expect(statSync(installed).ino).toBe(inode);
+			expect(readFileSync(join(installed, "marker"), "utf8")).toBe("new-gjc\n");
+			expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("new-gjc\n");
+			// Two folders with their own files: a write to one does not reach the other.
+			writeFileSync(join(h.state, "gjc", "0.23.3", "marker"), "changed\n");
+			expect(readFileSync(join(installed, "marker"), "utf8")).toBe("new-gjc\n");
+			expect(readdirSync(h.bin).filter((name) => name.startsWith(".swap-staging-"))).toEqual([]);
+		});
+	}
+
+	test("the prefix this home runs can be its own source", () => {
+		const h = makeHome();
+		const pin = join(h.state, "gjc", "0.23.3");
+		Bun.spawnSync(["cp", "-a", `${h.stage}/.`, pin]);
+		expect(swap(h, ["--gjc", pin]).exitCode).toBe(0);
+		expect(readFileSync(join(pin, "marker"), "utf8")).toBe("new-gjc\n");
+		expect(existsSync(join(backupDir(h), "gjc", "0.23.3", "marker"))).toBe(true);
+	});
+
+	test("a source changed after the copy does not change what is installed", () => {
+		const h = makeHome();
+		h.env.BACKUP_HOOK = `echo changed >"${h.stage}/marker"`;
+		expect(swap(h, ["--gjc", h.stage]).exitCode).toBe(0);
+		expect(readFileSync(join(h.state, "gjc", "0.23.3", "marker"), "utf8")).toBe("new-gjc\n");
+	});
+
+	for (const [problem, reason, arrange] of [
+		[
+			"would run files outside itself",
+			"gjc-absolute-link",
+			(h: Home) => {
+				Bun.spawnSync(["mv", join(h.stage, "bin", "gjc"), join(h.stage, "real-gjc")]);
+				symlinkSync(join(h.stage, "real-gjc"), join(h.stage, "bin", "gjc"));
+			},
+		],
+		[
+			"cannot be copied",
+			"gjc-copy",
+			(h: Home) => {
+				const cp = join(h.root, "fakes", "cp");
+				writeFileSync(cp, '#!/usr/bin/env bash\n/bin/cp "$@"; echo "No space left on device" >&2; exit 1\n');
+				chmodSync(cp, 0o755);
+			},
+		],
+	] as const) {
+		test(`a prefix that ${problem} is refused before any stop`, () => {
+			const h = makeHome();
+			arrange(h);
+			const units = readFileSync(h.units, "utf8");
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(output(result)).toContain(`RESULT REFUSED reason=${reason}`);
+			expect(result.exitCode).toBe(2);
+			expect(readFileSync(h.units, "utf8")).toBe(units);
+			expect(existsSync(join(h.stage, "marker"))).toBe(true);
+			expect(readdirSync(h.bin).filter((name) => name.startsWith(".swap-staging-"))).toEqual([]);
+		});
+	}
+
+	test("a bin folder on another filesystem than the prefixes is refused before any stop", () => {
+		const h = makeHome();
+		const far = mkdtempSync("/dev/shm/swap-test-");
+		try {
+			Bun.spawnSync(["mv", h.bin, join(far, "bin")]);
+			h.bin = join(far, "bin");
+			const units = readFileSync(h.units, "utf8");
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(output(result)).toContain(`RESULT REFUSED reason=gjc-other-filesystem ${h.bin}`);
+			expect(result.exitCode).toBe(2);
+			expect(readFileSync(h.units, "utf8")).toBe(units);
+		} finally {
+			rmSync(far, { recursive: true, force: true });
+		}
+	});
+
+	test("--help and a missing --release print every option and the exit codes", () => {
+		const options = [...readFileSync(SWAP, "utf8").matchAll(/^\t\t(--[a-z]+)\)/gm)].map((match) => match[1]);
+		expect(options).toContain("--wait");
+		for (const args of [["--help"], []]) {
+			const result = Bun.spawnSync(["bash", SWAP, ...args], { stdout: "pipe", stderr: "pipe" });
+			expect(result.exitCode).toBe(args.length ? 0 : 2);
+			const text = `${result.stdout}${result.stderr}`;
+			for (const option of options) expect(text).toMatch(new RegExp(`^  ${option} `, "m"));
+			expect(text).toContain("3 rollback failed (manual steps printed).");
+			expect(text).not.toContain("set -uo");
+			expect(text).not.toMatch(/^#/m);
+		}
 	});
 
 	test("a rollback that cannot stop a unit fails loudly with the manual steps", () => {
@@ -722,7 +1252,8 @@ describe("swap.sh", () => {
 		expect(readFileSync(join(provision, "manifest.json"), "utf8")).toBe(before);
 		expect(readFileSync(join(h.state, "broker", "agent", "agent.db"), "utf8")).toBe("v2-db\n");
 		expect(existsSync(join(h.state, "broker", "agent", "model-presets"))).toBe(false);
-		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("backup-db\n");
+		// The new gateway never started, so the live database stays.
+		expect(readFileSync(join(h.state, "gateway.db"), "utf8")).toBe("live-db-after-swap\n");
 	});
 
 	test("a v2 manifest whose source overlaps the broker home is refused before any stop", () => {

@@ -430,7 +430,11 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 	if (options.args.noRestart) {
 		// When not restarting, flip the pin immediately since restart-stack won't do it
 		try {
-			await flipGjcPin({ home: options.home, version: installed.gjcVersion });
+			await flipGjcPin({
+				home: options.home,
+				version: installed.gjcVersion,
+				...(deps.gjcInstallRunner === undefined ? {} : { runner: deps.gjcInstallRunner }),
+			});
 		} catch (error) {
 			console.error(
 				`warning: gjc pin flip failed: ${error instanceof Error ? error.message : String(error)}; run 'gajaeway ops restart-stack' to retry`,

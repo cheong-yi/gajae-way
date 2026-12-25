@@ -210,8 +210,13 @@ export function usageFor(command: string | undefined): string | undefined {
 	return command !== undefined && (COMMANDS as readonly string[]).includes(command) ? undefined : CLI_USAGE;
 }
 
+/** The socket the environment names, under either variable; undefined when neither is set. */
+function socketFromEnvironment(): string | undefined {
+	return process.env.GAJAEWAY_SOCKET ?? process.env.GAJAEWAY_SOCKET_PATH;
+}
+
 export function parseArgs(args: string[]): { command?: string; rest: string[]; socket: string } {
-	let socket = process.env.GAJAEWAY_SOCKET ?? process.env.GAJAEWAY_SOCKET_PATH ?? socketPath();
+	let socket = socketFromEnvironment() ?? socketPath();
 	const rest: string[] = [];
 	for (let i = 0; i < args.length; i++) {
 		if (args[i] === "--socket") socket = args[++i] ?? socket;
@@ -441,11 +446,28 @@ interface ParsedMonitorTestArgs {
 const MONITOR_TEST_USAGE = "usage: gajaeway monitors test <id> [--type T] [--payload J] [--wait[=SECONDS]]";
 const MONITOR_WAIT_ERROR = `${MONITOR_TEST_USAGE}\n--wait expects a finite non-negative integer up to 86400`;
 const MONITOR_OPERATOR_USAGE = "usage: gajaeway monitors settle <eventId>|retry <eventId>";
+const MONITOR_RESOLVE_USAGE = "usage: gajaeway monitors resolve <eventId> --evidence <text>";
 
 function parseMonitorEventOperatorArgs(args: readonly string[]): string {
 	const eventId = args[0];
 	if (args.length !== 1 || !eventId?.trim() || eventId.startsWith("--")) throw new Error(MONITOR_OPERATOR_USAGE);
 	return eventId;
+}
+
+function parseMonitorResolveArgs(args: readonly string[]): { eventId: string; evidence: string } {
+	const eventId = args[0];
+	if (!eventId?.trim() || eventId.startsWith("--")) throw new Error(MONITOR_RESOLVE_USAGE);
+	let evidence: string | undefined;
+	for (let i = 1; i < args.length; i++) {
+		const flag = args[i];
+		if (flag !== "--evidence" || evidence !== undefined) throw new Error(MONITOR_RESOLVE_USAGE);
+		const value = args[++i];
+		if (value === undefined || !value.trim() || value.startsWith("--"))
+			throw new Error(`${MONITOR_RESOLVE_USAGE}\n--evidence requires the operator's verification text`);
+		evidence = value;
+	}
+	if (evidence === undefined) throw new Error(MONITOR_RESOLVE_USAGE);
+	return { eventId, evidence };
 }
 
 function parseMonitorTestArgs(args: readonly string[]): ParsedMonitorTestArgs {
@@ -1071,7 +1093,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const healthcheck = parseHealthcheckArgs(parsed.rest);
 				const home = homeForEnvironment(process.env);
 				const managedSocket = await effectiveGatewaySocketPath(home);
-				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
+				const explicitSocketOverride = socketFromEnvironment() !== undefined || args.includes("--socket");
 				let targetSocket: string;
 				if (healthcheck.dryRun) {
 					targetSocket = explicitSocketOverride ? parsed.socket : (managedSocket ?? parsed.socket);
@@ -1467,6 +1489,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const monitorTest = command === "test" ? parseMonitorTestArgs(args) : undefined;
 				const operatorEventId =
 					command === "settle" || command === "retry" ? parseMonitorEventOperatorArgs(args) : undefined;
+				const resolution = command === "resolve" ? parseMonitorResolveArgs(args) : undefined;
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
 					if (command === "add" && args[0] === "--json" && args[1]) {
@@ -1559,9 +1582,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						});
 						console.log(JSON.stringify(result));
 						if (!result.done) process.exitCode = 1;
+					} else if (command === "resolve" && resolution !== undefined) {
+						if (!client.negotiatedCapabilities.includes("monitor.settlement"))
+							throw new Error(
+								"gateway does not support monitor side-effect resolution (missing capability monitor.settlement); restart it on a newer build first",
+							);
+						const result = await client.request<MonitorEventOperatorResult>("monitor.resolve", {
+							...resolution,
+							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
+						});
+						console.log(JSON.stringify(result));
+						if (!result.done) process.exitCode = 1;
 					} else
 						throw new Error(
-							`usage: gajaeway monitors add --json '<MonitorSpec json>'|update <id> (--json '<partial MonitorSpec JSON>'|--schedule '<cron>' [--enabled true|false]|--enabled true|false [--schedule '<cron>'])|list [--json] [--fields ${columnNames(MONITOR_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <id>|remove <id>|settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]]`,
+							`usage: gajaeway monitors add --json '<MonitorSpec json>'|update <id> (--json '<partial MonitorSpec JSON>'|--schedule '<cron>' [--enabled true|false]|--enabled true|false [--schedule '<cron>'])|list [--json] [--fields ${columnNames(MONITOR_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <id>|remove <id>|settle <eventId>|retry <eventId>|resolve <eventId> --evidence <text>|test <id> [--type T] [--payload J] [--wait[=SECONDS]]`,
 						);
 				} finally {
 					await client.close();
@@ -1849,6 +1883,16 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						throw new Error(usage);
 					// Forward exact authority; only the native closeout can prove obligations fulfilled.
 					const params: WorkFirstmateRetireParams = JSON.parse(await Bun.file(file).text());
+					// work.retire also carries force, all-dead and abandon requests; this file may name none of them.
+					if (
+						typeof params !== "object" ||
+						params === null ||
+						Object.keys(params).join() !== "firstmate" ||
+						typeof params.firstmate !== "object" ||
+						params.firstmate === null ||
+						Array.isArray(params.firstmate)
+					)
+						throw new Error('closeout file must be one object with exactly one top-level "firstmate" object');
 					const client = await connectGatewaySocket(parsed.socket, { requestTimeoutMs: 120_000 });
 					try {
 						const result = await client.request<WorkFirstmateRetireResult>("work.retire", params);

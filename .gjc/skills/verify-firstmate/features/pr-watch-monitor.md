@@ -2,13 +2,13 @@
 
 ## What it is (user POV)
 
-A script monitor watches one pull request and prints a line only when the review signal changes. The gateway turns that line into one event, and the persona writes one short note. Every note pings the review bot only, never the owner and never a human. A quiet tick prints nothing, submits no event and calls no model. The watch has no age limit: it ends when the pull request merges or closes, when the owner says to give up, or when someone takes the pull request over. On the merge or close the script prints its final line once, then goes silent with no GitHub call, and the persona removes the monitor.
+A script monitor watches one pull request and writes a new line only when the review signal changes. The gateway turns that line into one event, and the persona writes one short note. Every note pings the review bot only, never the owner and never a human. A quiet tick prints the last line again with exit code 78, submits no event and calls no model. The watch has no age limit: it ends when the pull request merges or closes, when the owner says to give up, or when someone takes the pull request over. On the merge or close the script prints its final line, the gateway disables the monitor, and the persona removes it.
 
 ## Sub-features
 
 - `watch-first-note` posts the first note through the persona, mentioning the review bot only.
-- `watch-quiet` prints nothing on an unchanged tick and submits no event.
-- `watch-final` prints one final line on merge or close, then nothing.
+- `watch-quiet` submits no event on an unchanged tick.
+- `watch-final` prints one final line on merge or close, and the gateway disables the monitor even when nobody answers.
 - `watch-remove` removes the monitor after that final line, or when the owner gives up or someone takes over.
 - `watch-no-age` keeps watching an old open pull request; no one-day limit ends it.
 
@@ -30,15 +30,15 @@ Steps:
 - Add the monitor with `scripts/gw.sh monitors add --json '<MonitorSpec>'`: trigger `{"kind":"script","command":[...pr-watch.py ...]}` `channelTarget.mentionUserIds` set to `["1557246454714736723"]` only, and `"reportTo": null`. Set the `instruction` to post the line and to remove the monitor after the final line, or when the owner gives up or someone takes over.
 - The first tick prints the first note. Read the Discord message: one mention, the review bot's id, and no other mention. `scripts/gw.sh monitors inspect <id>` shows the event authored once.
 - Wait one more interval with no change. The state file's mtime may move, but no event is admitted and no new message appears.
-- Close or merge the pull request (a throwaway pull request is fine). One final line arrives and the next tick makes no GitHub call.
-- Remove the monitor with `scripts/gw.sh monitors remove <id>`.
+- Close or merge the pull request (a throwaway pull request is fine). One final line arrives, `scripts/gw.sh monitors inspect <id>` shows the monitor disabled, and no later tick runs.
+- Remove the monitor with `scripts/gw.sh monitors remove <id>`. The gateway deletes the `--state` file with it when that file is directly inside a `pr-watch` folder, its saved repository and pull request match the command, and no other script monitor uses it.
 - A note with an owner mention, a second final line, or an event on a quiet tick is not a pass. Record the monitor id, the pull request, the event count and the final line.
 
 ## Gotchas
 
 - The note is one-way, so the spec sets `"reportTo": null`. Since upstream #815 an omitted `reportTo` follows the delivery channel: the channel's persona then answers its own watcher's note and the check double-posts. Confirm `reportTo` is null in the `monitors add` result.
 - One `mentionUserIds` list applies to every note of one monitor. The review bot's id is the only entry; the owner is not pinged, including on the final line.
-- A stopped script is not removed automatically. The monitor record stays until the persona or the operator removes it.
+- A finished watch is disabled, not removed. The monitor record and its state file stay until the persona or the operator removes the monitor.
 - The monitor instruction is the only place that tells the persona to remove the monitor. Keep it in the `instruction`, not in the script.
 - The old timer units `gajaeway-pr-*-watch.{service,timer}` call flags this script no longer has. They are host configuration outside the repository; leave them disabled and do not re-enable them.
 

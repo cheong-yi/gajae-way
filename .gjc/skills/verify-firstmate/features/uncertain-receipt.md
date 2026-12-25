@@ -1,14 +1,14 @@
 # Uncertain receipt
 
-A FirstMate attempt whose receipt is uncertain stays open until the receipt settles. Uncertain means the reply record is still missing or the `turn.result` read timed out. The gateway reads it three times in about 6 seconds, then once every 60 seconds, across restarts. It never resends the prompt. No approval hold opens while the attempt is open, so the first mate cannot approve or acknowledge an outcome nobody saw. A late receipt settles the attempt with its original result, and then the approval hold opens. Force retirement of a still-pending attempt settles it as `output_unavailable` and opens no approval hold.
+A FirstMate attempt whose receipt is uncertain stays open until the receipt settles. Uncertain means the reply record is still missing or the `turn.result` read timed out. The gateway reads it three times in about 6 seconds, then once every 60 seconds, across restarts. It never resends the prompt. While the attempt is open, the first mate cannot approve or acknowledge an outcome nobody saw. A late receipt settles the attempt with its original result, and only then can the first mate approve it. Force retirement of a still-pending attempt settles it as `output_unavailable`.
 
 ## Sub-features
 
 - `receipt-stays-open` keeps the attempt unsettled after the three fast reads.
 - `receipt-slow-recheck` re-reads once every 60 seconds, on a durable clock that survives a restart.
 - `receipt-no-resend` sends the prompt once.
-- `receipt-late-settles` settles on the late receipt, and only then opens the approval hold.
-- `receipt-force-retire` opens no approval hold when force retirement closes a pending receipt.
+- `receipt-late-settles` settles on the late receipt with its original result.
+- `receipt-force-retire` settles a pending receipt as `output_unavailable` when force retirement closes it.
 
 ## How to get to it (user POV)
 
@@ -22,7 +22,7 @@ Preconditions:
 - The local check makes no model call, does not post to Discord, and does not restart a service.
 
 - **Local check.** Run `.gjc/skills/verify-firstmate/scripts/uncertain-receipt-check.sh`. Exit 0 is the explicit check of every sub-feature above, for both a missing reply record (`output_pending`) and a read timeout (`transport_error`). Exit 1 means one of those tests failed.
-- **Live.** If a live drive ever shows a FirstMate attempt with a recorded `terminal`, `settledAt: null` and `retained_output_pending`, save `work inspect` every minute until it settles. The proof is one attempt, one prompt send in the worker JSONL, no approval hold before the settle, and an outcome report after it.
+- **Live.** If a live drive ever shows a FirstMate attempt with a recorded `terminal`, `settledAt: null` and `retained_output_pending`, save `work inspect` every minute until it settles. The proof is one attempt, one prompt send in the worker JSONL, no outcome report before the settle, and one after it.
 
 ## Gotchas
 

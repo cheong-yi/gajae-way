@@ -9,8 +9,8 @@ Runs test-home-guard.sh first and exits 2 if the guard refuses or --out is not
 under verify-scratch. Reads
 gateway.db read-only and the gajaeway-test-gateway journal. Creates two new
 public threads in channel 1511208447939706972 and does not delete them.
-Prints one PASS/FAIL line per assertion. Exit 0 all passed, 1 failed,
-2 guard refused, 64 usage.
+Prints one PASS/FAIL line per assertion. Exit 0 all passed, 1 failed or
+evidence could not be read, 2 guard refused, 64 usage.
 """
 import argparse
 import datetime as dt
@@ -65,6 +65,7 @@ def env():
     e["GAJAEWAY_SOCKET"] = SOCKET
     e["XDG_RUNTIME_DIR"] = e.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     e.pop("GJC_SESSION_ID", None)
+    e.pop("GAJAEWAY_SESSION_TOKEN", None)
     return e
 
 
@@ -87,17 +88,7 @@ def operator_post(*args, timeout=60):
 
 
 def thread_messages(thread_id, after):
-    out = []
-    try:
-        lines = operator_post_read(thread_id, after)
-    except RuntimeError:
-        return None
-    for line in lines:
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
+    return [json.loads(line) for line in operator_post_read(thread_id, after)]
 
 
 def operator_post_read(thread_id, after):
@@ -109,7 +100,7 @@ def operator_post_read(thread_id, after):
         timeout=60,
     )
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip()[:400])
+        raise RuntimeError(f"operator-post.py read {thread_id} exit={proc.returncode}: {proc.stderr.strip()[:400]}")
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
@@ -120,6 +111,8 @@ def journal(since):
         capture_output=True,
         text=True,
     )
+    if proc.returncode != 0:
+        raise RuntimeError(f"journalctl exit={proc.returncode}: {proc.stderr.strip()[:400]}")
     return proc.stdout
 
 
@@ -131,31 +124,31 @@ def db_query(sql, params=()):
         db.close()
 
 
-def db_has_body(marker, origin_key=None):
+def db_has_body(marker, origin_key):
+    rows = []
     for table in ("inbound_messages", "conversation_context"):
-        try:
-            if origin_key is None:
-                rows = db_query(f"SELECT origin_key, message_id, body FROM {table} WHERE body LIKE ?", (f"%{marker}%",))
-            else:
-                rows = db_query(
-                    f"SELECT origin_key, message_id, body FROM {table} WHERE origin_key = ? AND body LIKE ?",
-                    (origin_key, f"%{marker}%"),
-                )
-        except sqlite3.OperationalError:
-            continue
-        if rows:
-            return rows
-    return []
+        rows += db_query(
+            f"SELECT origin_key, message_id, body FROM {table} WHERE origin_key = ? AND body LIKE ?",
+            (origin_key, f"%{marker}%"),
+        )
+    return rows
 
 
-def bodies_with_marker(marker):
-    found = []
-    for table in ("inbound_messages", "conversation_context"):
+def wait_for(ready, timeout, interval=3):
+    """Poll until ready() is true or the timeout passes. A read error on the last try is raised."""
+    deadline = time.time() + timeout
+    while True:
+        error = None
         try:
-            found += db_query(f"SELECT origin_key, message_id, body FROM {table} WHERE body LIKE ?", (f"%{marker}%",))
-        except sqlite3.OperationalError:
-            continue
-    return found
+            if ready():
+                return True
+        except (RuntimeError, sqlite3.Error) as exc:
+            error = exc
+        if time.time() >= deadline:
+            if error:
+                raise error
+            return False
+        time.sleep(interval)
 
 
 def text_of(message):
@@ -227,14 +220,9 @@ def main(argv):
     print(f"target thread={thread_b} key={key_b} message={msg_b}", flush=True)
     # Wait for the persona to answer the thread's opening probe before posting the
     # drive prompt; otherwise one turn sees both messages and answers only the probe.
-    probe_deadline = time.time() + 120
-    probe_replied = False
-    while time.time() < probe_deadline:
-        msgs = thread_messages(thread_a, msg_a) or []
-        if any(m.get("author") == TEST_BOT and m.get("content", "").strip() for m in msgs):
-            probe_replied = True
-            break
-        time.sleep(3)
+    probe_replied = wait_for(
+        lambda: any(m["author"] == TEST_BOT and m["content"].strip() for m in thread_messages(thread_a, msg_a)), 120
+    )
     print(f"probe_replied={str(probe_replied).lower()}", flush=True)
 
     seq = out / "drive.txt"
@@ -280,10 +268,7 @@ def main(argv):
             found[name] = journal_has(j, pattern)
         return all(found.values())
 
-    deadline = time.time() + args.timeout
-    while time.time() < deadline and not refresh():
-        time.sleep(3)
-    (out / "journal.txt").write_text(journal(since))
+    wait_for(refresh, args.timeout)
     for name in expected_journal:
         if found.get(name):
             pass_(f"journal {name} matches")
@@ -297,9 +282,7 @@ def main(argv):
             markers["refused_wake"], key_b
         ) and not db_has_body(markers["refused_handoff"], key_b)
 
-    db_deadline = time.time() + 60
-    while time.time() < db_deadline and not collections_ready():
-        time.sleep(2)
+    wait_for(collections_ready, 60)
 
     wake_rows = db_has_body(markers["wake"], key_b)
     if wake_rows:
@@ -312,8 +295,7 @@ def main(argv):
     else:
         fail(f"no handoff row for {markers['handoff']} on origin {key_b}")
     for name in ("refused_post", "refused_wake", "refused_handoff"):
-        rows = bodies_with_marker(markers[name])
-        bad = [r for r in rows if r[0] == key_b]
+        bad = db_has_body(markers[name], key_b)
         if bad:
             fail(f"refused {name} marker reached target conversation {key_b}: {bad[0][1]}")
         else:
@@ -330,20 +312,13 @@ def main(argv):
     source_found = {}
 
     def source_ready():
-        msgs = thread_messages(thread_a, prompt_msg)
-        if msgs is None:
-            return False
-        text = "\n".join(text_of(m) for m in msgs)
+        text = "\n".join(text_of(m) for m in thread_messages(thread_a, prompt_msg))
         (out / "source-reply.txt").write_text(text)
         for name, check in source_conditions.items():
             source_found[name] = check(text)
         return all(source_found.values())
 
-    src_deadline = time.time() + 60
-    while time.time() < src_deadline and not source_ready():
-        time.sleep(3)
-    if not source_found:
-        source_ready()
+    wait_for(source_ready, 60)
     for name in source_conditions:
         if source_found.get(name):
             pass_(f"source conversation reports {name}")
@@ -358,21 +333,13 @@ def main(argv):
     channel_found = {}
 
     def channel_ready():
-        try:
-            lines = operator_post_read(CHANNEL, max(int(msg_a), int(msg_b)))
-        except RuntimeError:
-            return False
-        text = "\n".join(lines)
+        text = "\n".join(operator_post_read(CHANNEL, max(int(msg_a), int(msg_b))))
         (out / "channel-after.txt").write_text(text)
         for name, check in channel_conditions.items():
             channel_found[name] = check(text)
         return all(channel_found.values())
 
-    chan_deadline = time.time() + 60
-    while time.time() < chan_deadline and not channel_ready():
-        time.sleep(3)
-    if not channel_found:
-        channel_ready()
+    wait_for(channel_ready, 60)
     if channel_found.get("posted"):
         pass_(f"target channel {CHANNEL} has posted message {markers['post']}")
     else:
@@ -390,4 +357,8 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (RuntimeError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        fail(f"could not run the drive or read its evidence: {error}")
+        sys.exit(1)

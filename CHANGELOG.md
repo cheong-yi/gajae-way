@@ -4,7 +4,6 @@
 
 ### Features
 - **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored in a durable key that a rolled-back binary cannot erase, so resumes, `--firstmate-correction`, restarts, config edits and a rollback/reinstall keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, a post-commit checklist failure is reported without claiming the switch was kept, and the hidden continue nudge is sent at most once per session.
-- **gateway**: Run an optional `work.completionCheck` command for explicitly trusted local worktrees. Exit 1 re-steers within `maxResteers`, exit 3 reports waiting, and execution errors fail open with a status (#803).
 
 ### Fixes
 - **gateway**: Start a new `awaiting_checks` cycle only after the lane's HEAD moves past its admission head, and bind a discovered PR only when its head is that commit, so a lane on a shared checkout no longer adopts the branch's existing PR (#727)
@@ -20,7 +19,9 @@
 - **merge**: Adopt the upstream fixes that do the same job as this fork's: the dead-session sweep probe queue budget (#928), the Discord MEDIA upload hint (#923), failed-turn reauthoring (#910, #918), and the session.create rotation hold (#909). FirstMate is now one migration at fork schema 1001, after upstream schema 44, 45, 46 and upstream 47 and 48. Fork schema 1002 and 1003 keep the `images_json` and `session.close_if_idle` object checks, schema 1004 adds `source_op_ref`, and schema 1005 rebuilds `lane_jobs` and `conversation_context` on a database that recorded 44 or 45 under the fork's earlier layout. A legacy history at 47 through 51 relabels to 1001 through 1005 before upstream 47 and 48 run.
 - **merge**: Merge upstream 0.5.4 with #960 and #961. `gajaeway ops cycle --wait SECONDS` (#960) is upstream's; the fork had no post-restart cycle wait of its own, and `scripts/swap.sh` does not call `ops cycle`, so it is unchanged. The CLI usage keeps `setup [--owner ID] [--discord-app-id ID]`, which `setup.ts` parses, instead of #960's `[--owner ID|--owner ID]`.
 - **gateway**: Permit only the verified canonical GJC 0.23.1+ `retire_oauth_rejected_refresh_attempt_on_complete` trigger when provisioning the broker agent store, and fail closed for unknown or altered definitions (#728)
+- **gateway**: Rebind conversation sessions after trusted runtime-owned rebindable terminal failures such as `managed_append_identity_mismatch`, without replaying the failed turn or rerouting queued messages (#1026)
 - **merge**: Merge upstream/dev 2bfc88d58 (#1019) and upstream/main 07da91831 (0.5.7). `scripts/swap.sh` provisions the broker through `gajaeway-gateway broker-agent provision`, so it gets the canonical trigger allowance without a change of its own.
+- **merge**: Merge upstream/dev 5768fc21f (#1027 live-helper holds, #1028 requester-answer recovery, #1038/#1039 Discord enforceNonce, #1047/#1048 watchdog lag, #970/#1016/#1013/#852/#1004). Schema moves from upstream 67 to 69; fork schema stays 1001 through 1006.
 
 ## [0.5.7] - 2026-12-21
 
