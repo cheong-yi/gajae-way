@@ -15,7 +15,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
-import { homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
+import { GJC_INSTALL_RECORD, type GjcInstallRecord, homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
 import awaitHoldPatch0233 from "./patches/gajae-code/0.23.3-await-hold.patch" with { type: "text" };
 import laneSwitchPatch0233 from "./patches/gajae-code/0.23.3-lane-switch.patch" with { type: "text" };
@@ -290,6 +290,14 @@ async function ensureInstalled(options: {
 		await verifyInstall(staging, version, runner);
 		const taken = await lstat(join(gjcPrefix, version)).catch(() => undefined);
 		const name = taken ? `${version}+${randomUUID().slice(0, 8)}` : version;
+		const record: GjcInstallRecord = {
+			folder: name,
+			version,
+			patches: (installPatches(version) ?? []).map((patch) => patch.name),
+			digest: laneSwitchDigest(version) ?? null,
+			repaired: taken !== undefined,
+		};
+		await writeFile(join(staging, GJC_INSTALL_RECORD), `${JSON.stringify(record)}\n`, { mode: 0o600 });
 		await rename(staging, join(gjcPrefix, name));
 		await pruneVersions(home, name);
 		return name;

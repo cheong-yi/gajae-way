@@ -186,6 +186,10 @@ verify_gjc_stage() {
 	reported_version=$(printf '%s\n' "$reported" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?' | head -n 1) || reported_version=
 	[[ -n $reported_version && $reported_version == "$PIN" ]] ||
 		refuse "gjc-version-mismatch expect=$PIN got=${reported_version:-unknown}"
+	# The install record names its folder. This copy goes to gjc/<pin>, wherever it came from.
+	jq -cn --arg pin "$PIN" --arg digest "$expected" \
+		'{folder:$pin,version:$pin,patches:[$ARGS.positional[]|ltrimstr($pin+"-")|rtrimstr(".patch")],digest:$digest,repaired:false}' \
+		--args "${patches[@]##*/}" >"$GJC/.gajaeway-install.json" || refuse "gjc-install-record $PIN"
 }
 # Decide before anything stops whether the installed broker manifest needs the
 # migration, and refuse a manifest whose source cannot be provisioned from.

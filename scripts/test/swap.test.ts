@@ -315,8 +315,18 @@ function seenEnvs(h: Home): string[] {
 describe("swap.sh", () => {
 	test("clean swap with separate bin and state dirs installs the release and keeps the old files", () => {
 		const h = makeHome();
+		// The stage was installed as a repaired copy elsewhere. The swap records what it installs here.
+		writeFileSync(join(h.stage, ".gajaeway-install.json"), '{"folder":"0.23.3+0a0b0c0d","repaired":true}\n');
 		const result = swap(h, ["--gjc", h.stage]);
 		expect(result.exitCode).toBe(0);
+		expect(JSON.parse(readFileSync(join(h.state, "gjc", "0.23.3", ".gajaeway-install.json"), "utf8"))).toEqual({
+			folder: "0.23.3",
+			version: "0.23.3",
+			patches: ["await-hold", "lane-switch", "no-soul"],
+			digest: laneSwitchReceipt(),
+			repaired: false,
+		});
+		expect(readFileSync(join(h.stage, ".gajaeway-install.json"), "utf8")).toContain("0a0b0c0d");
 		const text = output(result);
 		expect(text).toContain("RESULT OK");
 		expect(text).toContain('"forkSchemaVersion":1006');

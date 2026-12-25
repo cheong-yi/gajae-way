@@ -1,6 +1,13 @@
 import { chmod, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { acquireLease, clearGatewayStoppingMarker, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import {
+	acquireLease,
+	clearGatewayStoppingMarker,
+	describeGjcCopy,
+	homeLayout,
+	type Lease,
+	LeaseHeldError,
+} from "@gajae-gateway/home";
 
 import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, loadConfig } from "./config";
 import { DeliveryService } from "./delivery/delivery";
@@ -246,6 +253,8 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				}
 			};
 
+			// An executable passed in does not come from the home, so its copy is not described.
+			const gjcCopy = options.broker?.executable === undefined ? () => describeGjcCopy(config.home) : undefined;
 			const server = options.stdio
 				? startStdioServer({
 						config,
@@ -254,6 +263,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						secretGuard,
 						persona,
 						broker,
+						gjcCopy,
 						slo,
 						startedAt,
 						onStop: close,
@@ -268,6 +278,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						secretGuard,
 						persona,
 						broker,
+						gjcCopy,
 						slo,
 						startedAt,
 						onStop: close,

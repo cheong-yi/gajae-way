@@ -101,6 +101,8 @@ export interface GatewayStatusResult {
 	readonly startedAt: string;
 	readonly schemaVersion: number;
 	readonly forkSchemaVersion: number;
+	/** One line on the installed gjc copy: official version, our patches, normal or repaired folder, or unknown. */
+	readonly gjcCopy?: string;
 	/** Present on a CLI fallback while the gateway lease is held but the socket is not accepting. */
 	readonly lifecycle?: "starting" | "stopping";
 	/** Most recent gateway process generations, newest last. */

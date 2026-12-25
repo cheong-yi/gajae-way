@@ -1,4 +1,5 @@
 export { formatBrokerCredentialWarning, uniqueCredentialProviders } from "./credential-notice";
+export { describeGjcCopy, GJC_INSTALL_RECORD, type GjcInstallRecord } from "./gjc-copy";
 export { type HomeLayout, homeLayout, LEASE_NAMES, type LeaseName } from "./layout";
 export {
 	acquireLease,
