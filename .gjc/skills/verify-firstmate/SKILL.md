@@ -54,6 +54,10 @@ The guard prints the path only when it accepts the test home and exits 2 otherwi
 
 Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, the installed system prompt has no `<soul>` block, the OpenSnitch rule `100-app-gajaeway-gjc.json` (when this host has it) accepts the session-host command of the gjc folder in use, the daemon binary, that the daemon started after `config.json`, and that `config.json` and `broker/agent/config.yml` match the saved copy from `config-guard.sh save`. On a test home without a saved copy, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` once first.
 
+## Network
+
+Never judge the network with `curl` on this host. The firewall decides per program and command line, so `curl` may fail where gjc works, and the reverse. Read `/var/log/opensnitchd.log` for the denied connection and the process command it names.
+
 ## Repaired copy, on every release
 
 A release is not verified until `.gjc/skills/verify-firstmate/scripts/fresh-reply-check.sh RUN_ID` exits 0 while the test home runs a repaired copy, `gjc/X.Y.Z+<8 hex>`. The steps are in `features/repaired-copy.md`. A reused session, a ready gateway or a `curl` answer does not replace it.
