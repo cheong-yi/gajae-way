@@ -67,7 +67,14 @@ This proves the doctor and the disposable repository. It does not prove a lane.
 
 ## Drive
 
-The map is `features/README.md`. Drive one feature file at a time. A pass on one file does not cover the others.
+The map is `features/README.md`. Drive one feature file at a time, except for the waits below. A pass on one file does not cover the others.
+
+### Order in a full sweep
+
+1. Start the drives that wait a fixed time first, through `run-drive.sh`, and drive the other files while they wait: the operator-wait idle sweep, the done hold (`done-hold-watch.sh`) and the PR watcher.
+2. Make their `config.json` changes before the first of them starts, with one restart. Restore the file only after every drive that is running has ended, because the restore needs a restart too.
+3. Do not run the done hold while `work.idleRetireMs` is `60000`. The sweep retires a `done` lane past that limit, and the hold lasts 150 s.
+4. Run swap-rollback last and alone, after every other drive has its exit code. It restarts the gateway twice and refuses to start while a lane runs.
 
 ### Installed build
 
