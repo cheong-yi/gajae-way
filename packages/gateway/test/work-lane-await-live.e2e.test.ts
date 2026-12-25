@@ -13,12 +13,13 @@ import { type FirstmateAssignment, Store } from "../src/store";
 
 /**
  * Lanes that launch a helper with `await: true`, on a real gjc broker and session host with a
- * scripted model on 127.0.0.1. Point GAJAEWAY_E2E_GJC at the gjc executable to test. TMPDIR must be
+ * scripted model on 127.0.0.1. Point GAJAEWAY_E2E_GJC at the gjc executable to test, as an absolute
+ * path: the other live tests read `1` and `ci-local.sh` sets `0` to skip them. TMPDIR must be
  * a folder of yours with mode 0700, or every session create times out. `docs/deployment.md` has the
  * command.
  */
 const executable = process.env.GAJAEWAY_E2E_GJC;
-const liveTest = executable ? test : test.skip;
+const liveTest = executable?.startsWith("/") ? test : test.skip;
 const FINAL = "FINAL_AFTER_HELPER";
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
 afterEach(async () => {
@@ -456,7 +457,7 @@ liveTest(
 		const { sessionId } = live.db.work.workAttemptGet(first)!;
 		const session = { sessionId, repo: live.repo };
 		// A prompt without the hold ends at its launch, and its helper keeps running.
-		await live.port.send({ ...session, text: "PARENT_TASK: launch.", opRef: first.replace(/.$/, "0") });
+		await live.port.send({ ...session, text: "PARENT_TASK: launch.", opRef: `${first}-earlier` });
 		await until(
 			() => live.model.calls.includes("helper"),
 			() => JSON.stringify(live.model.calls),
