@@ -365,26 +365,23 @@ export class MonitorRuntime {
 					// A poll can finish after its monitor was removed or disabled.
 					const current = this.#registry.get(monitor.monitorId);
 					if (!current?.enabled) return;
+					// A continuous-coverage monitor does not end itself: 78 and 79 are failures like any other code.
+					if (monitor.continuousCoverage) {
+						if (complete && !exit) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+						return;
+					}
 					// A monitor whose command changed during the poll watches something else now.
 					const last =
 						exit === "finished" &&
 						current.trigger.kind === "script" &&
 						JSON.stringify(current.trigger.command) === JSON.stringify(command);
-					let stored = true;
-					if (monitor.continuousCoverage) {
-						if (complete && stdout.trim())
-							stored = submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim()) !== null;
-					} else if (stdout.trim())
-						stored = this.#propagator.submitLine(monitor.monitorId, eventType, stdout, {
-							once: exit === "repeated",
-							last,
-						});
-					// Disabled, not removed: removal would drop the line just stored.
-					if (last && stored) {
-						this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
-						void this.refresh();
-					}
-					return stored;
+					const line = stdout.trim() !== "";
+					const how = { once: exit === "repeated", last };
+					if (line && !this.#propagator.submitLine(monitor.monitorId, eventType, stdout, how)) return false;
+					if (!last) return;
+					// A stored last line disabled the monitor with it. Not removed: that would drop the line.
+					if (!line) this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
+					void this.refresh();
 				},
 			);
 			await this.#registerStop(monitor, stop, signal);

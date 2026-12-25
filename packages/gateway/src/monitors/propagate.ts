@@ -825,8 +825,10 @@ export class MonitorPropagator {
 		stdout: string,
 		{ once, last }: { readonly once: boolean; readonly last: boolean },
 	): boolean {
-		const key = createHash("sha256").update(stdout).digest("hex");
-		const eventId = this.#submit(monitorId, eventType, { stdout }, once ? { scope: "script", key } : undefined, last);
+		const known = once
+			? { scope: "script" as const, key: createHash("sha256").update(stdout).digest("hex") }
+			: undefined;
+		const eventId = this.#submit(monitorId, eventType, { stdout }, known, last);
 		return this.#database.monitors.eventGet(eventId)?.stage !== "skipped";
 	}
 

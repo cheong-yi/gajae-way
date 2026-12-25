@@ -899,9 +899,10 @@ async function gatedScripts(prefix: string) {
 			if (refuse.delete(monitorId)) throw new Error("refused");
 			submitted.push([monitorId, payload]);
 		},
-		submitLine: (monitorId: string, _type: string, stdout: string) => {
+		submitLine: (monitorId: string, _type: string, stdout: string, { last }: { last: boolean }) => {
 			if (refuse.delete(monitorId)) throw new Error("refused");
 			submitted.push([monitorId, { stdout }]);
+			if (last) registry.update({ monitorId, enabled: false });
 			return true;
 		},
 	} as never);

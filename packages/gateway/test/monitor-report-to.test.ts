@@ -997,15 +997,27 @@ test("a merged PR ends its watch without an answer from the conversation it repo
 	}
 });
 
-async function scriptWatch(body: string, options: { overlap?: "queue" | "skip"; intervalMs?: number } = {}) {
+async function scriptWatch(
+	body: string,
+	options: { overlap?: "queue" | "skip"; intervalMs?: number; checkpoint?: string } = {},
+) {
 	const { home, database } = await openTestStore();
 	const registry = new MonitorRegistry(database);
 	const script = join(home, "watch.sh");
 	writeFileSync(script, `#!/bin/sh\n${body.replaceAll("HOME_DIR", home)}\n`, { mode: 0o755 });
 	const trigger = { kind: "script" as const, command: [script], intervalMs: options.intervalMs ?? 50 };
+	const { checkpoint } = options;
 	const { monitorId } = registry.add({
 		name: "watch",
-		trigger,
+		trigger: checkpoint
+			? {
+					...trigger,
+					coverageCheckpoints: [
+						{ source: checkpoint, from: "2026-01-01T00:00:00.000Z", to: "2026-01-02T00:00:00.000Z" },
+					],
+				}
+			: trigger,
+		...(checkpoint ? { continuousCoverage: true } : {}),
 		eventTypes: ["changed"],
 		overlap: options.overlap ?? "queue",
 		reportTo: target,
@@ -1101,11 +1113,29 @@ test("a final line is stored once and ends its watch, even when only the interva
 	}
 });
 
+for (const code of [78, 79, 1]) {
+	for (const output of ["final", "undeclared", ""]) {
+		test(`a continuous-coverage script that exits with ${code} and prints "${output}" failed and stays enabled`, async () => {
+			const w = await scriptWatch(`echo x >>HOME_DIR/starts\necho '${output}'; exit ${code}`, { checkpoint: "final" });
+			try {
+				await w.runtime.start();
+				await w.until(
+					() => existsSync(join(w.home, "starts")) && readFileSync(join(w.home, "starts"), "utf8").length > 6,
+				);
+				expect(w.database.monitors.eventRows(w.monitorId)).toEqual([]);
+				expect(w.registry.get(w.monitorId)?.enabled).toBe(true);
+			} finally {
+				await w.cleanup();
+			}
+		});
+	}
+}
+
 test("a gateway that dies right after it stored a final line does not store it again", async () => {
 	const w = await scriptWatch("echo final; exit 79");
 	const errors = spyOn(console, "error").mockImplementation(() => {});
 	// The process ends after the admission commits: nothing the runtime does next happens.
-	const died = spyOn(w.registry, "update").mockImplementation(() => {
+	const died = spyOn(w.runtime, "refresh").mockImplementation(() => {
 		throw new Error("died");
 	});
 	try {
