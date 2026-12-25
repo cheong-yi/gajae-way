@@ -4234,6 +4234,7 @@ export class WorkLaneManager {
 				...(observer.tail ? { relay: observer.tail } : {}),
 				...(fittedPreamble ? { systemPreamble: fittedPreamble } : {}),
 				codingRegister: true,
+				holdAwaitedJobs: true,
 				...(model ? { model } : {}),
 			};
 			// Let the relay budget the exact serialized envelope, including its live IDs.
@@ -5919,7 +5920,10 @@ export class WorkLaneManager {
 			// read (reply record missing, read timeout) is not output loss. The attempt stays open
 			// and is re-read at a slow bounded rate, so nobody approves an outcome nobody
 			// saw and a late receipt still settles it. Only a definitive answer ends the reads.
-			const holdUncertain = this.#db.work.firstmate.attempt(runtime.opRef) !== undefined;
+			// A turn gjc stopped at its deadline is a known failure, so it gets the ordinary budget.
+			const holdUncertain =
+				runtime.terminal?.reasonCode !== "prompt_deadline_exceeded" &&
+				this.#db.work.firstmate.attempt(runtime.opRef) !== undefined;
 			if ((runtime.output.reads >= 3 && !holdUncertain) || runtime.terminal?.kind === "local") {
 				runtime =
 					this.#updateAttempt(runtime.opRef, runtime.version, {

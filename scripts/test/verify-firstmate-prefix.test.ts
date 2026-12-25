@@ -61,6 +61,8 @@ function scratch() {
 	const prefix = (path: string, patched = true, version = PIN) => {
 		const patches = join(checkout, PATCHES);
 		const receipt = new Bun.CryptoHasher("sha256")
+			.update(readFileSync(join(patches, `${PIN}-await-hold.patch`)))
+			.update("\0")
 			.update(readFileSync(join(patches, `${PIN}-lane-switch.patch`)))
 			.update("\0")
 			.update(readFileSync(join(patches, `${PIN}-no-soul.patch`)))

@@ -177,9 +177,9 @@ health() {
 	done
 }
 verify_gjc_stage() {
-	local patch=$GJC_PATCHES/$PIN-lane-switch.patch no_soul=$GJC_PATCHES/$PIN-no-soul.patch policy=$GJC_PATCHES/gajaeway-lane.ts expected receipt reported reported_version
-	[[ -f $patch && -f $no_soul && -f $policy ]] || refuse "gjc-patch-missing $PIN"
-	expected=$({ cat -- "$patch"; printf '\0'; cat -- "$no_soul"; printf '\0'; cat -- "$policy"; } | sha256sum | cut -d' ' -f1)
+	local patches=("$GJC_PATCHES/$PIN"-*.patch) policy=$GJC_PATCHES/gajaeway-lane.ts patch expected receipt reported reported_version
+	[[ -f ${patches[0]} && -f $policy ]] || refuse "gjc-patch-missing $PIN"
+	expected=$({ for patch in "${patches[@]}"; do cat -- "$patch"; printf '\0'; done; cat -- "$policy"; } | sha256sum | cut -d' ' -f1)
 	receipt=$(cat -- "$GJC/.lane-switch-patch.sha256" 2>/dev/null) || receipt=
 	[[ -n $receipt && $receipt == "$expected" ]] || refuse "gjc-receipt-mismatch $PIN"
 	reported=$("$GJC/bin/gjc" --version 2>&1) || refuse "gjc-version-failed $PIN"

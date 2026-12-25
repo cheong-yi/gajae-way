@@ -13,8 +13,7 @@ source "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")/tes
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 checkout=$(git -C "$script_dir" rev-parse --show-toplevel) || exit 2
 PIN=$(jq -r '.gjc.version // empty' "$TEST_HOME/bin/package.json" 2>/dev/null)
-PATCH=$checkout/packages/cli/src/patches/gajae-code/${PIN}-lane-switch.patch
-NO_SOUL_PATCH=$checkout/packages/cli/src/patches/gajae-code/${PIN}-no-soul.patch
+PATCHES=("$checkout/packages/cli/src/patches/gajae-code/$PIN"-*.patch)
 POLICY=$checkout/packages/cli/src/patches/gajae-code/gajaeway-lane.ts
 BINARY=$TEST_HOME/bin/gajaeway-gateway.new
 CONFIG=$TEST_HOME/config.json
@@ -51,20 +50,20 @@ fi
 #    an older version does not prove the running pin.
 expected=$(
 	{
-		cat -- "$PATCH" 2>/dev/null
-		printf '\0'
-		cat -- "$NO_SOUL_PATCH" 2>/dev/null
-		printf '\0'
+		for patch in "${PATCHES[@]}"; do
+			cat -- "$patch" 2>/dev/null
+			printf '\0'
+		done
 		cat -- "$POLICY" 2>/dev/null
 	} | sha256sum | cut -d' ' -f1
 )
 recorded=$(tr -d '[:space:]' <"$STAMP" 2>/dev/null)
 reported=$("$GJC_LIVE/bin/gjc" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?' | head -n 1)
-if [[ -n $PIN && -f $PATCH && -f $NO_SOUL_PATCH && -f $POLICY && -n $expected && $recorded == "$expected" ]] &&
+if [[ -n $PIN && -f ${PATCHES[0]} && -f $POLICY && -n $expected && $recorded == "$expected" ]] &&
 	[[ $reported == "$PIN" ]]; then
 	pass "pin $PIN patch+policy sha256 $expected matches $STAMP"
 else
-	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) version=${reported:-unknown} stamp=${recorded:-missing} patch+policy=${expected:-missing} ($PATCH, $POLICY)"
+	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) version=${reported:-unknown} stamp=${recorded:-missing} patch+policy=${expected:-missing} (${PATCHES[*]}, $POLICY)"
 fi
 
 # 3. The installed policy module carries no baked prefix path; the patched host

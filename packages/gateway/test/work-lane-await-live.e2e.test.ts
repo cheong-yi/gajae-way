@@ -1,0 +1,357 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { originKey } from "@gajae-gateway/protocol";
+import { GlobalGjcClient, waitForBroker } from "../src/orchestrator/broker";
+import { readLanePane, saveChildPane } from "../src/orchestrator/firstmate-pane";
+import { LaneGovernor } from "../src/orchestrator/lane-governor";
+import { BrokerSessionPort } from "../src/orchestrator/session-port";
+import { TailRunner } from "../src/orchestrator/tail-runner";
+import { WorkLaneManager } from "../src/orchestrator/work-lane";
+import { type FirstmateAssignment, Store } from "../src/store";
+
+/**
+ * Lanes that launch a helper with `await: true`, on a real gjc broker and session host with a
+ * scripted model on 127.0.0.1. Point GAJAEWAY_E2E_GJC at the gjc executable to test and run with a
+ * private HOME (see `docs/deployment.md`); nothing outside the temporary root is used.
+ */
+const executable = process.env.GAJAEWAY_E2E_GJC;
+const liveTest = executable ? test : test.skip;
+const FINAL = "FINAL_AFTER_HELPER";
+const cleanups: Array<() => Promise<unknown> | unknown> = [];
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+type Helper = "ok" | "fail" | "never";
+
+function scriptedModel(helper: Helper) {
+	const calls: string[] = [];
+	let release: () => void = () => {};
+	const released = new Promise<void>((resolve) => (release = resolve));
+	const chunk = (delta: object, finish: string | null) =>
+		`data: ${JSON.stringify({
+			id: `c${calls.length}`,
+			object: "chat.completion.chunk",
+			created: 1,
+			model: "fake",
+			choices: [{ index: 0, delta, finish_reason: finish }],
+			...(finish ? { usage: { prompt_tokens: 3000, completion_tokens: 20, total_tokens: 3020 } } : {}),
+		})}\n\n`;
+	const reply = (content: string, tool?: { name: string; args: unknown }) =>
+		new Response(
+			chunk(
+				tool
+					? {
+							role: "assistant",
+							tool_calls: [
+								{
+									index: 0,
+									id: `call_${calls.length}`,
+									type: "function",
+									function: { name: tool.name, arguments: JSON.stringify(tool.args) },
+								},
+							],
+						}
+					: { role: "assistant", content },
+				null,
+			) +
+				chunk({}, tool ? "tool_calls" : "stop") +
+				"data: [DONE]\n\n",
+			{ headers: { "content-type": "text/event-stream" } },
+		);
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		idleTimeout: 0,
+		async fetch(request) {
+			const body = (await request.json()) as {
+				messages: Array<{ role: string; content: unknown }>;
+				tools?: Array<{ function: { name: string } }>;
+			};
+			const text = JSON.stringify(body.messages);
+			const tools = body.tools?.map((tool) => tool.function.name) ?? [];
+			if (text.includes("HELPER_ASSIGNMENT") && !text.includes("PARENT_TASK")) {
+				calls.push("helper");
+				await released;
+				if (helper === "fail")
+					return Response.json(
+						{ error: { message: "scripted refusal", type: "invalid_request_error" } },
+						{ status: 400 },
+					);
+				if (tools.includes("yield")) return reply("", { name: "yield", args: { result: { data: "HELPER_RESULT" } } });
+				return reply("HELPER_RESULT");
+			}
+			if (!text.includes("PARENT_TASK")) {
+				calls.push("other");
+				return reply("ready");
+			}
+			if (!tools.includes("task") && calls.length < 3) {
+				calls.push("parent-activate");
+				return reply("", { name: "search_tool_bm25", args: { query: "task launch subagents", limit: 5 } });
+			}
+			const launched = text.includes("HELPER_ASSIGNMENT");
+			calls.push(launched ? "parent-final" : "parent-launch");
+			if (launched) return reply(FINAL);
+			return reply("", {
+				name: "task",
+				args: {
+					agent: "executor",
+					tasks: [{ id: "Helper", description: "helper", assignment: "HELPER_ASSIGNMENT: reply.", await: true }],
+				},
+			});
+		},
+	});
+	cleanups.push(() => {
+		release();
+		return server.stop(true);
+	});
+	return { calls, release, port: server.port };
+}
+
+async function liveLane(helper: Helper) {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "aw-")));
+	cleanups.push(() => rm(root, { recursive: true, force: true }));
+	const agentDir = join(root, "agent");
+	const home = join(root, "home");
+	const service = join(root, "service");
+	const repo = join(root, "repo");
+	for (const path of [agentDir, home, service, repo]) await mkdir(path, { mode: 0o700 });
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.test", ...args]);
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		return result.stdout.toString().trim();
+	};
+	git("init", "-q", "-b", "main");
+	git("commit", "-q", "--allow-empty", "-m", "start");
+	git("init", "-q", "--bare", join(root, "origin.git"));
+	git("remote", "add", "origin", join(root, "origin.git"));
+	git("push", "-q", "-u", "origin", "main");
+	const model = scriptedModel(helper);
+	await writeFile(
+		join(agentDir, "models.yml"),
+		`providers:\n  fake:\n    baseUrl: http://127.0.0.1:${model.port}/v1\n    apiKeyEnv: FAKE_KEY\n    api: openai-completions\n    auth: apiKey\n    models:\n      - id: fake\n        input: [text]\n        contextWindow: 100000\n        maxTokens: 4096\n`,
+		{ mode: 0o600 },
+	);
+	await writeFile(
+		join(agentDir, "config.yml"),
+		// The shortest limits gjc accepts. The hard cap must outlast the idle limit to be told apart from it.
+		"modelRoles:\n  default: fake/fake\nsdk:\n  promptDeadlineMs: 60000\n  promptMaxRuntimeMs: 100000\n",
+	);
+	const env: Record<string, string | undefined> = { ...process.env, FAKE_KEY: "x", GJC_CODING_AGENT_DIR: agentDir };
+	const daemon = Bun.spawn([executable!, "sdk", "broker", "run", "--agent-dir", agentDir], {
+		cwd: repo,
+		env,
+		stdout: "ignore",
+		stderr: Bun.file(join(root, "broker.err")),
+	});
+	cleanups.push(async () => {
+		if (daemon.exitCode !== null) console.error(await Bun.file(join(root, "broker.err")).text());
+		daemon.kill("SIGTERM");
+		await daemon.exited;
+	});
+	const broker = new GlobalGjcClient({ executable: executable!, agentDir, cwd: repo, log: () => {} });
+	await waitForBroker("preflight", () => broker.preflight(), { initialMs: 200, deadlineMs: 30_000, log: () => {} });
+	await broker.start();
+	cleanups.push(() => broker.stop());
+	const authority = { canonicalAgentDir: agentDir, identity: `gjc:${agentDir}` };
+	const open = async () => {
+		const db = await Store.open(join(root, "gateway.db"));
+		db.transaction((tx) => db.bindings.initializeAuthority(tx, authority, db.inspectBrokerAuthority().populated));
+		const port = new BrokerSessionPort({
+			gatewayHome: home,
+			brokerGeneration: () => broker.generation,
+			gjcVersion: () => broker.gjcVersion,
+			database: db,
+			cli: (args, cliOptions) => broker.cli(args, cliOptions),
+			authority,
+			tailRunner: new TailRunner({ stream: (id) => broker.openStream(id), repo }),
+		});
+		const manager = new WorkLaneManager({
+			database: db,
+			port,
+			lanes: new LaneGovernor({ database: db, sessionPort: port, laneRoot: home, maxLanes: 2 }),
+			gajaewayHome: home,
+			serviceDirectory: service,
+			brokerGeneration: () => broker.generation,
+			waitTimeoutMs: 60_000,
+		});
+		return { db, port, manager };
+	};
+	let current = await open();
+	cleanups.push(async () => {
+		await current.manager.stop();
+		for (const row of current.db.bindings.workLaneRows())
+			await current.port.close({ sessionId: row.gjc_session_id, repo }).catch(() => {});
+		current.db.close();
+	});
+	return {
+		root,
+		repo,
+		authority,
+		git,
+		model,
+		get db() {
+			return current.db;
+		},
+		get manager() {
+			return current.manager;
+		},
+		get port() {
+			return current.port;
+		},
+		restart: async () => {
+			await current.manager.stop();
+			current.db.close();
+			current = await open();
+			await current.manager.recover();
+		},
+	};
+}
+
+type Live = Awaited<ReturnType<typeof liveLane>>;
+
+async function start(live: Live, firstmate: boolean): Promise<string> {
+	const text = "PARENT_TASK: launch the helper, then reply.";
+	if (!firstmate) {
+		const started = await live.manager.start({ name: "a", text, cwd: live.repo });
+		if (!started.started) throw new Error(`lane held: ${JSON.stringify(started)}`);
+		return started.opRef;
+	}
+	const path = join(live.root, "assigned");
+	live.git("worktree", "add", "-q", "-b", "firstmate/a", path);
+	live.git("-C", path, "push", "-q", "origin", "firstmate/a");
+	const assignment: FirstmateAssignment = {
+		taskId: "task-a",
+		name: "a",
+		ownerId: "owner",
+		messageId: "assignment-message",
+		thread: { platform: "discord", kind: "thread", conversationId: "task-thread", parentId: "cockpit" },
+		mandate: { id: "mandate-a", text, commit: false, push: false },
+		worktree: {
+			path,
+			commonDir: live.git("-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+			gitDir: live.git("-C", path, "rev-parse", "--absolute-git-dir"),
+			branch: "firstmate/a",
+		},
+	};
+	await live.manager.startFirstmate(assignment);
+	const child = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "pane-a",
+		parentId: "cockpit",
+		threadVisibility: "public",
+	} as const;
+	if (!readLanePane(live.db, "a"))
+		saveChildPane(live.db, {
+			parentOrigin: assignment.thread,
+			childOrigin: child,
+			taskId: "task-a",
+			laneName: "a",
+			personaOriginKey: originKey(assignment.thread),
+			createdByGateway: live.db.instanceId,
+		});
+	const callerSessionId = live.db.bindings.getSessionRecord(originKey(child))?.sessionId || crypto.randomUUID();
+	live.db.transaction((tx) =>
+		live.db.bindings.recordOwnedBinding(tx, {
+			authority: live.authority,
+			sessionId: callerSessionId,
+			originKey: originKey(child),
+			epoch: 0,
+			repo: live.repo,
+		}),
+	);
+	const started = await live.manager.start({ name: "a", text, cwd: path, resume: false, callerSessionId });
+	if (!started.started) throw new Error(`lane held: ${JSON.stringify(started)}`);
+	expect(live.db.work.firstmate.attempt(started.opRef)).toBeDefined();
+	return started.opRef;
+}
+
+async function until(done: () => boolean, what: () => string, timeoutMs = 60_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!done()) {
+		if (Date.now() > deadline) throw new Error(`timed out: ${what()}`);
+		await Bun.sleep(100);
+	}
+}
+
+const describeAttempt = (live: Live, opRef: string) => {
+	const runtime = live.db.work.workAttemptGet(opRef);
+	return JSON.stringify({
+		settledAt: runtime?.settledAt,
+		terminal: runtime?.terminal,
+		output: runtime?.output,
+		calls: live.model.calls,
+	});
+};
+
+for (const firstmate of [false, true]) {
+	const kind = firstmate ? "FirstMate round" : "ordinary lane";
+	for (const [name, helper, restart] of [
+		["a helper that finishes", "ok", false],
+		["a helper that fails", "fail", false],
+		["a gateway restart while waiting", "ok", true],
+	] as const)
+		liveTest(
+			`${kind}: ${name}`,
+			async () => {
+				const live = await liveLane(helper);
+				const opRef = await start(live, firstmate);
+				await until(
+					() => live.model.calls.includes("helper"),
+					() => describeAttempt(live, opRef),
+				);
+				// Longer than the observer's fallback poll: the attempt must still be open and clean.
+				await Bun.sleep(7_000);
+				expect(live.db.work.workAttemptGet(opRef)).toMatchObject({ settledAt: null, terminal: null });
+				if (restart) await live.restart();
+				live.model.release();
+				await until(
+					() => live.db.work.workAttemptGet(opRef)?.settledAt !== null,
+					() => describeAttempt(live, opRef),
+				);
+				const runtime = live.db.work.workAttemptGet(opRef)!;
+				expect(runtime.terminal?.reasonCode).toBe("end_turn");
+				expect(runtime.output).toMatchObject({ disposition: "available", excerpt: FINAL });
+			},
+			180_000,
+		);
+	liveTest(
+		`${kind}: a helper that never ends is stopped at the hard cap, not the idle limit, also after a restart`,
+		async () => {
+			const live = await liveLane("never");
+			const opRef = await start(live, firstmate);
+			await until(
+				() => live.model.calls.includes("helper"),
+				() => describeAttempt(live, opRef),
+			);
+			await live.restart();
+			await until(
+				() => live.db.work.workAttemptGet(opRef)?.settledAt !== null,
+				() => describeAttempt(live, opRef),
+				130_000,
+			);
+			const runtime = live.db.work.workAttemptGet(opRef)!;
+			expect(runtime.terminal).toMatchObject({ reasonCode: "prompt_deadline_exceeded" });
+			expect(Date.parse(runtime.settledAt!) - Date.parse(runtime.startedAt)).toBeGreaterThan(90_000);
+			expect(live.model.calls).not.toContain("parent-final");
+			expect(await live.port.runningJobs({ sessionId: runtime.sessionId, repo: runtime.cwd })).toEqual([]);
+			await until(
+				() => JSON.parse(live.db.work.laneJobJson(runtime.jobId)!).state !== "running",
+				() => describeAttempt(live, opRef),
+			);
+			if (firstmate) return;
+			// The stopped turn's helper must not hold the next attempt.
+			const next = await live.manager.start({ name: "a", text: "PARENT_TASK: go on.", cwd: live.repo, resume: true });
+			if (!next.started) throw new Error(`lane held: ${JSON.stringify(next)}`);
+			await until(
+				() => live.db.work.workAttemptGet(next.opRef)?.settledAt !== null,
+				() => describeAttempt(live, next.opRef),
+			);
+			expect(live.db.work.workAttemptGet(next.opRef)!.terminal?.reasonCode).toBe("end_turn");
+		},
+		240_000,
+	);
+}

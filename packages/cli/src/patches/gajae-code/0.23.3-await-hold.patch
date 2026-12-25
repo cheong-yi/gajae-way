@@ -1,0 +1,118 @@
+--- a/coding-agent/src/sdk/bus/index.ts
++++ b/coding-agent/src/sdk/bus/index.ts
+@@ -3110,6 +3110,7 @@
+ 			  }
+ 			| undefined,
+ 		resolveImages?: () => unknown,
++		holdAwaitedJobs?: boolean,
+ 	) => {
+ 		const trimmedClientRef = typeof clientRef === "string" ? clientRef.trim() : undefined;
+ 		if (clientRef !== undefined && (!trimmedClientRef || trimmedClientRef.length > PROMPT_CLIENT_REF_MAX_LENGTH))
+@@ -3292,6 +3293,7 @@
+ 					},
+ 					preflightSignal: preflightController.signal,
+ 					...(sdkRunToken ? { sdkRunToken } : {}),
++					...(holdAwaitedJobs ? { holdAwaitedJobs: true } : {}),
+ 				}),
+ 			);
+ 		} catch (error) {
+@@ -3342,7 +3344,7 @@
+ 		cancelPendingPreflights(): Promise<void>;
+ 		cancelPendingPreflightsForConnection(connectionId: string): Promise<void>;
+ 	} = {
+-		prompt: async (text, images, clientRef, stagedImages) => {
++		prompt: async (text, images, clientRef, stagedImages, holdAwaitedJobs) => {
+ 			if (stagedImages !== undefined && images !== undefined)
+ 				throw Object.assign(new Error("Direct and staged images cannot be mixed."), { code: "invalid_input" });
+ 			const requesterConnectionId = controlRequesterContext.getStore();
+@@ -3373,6 +3375,7 @@
+ 								reservation = imageUploads.redeem(requesterConnectionId, stagedImages);
+ 								return reservation.images;
+ 							},
++					holdAwaitedJobs,
+ 				);
+ 			} catch (error) {
+ 				if (correlation) releaseAcceptedImage(correlation);
+@@ -4701,6 +4704,9 @@
+ 			 * older host that does not thread it degrades to the event-derived set.
+ 			 */
+ 			pendingToolExecutions?: (handle: string) => readonly string[];
++			/** Last time the turn was held for awaited jobs; Infinity while it still is. */
++			awaitedHoldAt?: () => number;
++			cancelAwaitedJobs?: () => void;
+ 		};
+ 	} = {},
+ ): void {
+@@ -6350,6 +6356,8 @@
+ 						// Identity fencing: a discarded, evicted or re-accepted submission is
+ 						// never terminalized by a predecessor's timer.
+ 						if (!current || current.deadlineLease !== lease) return;
++						// A turn held for awaited jobs is not idle. Only the hard cap ends it.
++						recordAttributableProgress(lease, Math.min(Date.now(), terminalAbortSeams?.awaitedHoldAt?.() ?? 0));
+ 						// Progress delivered while this timer was pending renews the lease, so
+ 						// re-arm instead of terminalizing a demonstrably live prompt.
+ 						if (Date.now() < promptDeadlineAt(lease)) {
+@@ -6438,7 +6446,10 @@
+ 									},
+ 									{ fence: true },
+ 									{ diagnostic: { reason: promptDeadlineDiagnosticReason(boundary) } },
+-								),
++								).then(() => {
++									// A job that outlived its turn must not hold the next one.
++									if (current.terminal) terminalAbortSeams?.cancelAwaitedJobs?.();
++								}),
+ 							);
+ 						} finally {
+ 							// `finally` is safe here, and a bare clear before each `return` is
+--- a/coding-agent/src/sdk/session.ts
++++ b/coding-agent/src/sdk/session.ts
+@@ -4631,6 +4631,8 @@
+ 									if (!session) throw new Error("Terminal abort session is not initialized.");
+ 									return session.pendingToolExecutions(handle);
+ 								},
++								awaitedHoldAt: () => session?.awaitedHoldAt ?? 0,
++								cancelAwaitedJobs: () => session?.cancelAwaitedJobs(),
+ 								getImageAdmissionSession: () => {
+ 									if (!session) throw new Error("Image owner session is not initialized.");
+ 									return session;
+--- a/coding-agent/src/session/agent-session.ts
++++ b/coding-agent/src/session/agent-session.ts
+@@ -5055,6 +5055,8 @@
+ 		});
+ 	});
+ 	#activeHeldAwaitedTurn = false;
++	/** Last time a turn was held for awaited jobs; Infinity while it still is. */
++	awaitedHoldAt = 0;
+ 	#deferHeldAwaitedResults = false;
+ 	#awaitedResultPending = false;
+ 	#awaitedResultGeneration = 0;
+@@ -9263,6 +9265,13 @@
+ 		return this.#ownedAsyncJobManager;
+ 	}
+ 
++	/** Stops this session's awaited jobs. Their outcomes reach the next turn. */
++	cancelAwaitedJobs(): void {
++		const owner = this.#agentId ? { ownerId: this.#agentId } : undefined;
++		for (const job of this.#ownedAsyncJobManager?.getRunningJobs(owner) ?? [])
++			if (this.#awaitedJobs.hasJobId(job.id)) this.#ownedAsyncJobManager?.cancel(job.id, owner);
++	}
++
+ 	/** One admission policy shared by reminder owners, timers and result delivery. */
+ 	get isAwaitingJobs(): boolean {
+ 		return this.#awaitedJobs.holding || this.#awaitedResultPending;
+@@ -9353,6 +9362,7 @@
+ 		const unsubscribe = this.#ownedAsyncJobManager?.onChange(wake);
+ 		signal.addEventListener("abort", wake, { once: true });
+ 		this.emitNotice("info", "Waiting for awaited jobs.", "awaited-jobs-wait");
++		this.awaitedHoldAt = Number.POSITIVE_INFINITY;
+ 		try {
+ 			while (!signal.aborted && this.#awaitedJobs.holding && !this.#awaitedJobs.ready) {
+ 				// The loop already polled steering. Promote accepted user input through
+@@ -9393,6 +9403,7 @@
+ 		} finally {
+ 			unsubscribe?.();
+ 			signal.removeEventListener("abort", wake);
++			this.awaitedHoldAt = Date.now();
+ 			this.emitNotice("info", "Awaited job wait released.", "awaited-jobs-resume");
+ 		}
+ 	}

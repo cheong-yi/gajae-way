@@ -17,6 +17,7 @@ import {
 import { basename, dirname, join, sep } from "node:path";
 import { homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
+import awaitHoldPatch0233 from "./patches/gajae-code/0.23.3-await-hold.patch" with { type: "text" };
 import laneSwitchPatch0233 from "./patches/gajae-code/0.23.3-lane-switch.patch" with { type: "text" };
 import noSoulPatch0233 from "./patches/gajae-code/0.23.3-no-soul.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
@@ -40,10 +41,13 @@ interface InstallPatch {
 	readonly text: string;
 }
 
-// Applied in this order. The no-soul patch deletes GJC's built-in <soul> block
-// from the top-level system prompt.
+// Applied in this order, which is the file name order `scripts/swap.sh` and the
+// verify-firstmate doctor hash. The await-hold patch passes `holdAwaitedJobs` on to
+// the session. The no-soul patch deletes GJC's built-in <soul> block from the
+// top-level system prompt.
 const INSTALL_PATCHES: Readonly<Record<string, readonly InstallPatch[]>> = {
 	"0.23.3": [
+		{ name: "await-hold", text: awaitHoldPatch0233 },
 		{ name: "lane-switch", text: laneSwitchPatch0233 },
 		{ name: "no-soul", text: noSoulPatch0233 },
 	],
