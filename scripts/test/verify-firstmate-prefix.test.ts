@@ -192,3 +192,35 @@ for (const [wrong, bare, rollback] of [
 		expect(exitCode).toBe(1);
 	});
 }
+
+test("run-drive saves a drive's output and exit code once per name, without the caller's gateway environment", () => {
+	const s = scratch();
+	// Runs the unit's command in place, with only the environment the wrapper passes on.
+	file(
+		join(s.root, "fakes", "systemd-run"),
+		`#!/bin/bash
+vars=(GJC_FROM_MANAGER=leak)
+while [[ $1 == --* ]]; do [[ $1 == --setenv=* ]] && vars+=("\${1#--setenv=}"); shift; done
+exec env -i "\${vars[@]}" "$@"
+`,
+		0o755,
+	);
+	const script = 'echo "arg=$1"; echo err >&2; env | grep -c "^GJC_"; exit 7';
+	const drive = [s.root, "drive", "bash", "-c", script, "_", "a  $HOME"];
+	expect(s.run("run-drive.sh", drive).exitCode).toBe(0);
+	const saved = () => ["drive.log", "drive.log.exit"].map((name) => readFileSync(join(s.root, name), "utf8"));
+	expect(saved()).toEqual(["arg=a  $HOME\nerr\n0\n", "7\n"]);
+	expect(s.run("run-drive.sh", [s.root, "drive", "true"]).exitCode).toBe(2);
+	expect(saved()).toEqual(["arg=a  $HOME\nerr\n0\n", "7\n"]);
+	// A drive that is still running has a log and no exit code. Its name is taken too.
+	file(join(s.root, "running.log"), "partial\n");
+	expect(s.run("run-drive.sh", [s.root, "running", "true"]).exitCode).toBe(2);
+	expect(readFileSync(join(s.root, "running.log"), "utf8")).toBe("partial\n");
+});
+
+test("run-drive leaves the name free when systemd does not start the drive", () => {
+	const s = scratch();
+	file(join(s.root, "fakes", "systemd-run"), "#!/bin/sh\nexit 1\n", 0o755);
+	expect(s.run("run-drive.sh", [s.root, "drive", "true"]).exitCode).toBe(1);
+	expect(existsSync(join(s.root, "drive.log"))).toBe(false);
+});
