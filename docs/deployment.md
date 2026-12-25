@@ -91,6 +91,15 @@ A source checkout upgrades through `git`, `bun run build`, and `gajaeway service
 
 Installing GJC 0.23.3 also requires GNU `patch`. The installer applies `0.23.3-await-hold.patch`, `0.23.3-lane-switch.patch` and `0.23.3-no-soul.patch` from `packages/cli/src/patches/gajae-code/`, in that order, to the staged npm tree before version verification, without changing the version string. The await-hold patch keeps a turn open while the helpers it awaits still run. The no-soul patch deletes GJC's built-in `<soul>` section from `coding-agent/src/prompts/system/system-prompt.md`, guard included. It refuses an existing prefix for that version without the current patch receipt rather than modifying the prefix in place. Such an installation requires a fresh private prefix.
 
+`packages/gateway/test/work-lane-await-live.e2e.test.ts` proves the await-hold patch on a real broker with a scripted model. It is skipped without `GAJAEWAY_E2E_GJC`. Give it a patched gjc copy and a `TMPDIR` with mode 0700. With another mode the lane policy refuses to load and every session create times out.
+
+```sh
+T=$(mktemp -d)   # mktemp creates it with mode 0700
+env -u GAJAEWAY_SESSION_TOKEN -u GJC_SESSION_CWD TMPDIR="$T" GAJAEWAY_HOME="$T/home" GAJAEWAY_E2E_GJC=/path/to/patched/gjc/bin/gjc \
+  bun test packages/gateway/test/work-lane-await-live.e2e.test.ts
+rm -rf -- "$T"
+```
+
 Because of these patches, the installed copy is never the plain official build. The installer and `scripts/swap.sh` write `.gajaeway-install.json` into the folder with its name, the official version, the patch names and digest, and whether it is a repaired copy. `gajaeway status` prints these facts as one line in `gjcCopy`. When that line differs from the last one sent, the gateway sends it once to `ownerTarget`. It checks at boot and when the broker restarts. A restart with the same copy sends nothing. A folder without its own valid record is reported as unknown. The record states what was installed, so it does not show files edited by hand later.
 
 An installed copy has one of two folder names: `gjc/X.Y.Z`, or `gjc/X.Y.Z+<8 hex>` for a repaired copy. A firewall that matches command lines must accept both. It must also accept two command forms: `bun <folder>/node_modules/@gajae-code/coding-agent/bin/gjc.js ...` (or `<folder>/bin/gjc`, where the folder may be `gjc/current`), and the session host, `<bun> --no-env-file --config=<folder>/node_modules/@gajae-code/coding-agent/src/sdk/broker/internal-source.bunfig.toml <folder>/node_modules/@gajae-code/coding-agent/src/cli.ts sdk session-host-internal`. Session hosts make the model calls. If the rule misses the repaired name, the gateway stays ready while every new session fails.

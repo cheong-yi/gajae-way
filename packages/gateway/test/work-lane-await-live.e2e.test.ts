@@ -13,8 +13,9 @@ import { type FirstmateAssignment, Store } from "../src/store";
 
 /**
  * Lanes that launch a helper with `await: true`, on a real gjc broker and session host with a
- * scripted model on 127.0.0.1. Point GAJAEWAY_E2E_GJC at the gjc executable to test and run with a
- * private HOME (see `docs/deployment.md`); nothing outside the temporary root is used.
+ * scripted model on 127.0.0.1. Point GAJAEWAY_E2E_GJC at the gjc executable to test. TMPDIR must be
+ * a folder of yours with mode 0700, or every session create times out. `docs/deployment.md` has the
+ * command.
  */
 const executable = process.env.GAJAEWAY_E2E_GJC;
 const liveTest = executable ? test : test.skip;
@@ -139,7 +140,15 @@ async function liveLane(helper: Helper) {
 		// The shortest limits gjc accepts. The hard cap must outlast the idle limit to be told apart from it.
 		"modelRoles:\n  default: fake/fake\nsdk:\n  promptDeadlineMs: 60000\n  promptMaxRuntimeMs: 100000\n",
 	);
-	const env: Record<string, string | undefined> = { ...process.env, FAKE_KEY: "x", GJC_CODING_AGENT_DIR: agentDir };
+	// Nothing else is inherited: a lane's shell carries the GJC_* paths of the live broker.
+	const env = {
+		PATH: process.env.PATH,
+		HOME: home,
+		TMPDIR: tmpdir(),
+		LANG: "C.UTF-8",
+		FAKE_KEY: "x",
+		GJC_CODING_AGENT_DIR: agentDir,
+	};
 	const daemon = Bun.spawn([executable!, "sdk", "broker", "run", "--agent-dir", agentDir], {
 		cwd: repo,
 		env,
@@ -151,10 +160,19 @@ async function liveLane(helper: Helper) {
 		daemon.kill("SIGTERM");
 		await daemon.exited;
 		// Session hosts outlive their broker. The scratch agent folder in their environment marks this test's own.
-		for (const pid of (await readdir("/proc")).filter((name) => /^\d+$/.test(name))) {
-			const environ = await readFile(`/proc/${pid}/environ`, "utf8").catch(() => "");
-			if (Number(pid) !== process.pid && environ.split("\0").includes(`GJC_CODING_AGENT_DIR=${agentDir}`))
-				process.kill(Number(pid), "SIGKILL");
+		for (let round = 0; ; round++) {
+			let left = 0;
+			for (const pid of (await readdir("/proc")).filter((name) => /^\d+$/.test(name))) {
+				const environ = await readFile(`/proc/${pid}/environ`, "utf8").catch(() => "");
+				if (Number(pid) === process.pid || !environ.split("\0").includes(`GJC_CODING_AGENT_DIR=${agentDir}`)) continue;
+				left++;
+				try {
+					process.kill(Number(pid), "SIGKILL");
+				} catch {} // It exited after the read.
+			}
+			if (left === 0) return;
+			if (round === 100) throw new Error(`${left} gjc processes of ${agentDir} survived SIGKILL`);
+			await Bun.sleep(50);
 		}
 	});
 	const broker = new GlobalGjcClient({ executable: executable!, agentDir, cwd: repo, log: () => {} });
