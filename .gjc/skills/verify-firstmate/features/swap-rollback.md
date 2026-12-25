@@ -20,7 +20,7 @@ Preconditions:
 
 - `doctor-test-home.sh` exits 0 before the run, and `scripts/gw.sh status` reports `readiness.ready: true`.
 - No lane is running. `swap.sh` refuses `lanes-running` and the check exits 2 as a setup refusal.
-- The test home has `bin/gajaeway`, `bin/gajaeway-gateway.new`, `bin/gajaeway-discord`, `bin/gajaeway-admin`, `bin/package.json`, and a `gjc/<pin>` directory with the matching lane-switch receipt.
+- The test home has `bin/gajaeway`, `bin/gajaeway-gateway.new`, `bin/gajaeway-discord`, `bin/gajaeway-admin`, `bin/package.json`, and a `gjc/current` link to a directory in the test home's `gjc/` with the matching lane-switch receipt. That directory is `gjc/<pin>`, or `gjc/<pin>+<id>` after a same-version repair.
 - Run from a checkout whose `scripts/swap.sh` is the swap under test. The check does not build or install anything by hand; `scripts/swap.sh` is the only installer.
 
 Steps:
@@ -28,8 +28,8 @@ Steps:
 - Run the check:
   `.gjc/skills/verify-firstmate/scripts/swap-rollback-check.sh [--run RUN] [--out DIR]`
   Exit 0 is the pass. Exit 2 is a guard or setup refusal. Evidence is under `/home/cheongnet/gajaeway/verify-scratch/<run>/`.
-- The script runs `test-home-guard.sh` and `doctor-test-home.sh`, then records manifests of the swapped `bin` files (`sha256` and mode) and of the live `gjc/<pin>` tree, the `gjc/current` target, and `status` before the swap.
-- It creates a new `staging.XXXXXX` directory under the output directory and builds a scratch release there from the installed files with `gajaeway-gateway` replaced by a script that prints a marker and exits 1. It stages a hardlinked copy of the live `gjc/<pin>` with a `.vfm-stage-marker` file.
+- The script runs `test-home-guard.sh` and `doctor-test-home.sh`, then records manifests of the swapped `bin` files (`sha256` and mode) of the directory that `gjc/current` resolves to and of `gjc/<pin>` (or its absence), the `gjc/current` target, and `status` before the swap.
+- It creates a new `staging.XXXXXX` directory under the output directory and builds a scratch release there from the installed files with `gajaeway-gateway` replaced by a script that prints a marker and exits 1. It stages a hardlinked copy of the directory that `gjc/current` resolves to, with a `.vfm-stage-marker` file.
 - It runs `scripts/swap.sh --release <staging>/release --gjc <staging>/gjc-stage --test --wait 30`. The swap installs, starts the units, fails its health gate and rolls back.
 - The script asserts the exit code and `RESULT ROLLED_BACK`, the swap log's health failure, `restore_ok`, `restore_post_check schema=<before> fork=<before>`, and the `gjc prefix` replacement line. It compares the `bin` and `gjc` manifests against before, checks the marker is gone from the live prefix and present under `backups/swap-<stamp>/gjc/failed-<pin>-<stamp>`, checks `gjc/current`, the unit states, gateway readiness, schemaVersion and forkSchemaVersion, `PRAGMA integrity_check` on the live database and the swap backup, and the doctor after rollback.
 - The swap leaves its own `backups/swap-<stamp>/` directory and `backups/swap-<stamp>.db` under the test home. The script removes only its own staging directory on exit and keeps evidence files in the output directory.
