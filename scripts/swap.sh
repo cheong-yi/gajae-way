@@ -29,7 +29,8 @@
 #   --bin DIR      installed binaries (production /home/cheongnet/gajaeway/bin)
 #   --state DIR    GAJAEWAY_HOME with gateway.db, gateway.sock and gjc/
 #                  (production /home/cheongnet/gajaeway/state)
-#   --gjc DIR      staged patched gjc prefix for the release pin; the live one
+#   --gjc DIR      patched gjc prefix for the release pin; it is copied, never
+#                  moved, and needs its size free beside --bin; the live one
 #                  moves to backups/swap-<stamp>/gjc/<pin>
 #   --test         Promy's co-located home, gajaeway-test-broker and
 #                  gajaeway-test-gateway, gateway installed as gajaeway-gateway.new;
@@ -52,7 +53,7 @@ overlaps() {
 	[[ $a == "$b" || $a == "$b"/* || $b == "$a"/* ]]
 }
 unset BIN STATE
-RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GJC_INSTALLING=0 RESTORE_OWED=0 MISSING=
+RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GJC_INSTALLING=0 RESTORE_OWED=0 MISSING=()
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
@@ -269,9 +270,12 @@ check_lanes() {
 # Lists only work that may still be in the failed state: a binary-only swap
 # never mentions the gjc pin or the current link.
 manual() {
+	local path
 	log "manual: stop ${UNITS[*]}"
-	[[ -z $MISSING ]] || log "manual: $MISSING is missing; find that old copy before the next steps"
-	if [[ -z $(ls -A -- "$B/bin") ]]; then
+	for path in ${MISSING[@]+"${MISSING[@]}"}; do
+		log "manual: $path is missing; find that old copy before the next steps and put it there"
+	done
+	if [[ -z ${MISSING[*]-} && -z $(ls -A -- "$B/bin") ]]; then
 		:
 	elif ((INSTALLING)); then
 		log "manual: move each file in $B/bin back to $BIN"
@@ -279,7 +283,7 @@ manual() {
 		log "manual: move each file in $B/bin that is missing from $BIN back there"
 	fi
 	if [[ -n $GJC ]]; then
-		if [[ -e $B/gjc/$PIN ]] && { ((GJC_INSTALLING)) || [[ ! -e $STATE/gjc/$PIN ]]; }; then
+		if ((HAD_GJC)) && { ((GJC_INSTALLING)) || [[ ! -e $STATE/gjc/$PIN ]]; }; then
 			log "manual: move $STATE/gjc/$PIN aside and move $B/gjc/$PIN back"
 		elif ((!HAD_GJC)) && [[ -e $STATE/gjc/$PIN ]]; then
 			log "manual: move $STATE/gjc/$PIN aside (none existed before the swap)"
@@ -290,7 +294,7 @@ manual() {
 			log "manual: point $STATE/gjc/current at $CURRENT"
 		fi
 	fi
-	if ((BROKER_SNAP)) && [[ -d $BS/provision ]]; then
+	if ((BROKER_SNAP)); then
 		log "manual: in $BROKER_AGENT replace each of [$BROKER_HAD ] still in $BS/agent with that copy; remove any other of [ ${BROKER_ENTRIES[*]} ]"
 		log "manual: replace $STATE/broker/provision with $BS/provision"
 	fi
@@ -319,8 +323,9 @@ rollback() {
 		else
 			((INSTALLING)) || [[ ! -e $BIN/${path#bin/} ]] || continue
 		fi
-		[[ -e $B/$path ]] || { MISSING=$B/$path; rollback_failed "missing-backup $MISSING"; }
+		[[ -e $B/$path ]] || MISSING+=("$B/$path")
 	done
+	[[ -z ${MISSING[*]-} ]] || rollback_failed "missing-backup ${MISSING[*]}"
 	for entry in "${DESTS[@]}"; do
 		if ((INSTALLING)) || [[ ! -e $BIN/$entry ]]; then
 			mv -f "$B/bin/$entry" "$BIN/$entry" || rollback_failed "restore-bin $entry"
@@ -333,6 +338,7 @@ rollback() {
 		fi
 		if ((HAD_GJC)) && [[ ! -e $STATE/gjc/$PIN ]]; then
 			mv "$B/gjc/$PIN" "$STATE/gjc/$PIN" || rollback_failed "restore-gjc $PIN"
+			GJC_INSTALLING=0
 		fi
 		if [[ $CURRENT == "-" ]]; then
 			[[ -L $STATE/gjc/current ]] && { rm -f "$STATE/gjc/current" || rollback_failed remove-current; }
@@ -345,6 +351,7 @@ rollback() {
 	# provision dir and agent store go back with the binaries.
 	if ((BROKER_SNAP)); then
 		restore_broker || rollback_failed restore-broker
+		BROKER_SNAP=0
 		log "broker provision dir and agent entries restored from $BS"
 	fi
 	rm -rf -- "$BS"
@@ -413,19 +420,24 @@ if [[ -n $GJC ]]; then
 	[[ $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || refuse "release-pin-invalid $PIN"
 	GJC=$(realpath -m -- "$GJC")
 	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
-	# The swap moves this folder away, so it may not be one that a gateway home runs.
-	[[ ! -e ${GJC%/*/*}/gateway.db ]] || refuse "gjc-installed-prefix $GJC"
+	# The source may be a folder that some gateway runs: only this copy moves.
+	cp -a -- "$GJC" "$STAGE/gjc" || refuse "gjc-copy $GJC"
+	GJC=$STAGE/gjc
+	path=$(find "$GJC" -type l -lname '/*' -print -quit) || refuse "gjc-copy $GJC"
+	[[ -z $path ]] || refuse "gjc-absolute-link ${path#"$GJC/"} would run files outside the copy"
 	verify_gjc_stage
 	# Only the shapes this swap knows how to move: a directory or nothing at the
 	# pin, and a symlink with a recordable target (or nothing) at current.
 	[[ -d $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN || ! -e $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN ]] ||
 		refuse "gjc-not-directory $STATE/gjc/$PIN"
+	# Across filesystems mv copies and then deletes, so a cut would leave half prefixes.
 	if [[ -d $STATE/gjc/$PIN ]]; then
 		HAD_GJC=1
-		# Across filesystems mv copies and then deletes, so a cut would leave two half prefixes.
-		[[ $(stat -c %d "$STATE/gjc/$PIN") == "$(stat -c %d "$STATE/backups" 2>/dev/null || stat -c %d "$STATE")" ]] ||
+		[[ $(stat -c %d "$STATE/gjc/$PIN") == "$(stat -Lc %d "$STATE/backups" 2>/dev/null || stat -c %d "$STATE")" ]] ||
 			refuse "gjc-other-filesystem $STATE/gjc/$PIN is not on the filesystem of $STATE/backups"
 	fi
+	[[ $(stat -Lc %d "$BIN") == "$(stat -Lc %d "$STATE/gjc" 2>/dev/null || stat -c %d "$STATE")" ]] ||
+		refuse "gjc-other-filesystem $BIN is not on the filesystem of $STATE/gjc"
 	if [[ -L $STATE/gjc/current ]]; then
 		# Capture the exact target (a trailing x keeps trailing newlines) and allow
 		# only plain names, so it never reads as absence ("-").

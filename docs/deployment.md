@@ -83,7 +83,7 @@ gajaeway update --no-restart            # replace binaries; restart later with o
 gajaeway update --bin-dir /opt/gajaeway # when driving the update from elsewhere
 ```
 
-The updater stages the platform release, backs up replaced binaries, reads the staged gateway package's GJC pin, installs and verifies that exact version in the private prefix, then installs service definitions. When a broker manifest exists and restart is enabled, it enables the broker unit on Linux and queues the restart supervisor. The supervisor restarts the broker, gateway, and connected services in order. `--force` reinstalls the current release and its pinned GJC version. An installed GJC directory is never replaced in place. When `gjc/<version>` does not verify against this release, a second copy is installed as `gjc/<version>+<id>`, and the restart moves only the `gjc/current` link. If the broker's start command fails, the link goes back to the old copy. `GAJAEWAY_UPDATE_REPO=owner/name` redirects release checks to a fork.
+The updater stages the platform release, backs up replaced binaries, reads the staged gateway package's GJC pin, installs and verifies that exact version in the private prefix, then installs service definitions. When a broker manifest exists and restart is enabled, it enables the broker unit on Linux and queues the restart supervisor. The supervisor restarts the broker, gateway, and connected services in order. `--force` reinstalls the current release and its pinned GJC version. An installed GJC directory is never replaced in place. When `gjc/<version>` does not verify against this release, a second copy is installed as `gjc/<version>+<id>`, and the restart moves only the `gjc/current` link. If the broker's start command fails, the link goes back to the old copy. Moving the link deletes nothing. An install removes older copies, but none while a running broker or gateway started before the last move of the link, and none that a running process was started from. `GAJAEWAY_UPDATE_REPO=owner/name` redirects release checks to a fork.
 
 With `--no-restart`, stale service definitions for missing binaries are left alone so a healthy running process is not stopped during the staged update. The later `gajaeway ops restart-stack` stops and removes those stale services before restarting the installed stack.
 
@@ -622,14 +622,14 @@ An update-triggered restart stops the broker, runs journaled `broker-agent provi
 scripts/swap.sh --release dist --gjc STAGED-PREFIX
 ```
 
-`--bin` is the directory the units execute from, production `/home/cheongnet/gajaeway/bin`. `--state` is the `GAJAEWAY_HOME` that holds `gateway.db`, `gateway.sock` and `gjc/`, production `/home/cheongnet/gajaeway/state`. `--test` uses Promy's co-located home. It is refused when that home, its `bin`, `gjc`, `backups` or `broker` folder, or its database is a link. Without `--test`, that home and its `bin` are refused, also through a link. A `--gjc` prefix that lies in the `gjc/` folder of a gateway home is refused, because the swap would move it away. Every CLI call passes that state's `GAJAEWAY_SOCKET`, so an inherited socket cannot point the swap at another gateway. `--release` must carry `gajaeway`, `gajaeway-gateway`, `gajaeway-discord`, `gajaeway-admin` and `package.json`, and each destination must already be a regular file in `--bin`. With `--gjc`, `gjc/<pin>` must be a directory or absent and `gjc/current` must be a symlink to a plain name, or absent. An existing `gjc/<pin>` must be on the filesystem of `backups/`, so that its move is one rename. Anything else is refused before the backup and before a unit stops. A production swap is also refused with `build-not-tested-on-promy` unless its `gajaeway` and `gajaeway-gateway` are byte-identical to the ones the test home runs. `--gjc` installs a staged patched gajae-code prefix for the release pin; without it the live prefix is untouched. The staged prefix's `bin/gjc --version` must report the release pin and `.lane-switch-patch.sha256` must match the repository lane-switch patch, no-soul patch and policy module, or the swap refuses before the backup. `--wait` sets the readiness wait.
+`--bin` is the directory the units execute from, production `/home/cheongnet/gajaeway/bin`. `--state` is the `GAJAEWAY_HOME` that holds `gateway.db`, `gateway.sock` and `gjc/`, production `/home/cheongnet/gajaeway/state`. `--test` uses Promy's co-located home. It is refused when that home, its `bin`, `gjc`, `backups` or `broker` folder, or its database is a link. Without `--test`, that home and its `bin` are refused, also through a link. The swap copies the `--gjc` prefix and never moves or changes it, so it may be one that a gateway runs. A prefix with an absolute link is refused, because its copy would run files outside itself. Every CLI call passes that state's `GAJAEWAY_SOCKET`, so an inherited socket cannot point the swap at another gateway. `--release` must carry `gajaeway`, `gajaeway-gateway`, `gajaeway-discord`, `gajaeway-admin` and `package.json`, and each destination must already be a regular file in `--bin`. With `--gjc`, `gjc/<pin>` must be a directory or absent and `gjc/current` must be a symlink to a plain name, or absent. An existing `gjc/<pin>` must be on the filesystem of `backups/`, and `--bin` on the filesystem of `gjc/`, so that each move is one rename. The filesystem needs free space for the copy. Anything else is refused before the backup and before a unit stops. A production swap is also refused with `build-not-tested-on-promy` unless its `gajaeway` and `gajaeway-gateway` are byte-identical to the ones the test home runs. `--gjc` installs a staged patched gajae-code prefix for the release pin; without it the live prefix is untouched. The staged prefix's `bin/gjc --version` must report the release pin and `.lane-switch-patch.sha256` must match the repository lane-switch patch, no-soul patch and policy module, or the swap refuses before the backup. `--wait` sets the readiness wait.
 
 Upgrades run only while no lane is running. A job in `running` that carries a stored session id refuses the swap before anything changes. That check reads the stored id, not broker liveness. A lane parked for its operator, stalled, waiting for checks, or left by a dead session does not block it; its state is durable and the backup is taken after it was recorded.
 
 The order is:
 
-1. Take the `flock` on `--bin/.swap.lock`, so a concurrent swap is refused. Remove leftovers of an interrupted swap. Copy the release into a per-run `.swap-staging-*` directory under `--bin`. The directory is removed on exit. All later checks read that copy, and the install moves it into place, so a release rebuilt meanwhile changes nothing.
-2. Check the staged prefix, the build that the test home runs, the lanes and the broker manifest.
+1. Take the `flock` on `--bin/.swap.lock`, so a concurrent swap is refused. Remove leftovers of an interrupted swap. Copy the release and the `--gjc` prefix into a per-run `.swap-staging-*` directory under `--bin`. The directory is removed on exit. All later checks read that copy, and the install moves it into place, so a release rebuilt meanwhile changes nothing.
+2. Check the copied prefix, the build that the test home runs, the lanes and the broker manifest.
 3. Run `gajaeway ops backup backups/swap-<stamp>.db` on the running gateway, then check the lanes again.
 4. Stop the units and prove that they stopped.
 5. Move the replaced binaries and the previous prefix into `backups/swap-<stamp>/`, then install.
@@ -645,32 +645,52 @@ A rollback that restores the database loses what was written after the backup. T
 
 ### Release step: the PR watch script
 
-`scripts/swap.sh` does not install `scripts/pr-watch.py`. The PR-watch monitors run their own copy, at the path that their `trigger.command[0]` names. That copy and the gateway must come from the same release. The script reports a merged or closed pull request with exit code 79, and only a gateway that knows the code disables the monitor on it. With an old script the monitor of a finished pull request stays enabled. With an old gateway a new script sends its final line again on every run.
+`scripts/swap.sh` does not install `scripts/pr-watch.py`. The PR-watch monitors run their own copy, at the path that their `trigger.command[0]` names. That copy and the gateway must come from the same release. The script reports a merged or closed pull request with exit code 79, and only a gateway that knows the code disables the monitor on it. With an old script the monitor of a finished pull request stays enabled. A gateway of this fork from before exit code 78 takes a run with that code for a failed one. It reports one failure line and drops the real line, so changes on the pull request go unreported. It does know 79. The script and its state file can go back to the earlier release and forward again.
 
 Run this in the release checkout right after `RESULT OK`, with the `STATE` and `BIN` of that swap and its `backups/swap-<stamp>` directory. It asks the gateway for the paths, keeps each old copy in the swap's backup, and replaces each file with one rename. Do not run it after `RESULT ROLLED_BACK`.
 
 ```sh
 STATE=/home/cheongnet/gajaeway/state BIN=/home/cheongnet/gajaeway/bin
 B=$STATE/backups/swap-<stamp>
-"$BIN/gajaeway" --socket "$STATE/gateway.sock" monitors list --json |
-  jq -r '.monitors[].trigger | select(.kind == "script") | .command[0] | select(endswith("/pr-watch.py"))' |
-  sort -u | xargs -r -d '\n' realpath -e -- | sort -u >"$B/pr-watch-paths"
-cat "$B/pr-watch-paths"
-while IFS= read -r path; do
-  [ -e "$B/pr-watch$path" ] || { mkdir -p "$B/pr-watch${path%/*}" && cp -p -- "$path" "$B/pr-watch$path"; } || break
-  install -m 0755 scripts/pr-watch.py "$path.new" && mv -T -- "$path.new" "$path" && cmp scripts/pr-watch.py "$path" || break
-done <"$B/pr-watch-paths"
+(
+  set -euo pipefail
+  "$BIN/gajaeway" --socket "$STATE/gateway.sock" monitors list --json |
+    jq -r '.monitors[].trigger | select(.kind == "script") | .command[0] | select(endswith("/pr-watch.py"))' |
+    sort -u | xargs -r -d '\n' realpath -e -- >"$B/pr-watch-paths.new"
+  while IFS= read -r path; do
+    [ ! -e "$B/pr-watch$path" ] || continue
+    mkdir -p "$B/pr-watch${path%/*}"
+    cp -p -- "$path" "$B/pr-watch$path.new"
+    mv -T -- "$B/pr-watch$path.new" "$B/pr-watch$path"
+  done <"$B/pr-watch-paths.new"
+  mv -- "$B/pr-watch-paths.new" "$B/pr-watch-paths"
+  while IFS= read -r path; do
+    install -m 0755 scripts/pr-watch.py "$path.new"
+    mv -T -- "$path.new" "$path"
+    cmp scripts/pr-watch.py "$path"
+    echo "installed $path"
+  done <"$B/pr-watch-paths"
+  echo "pr-watch.py: done"
+)
 ```
 
-An empty list with no error means that no monitor runs the script, so there is nothing to install. A monitor added later must name the installed copy.
+The block stops at the first failed step with that step's error and a nonzero exit. Only `pr-watch.py: done` means that every copy is in place. After a fix, run the whole block again: it keeps the old copies that it already saved. All old copies are saved before the first one is replaced, so the rollback also works after a partial install. `done` with no `installed` line means that no monitor runs the script. A monitor added later must name the installed copy.
 
 Rollback step: a swap that ends in `RESULT ROLLED_BACK` never reached this step. If you go back to the previous release after it, put the old copies back first, with the same `B`, and then swap the gateway back:
 
 ```sh
-while IFS= read -r path; do
-  cp -p -- "$B/pr-watch$path" "$path.new" && mv -T -- "$path.new" "$path" && cmp "$B/pr-watch$path" "$path" || break
-done <"$B/pr-watch-paths"
+(
+  set -euo pipefail
+  while IFS= read -r path; do
+    cp -p -- "$B/pr-watch$path" "$path.new"
+    mv -T -- "$path.new" "$path"
+    cmp "$B/pr-watch$path" "$path"
+  done <"$B/pr-watch-paths"
+  echo "pr-watch.py: old copies restored"
+)
 ```
+
+This block stops the same way. Do not swap the gateway back before it prints its last line.
 
 ## Speech gate
 

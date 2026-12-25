@@ -1,5 +1,14 @@
 import { expect, test } from "bun:test";
-import { appendFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -273,6 +282,54 @@ test("a state file with printed check names stays quiet once, then tells the che
 	}
 });
 
+test("a rollback to the earlier script and forward again reports what fails after it, each time", async () => {
+	const w = setup("OPEN");
+	const path = join(w.dir, "state.json");
+	const read = () => JSON.parse(readFileSync(path, "utf8"));
+	/** What the earlier script saves: its own fields, and every field it does not know as it was. */
+	const earlier = (fields: object) => writeFileSync(path, JSON.stringify({ ...read(), head: "abc123", ...fields }));
+	try {
+		w.checks([run("build", "FAILURE")]);
+		expect(w.tick()).toStartWith("Watching PR");
+		for (let round = 0; round < 2; round++) {
+			// The check passed while the earlier script ran, and fails again on the same head.
+			earlier({ failed: [] });
+			expect(w.tick()).toContain("changed. Head abc123.");
+			expect(w.tick()).toBe("");
+			// It still fails, and the earlier script has reported it: nothing to say, not even an old line.
+			earlier({ failed: ["build"] });
+			expect(w.tick(0)).toBe("");
+			expect(read()).not.toHaveProperty("failed");
+			// The time that keeps two lines apart counts seconds.
+			await Bun.sleep(1_100);
+		}
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a GitHub error on the first run after a rollback is repeated until GitHub answers", () => {
+	const w = setup("OPEN");
+	const path = join(w.dir, "state.json");
+	try {
+		w.tick();
+		writeFileSync(
+			path,
+			JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), failed: [], error_line: "An old error." }),
+		);
+		writeFileSync(join(w.dir, "reviews.jsonl"), "not json");
+		const line = w.tick();
+		expect(line).toContain("cannot read GitHub: github_invalid.");
+		// The gateway may have missed it, so the run after prints the same line.
+		expect(w.tick(78)).toBe(line);
+		writeFileSync(join(w.dir, "reviews.jsonl"), "");
+		w.checks([run("build", "FAILURE")]);
+		expect(w.tick()).toContain("Failed checks: 1 (build).");
+	} finally {
+		w.cleanup();
+	}
+});
+
 test("reviews and review comments beyond the first API page are read", () => {
 	const w = setup("OPEN");
 	try {
@@ -375,5 +432,106 @@ test("the removed age flag is refused", () => {
 		expect(result.exitCode).not.toBe(0);
 	} finally {
 		w.cleanup();
+	}
+});
+
+/** The release step of docs/deployment.md, run as written against a scratch home. */
+function releaseStep() {
+	const dir = mkdtempSync(join(tmpdir(), "pr-watch-step-"));
+	const repo = join(import.meta.dir, "..", "..");
+	const section = readFileSync(join(repo, "docs", "deployment.md"), "utf8").split("### Release step: the PR watch")[1];
+	const [install, rollback] = [...(section ?? "").matchAll(/```sh\n([\s\S]*?)```/g)].map((match) => match[1] ?? "");
+	const home = join(dir, "state");
+	const kept = join(home, "backups", "swap-1");
+	mkdirSync(kept, { recursive: true });
+	mkdirSync(join(dir, "bin"));
+	const copies = ["a", "b c", "d"].map((name) => join(dir, name, "pr-watch.py"));
+	for (const copy of copies) {
+		mkdirSync(join(copy, ".."));
+		writeFileSync(copy, `old ${copy}\n`);
+	}
+	const list = (paths: string[], exitCode = 0) => {
+		const monitors = paths.map((path) => ({ trigger: { kind: "script", command: [path, "--pr", "7"] } }));
+		writeFileSync(
+			join(dir, "bin", "gajaeway"),
+			`#!/bin/sh\ncat <<'EOF'\n${JSON.stringify({ monitors })}\nEOF\nexit ${exitCode}\n`,
+			{ mode: 0o755 },
+		);
+	};
+	list([...copies, "/srv/other.py"]);
+	const run = (block: string | undefined, shell: string[] = []) => {
+		const lines = (block ?? "")
+			.replaceAll("/home/cheongnet/gajaeway/state", home)
+			.replaceAll("/home/cheongnet/gajaeway/bin", join(dir, "bin"))
+			.replaceAll("swap-<stamp>", "swap-1");
+		expect(lines).not.toContain("/home/cheongnet");
+		return Bun.spawnSync(["bash", "-c", [...shell, lines].join("\n")], { cwd: repo, stdout: "pipe", stderr: "pipe" });
+	};
+	return {
+		copies,
+		kept,
+		list,
+		install: () => run(install),
+		rollback: () => run(rollback, [`B='${kept}'`]),
+		read: () => copies.map((copy) => readFileSync(copy, "utf8")),
+		cleanup: () => rmSync(dir, { recursive: true, force: true }),
+	};
+}
+
+test("the documented release step installs every copy, keeps the first backup, and rolls back", () => {
+	const w = releaseStep();
+	try {
+		const before = w.read();
+		const released = readFileSync(WATCH, "utf8");
+		for (let round = 0; round < 2; round++) {
+			expect(w.install().exitCode).toBe(0);
+			expect(w.read()).toEqual(before.map(() => released));
+		}
+		expect(w.rollback().exitCode).toBe(0);
+		expect(w.read()).toEqual(before);
+	} finally {
+		w.cleanup();
+	}
+});
+
+for (const [when, arrange, first] of [
+	["the monitor list fails", (w: ReturnType<typeof releaseStep>) => w.list([], 1), false],
+	["a named copy is gone", (w: ReturnType<typeof releaseStep>) => rmSync(w.copies[1]!), false],
+	[
+		"a copy cannot be replaced",
+		(w: ReturnType<typeof releaseStep>) => mkdirSync(`${w.copies[1]}.new/x`, { recursive: true }),
+		true,
+	],
+] as const) {
+	test(`the documented install stops with an error when ${when}`, () => {
+		const w = releaseStep();
+		try {
+			arrange(w);
+			expect(w.install().exitCode).not.toBe(0);
+			expect(readFileSync(w.copies[0]!, "utf8").startsWith("old")).toBe(!first);
+			// Nothing after the failed step ran, and no half list is left for the rollback.
+			expect(readFileSync(w.copies[2]!, "utf8")).toStartWith("old");
+			expect(existsSync(join(w.kept, "pr-watch-paths"))).toBe(first);
+			if (!first) return;
+			rmSync(`${w.copies[1]}.new`, { recursive: true });
+			expect(w.rollback().exitCode).toBe(0);
+			expect(w.read()).toEqual(w.copies.map((copy) => `old ${copy}\n`));
+		} finally {
+			w.cleanup();
+		}
+	});
+}
+
+test("the documented rollback stops with an error on a lost backup or a lost list", () => {
+	for (const lost of ["backup", "list"]) {
+		const w = releaseStep();
+		try {
+			expect(w.install().exitCode).toBe(0);
+			rmSync(join(w.kept, lost === "list" ? "pr-watch-paths" : `pr-watch${w.copies[1]}`));
+			expect(w.rollback().exitCode).not.toBe(0);
+			expect(readFileSync(w.copies[2]!, "utf8")).not.toStartWith("old");
+		} finally {
+			w.cleanup();
+		}
 	}
 });

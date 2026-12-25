@@ -56,6 +56,13 @@ vfm_guard() {
 	echo "guard: ok home=$TEST_HOME socket=$SOCK units=${UNITS[*]}"
 }
 
+# Prints the gjc folder that `current` resolves to. Fails unless it lies directly in the test home's gjc/.
+vfm_active_gjc() {
+	local dir
+	dir=$(realpath -e -- "$TEST_HOME/gjc/current" 2>/dev/null) && [[ -d $dir && ${dir%/*} == "$TEST_HOME/gjc" ]] &&
+		printf '%s\n' "$dir"
+}
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 	set -uo pipefail
 	if [[ ${1-} == --path ]]; then

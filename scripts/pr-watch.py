@@ -129,12 +129,9 @@ def needs_note(previous, body):
     # A failure on a new head is a new failure. A state file without a head predates this rule.
     if previous.get("head", body["head"]) != body["head"]:
         return bool(body["failed_checks"])
-    known = previous.get("failed_checks")
-    if known is None:
-        # A state file from before the full identity was saved has names cut to 120 characters.
-        names = previous.get("failed") or []
-        return any(name[:120] not in names for _, _, name in body["failed_checks"])
-    return any(check not in known for check in body["failed_checks"])
+    # After the earlier script these are names cut to 120 characters.
+    known = previous.get("failed_checks") or []
+    return any(check not in known and check[2][:120] not in known for check in body["failed_checks"])
 
 
 def listed(items):
@@ -193,6 +190,11 @@ def main(argv):
     if state.get("stopped"):
         # An earlier version printed the final line and left the monitor running.
         sys.exit(FINISHED)
+    if "failed" in state:
+        # The earlier script saved last. What this one saved before that is out of date.
+        state["failed_checks"] = state.pop("failed")
+        state.pop("line", None)
+        state.pop("error_line", None)
     try:
         body = snapshot(args.repo, args.pr)
     except WatchError as error:
@@ -209,7 +211,6 @@ def main(argv):
         sys.exit(FINISHED)
     if kind != "quiet":
         state["line"] = stamped(note(kind, body, state))
-    state.pop("failed", None)
     state.update(
         reviews=body["reviews"],
         review_comments=body["review_comments"],

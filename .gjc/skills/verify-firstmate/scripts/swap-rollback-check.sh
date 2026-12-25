@@ -94,8 +94,9 @@ running=$(awk '$2=="running" { if (match($0, / session=[^-][^ ]*/)) print $1 }' 
 
 PIN=$(jq -r '.gjc.version // empty' "$TEST_HOME/bin/package.json" 2>/dev/null)
 [[ -n $PIN && $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || setup_fail "no gjc.version in $TEST_HOME/bin/package.json"
-GJC_LIVE=$TEST_HOME/gjc/$PIN
-[[ -d $GJC_LIVE && ! -L $GJC_LIVE ]] || setup_fail "live gjc prefix is not a directory: $GJC_LIVE"
+GJC_LIVE=$(vfm_active_gjc) || setup_fail "$TEST_HOME/gjc/current names no installed folder of the test home"
+# The swap installs here. After a repair this is not the active folder, and it may be absent.
+GJC_PIN=$TEST_HOME/gjc/$PIN
 CURRENT_BEFORE=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || true)
 
 BIN_FILES=(gajaeway gajaeway-gateway.new gajaeway-discord gajaeway-admin package.json gajaeway-gateway)
@@ -129,6 +130,13 @@ gjc_manifest() {
 		done
 	)
 }
+# The active folder and the one the swap replaces, absence included.
+gjc_manifests() {
+	gjc_manifest "$GJC_LIVE" || return 1
+	[[ $GJC_PIN != "$GJC_LIVE" ]] || return 0
+	echo "$GJC_PIN: $(stat -c %F -- "$GJC_PIN" 2>/dev/null || echo absent)"
+	[[ ! -d $GJC_PIN ]] || gjc_manifest "$GJC_PIN"
+}
 db_integrity() {
 	python3 - "$1" <<'PY'
 import sqlite3, sys
@@ -150,7 +158,7 @@ PY
 }
 
 bin_manifest >"$OUT/bin-before.txt" || setup_fail "bin manifest failed"
-gjc_manifest "$GJC_LIVE" >"$OUT/gjc-before.txt" || setup_fail "gjc manifest failed"
+gjc_manifests >"$OUT/gjc-before.txt" || setup_fail "gjc manifest failed"
 printf '%s\n' "$CURRENT_BEFORE" >"$OUT/current-before.txt"
 
 # Build the deliberately broken release and the staged gjc copy.
@@ -244,14 +252,14 @@ else
 	cat "$OUT/bin.diff"
 fi
 
-gjc_manifest "$GJC_LIVE" >"$OUT/gjc-after.txt" || fail "gjc manifest after failed"
+gjc_manifests >"$OUT/gjc-after.txt" || fail "gjc manifest after failed"
 if diff -u "$OUT/gjc-before.txt" "$OUT/gjc-after.txt" >"$OUT/gjc.diff" 2>&1; then
 	pass "gjc prefix $PIN restored byte-identical"
 else
 	fail "gjc prefix $PIN changed across rollback (see $OUT/gjc.diff)"
 	head -n 40 "$OUT/gjc.diff"
 fi
-if [[ ! -e $GJC_LIVE/.vfm-stage-marker ]]; then
+if [[ ! -e $GJC_LIVE/.vfm-stage-marker && ! -e $GJC_PIN/.vfm-stage-marker ]]; then
 	pass "live gjc prefix carries no stage marker"
 else
 	fail "live gjc prefix still carries the staged marker file"

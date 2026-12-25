@@ -18,7 +18,9 @@ NO_SOUL_PATCH=$checkout/packages/cli/src/patches/gajae-code/${PIN}-no-soul.patch
 POLICY=$checkout/packages/cli/src/patches/gajae-code/gajaeway-lane.ts
 BINARY=$TEST_HOME/bin/gajaeway-gateway.new
 CONFIG=$TEST_HOME/config.json
-STAMP=$TEST_HOME/gjc/${PIN}/.lane-switch-patch.sha256
+# A repaired install lives in gjc/<pin>+<id>, so only `current` names the one that runs.
+GJC_LIVE=$(vfm_active_gjc) || GJC_LIVE=/nonexistent
+STAMP=$GJC_LIVE/.lane-switch-patch.sha256
 
 failures=0
 pass() { echo "PASS $*"; }
@@ -57,19 +59,20 @@ expected=$(
 	} | sha256sum | cut -d' ' -f1
 )
 recorded=$(tr -d '[:space:]' <"$STAMP" 2>/dev/null)
+reported=$("$GJC_LIVE/bin/gjc" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?' | head -n 1)
 if [[ -n $PIN && -f $PATCH && -f $NO_SOUL_PATCH && -f $POLICY && -n $expected && $recorded == "$expected" ]] &&
-	[[ $(readlink "$TEST_HOME/gjc/current" 2>/dev/null) == "$PIN" ]]; then
+	[[ $reported == "$PIN" ]]; then
 	pass "pin $PIN patch+policy sha256 $expected matches $STAMP"
 else
-	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) stamp=${recorded:-missing} patch+policy=${expected:-missing} ($PATCH, $POLICY)"
+	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) version=${reported:-unknown} stamp=${recorded:-missing} patch+policy=${expected:-missing} ($PATCH, $POLICY)"
 fi
 
 # 3. The installed policy module carries no baked prefix path; the patched host
 #    reports the adapters module relative to its own package at bind time, so a
 #    moved prefix still has a readable guidance module.
-INSTALLED_POLICY=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/sdk/gajaeway-lane.ts
-HOST_SESSION=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/session/agent-session.ts
-ADAPTERS=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/extensibility/gjc-plugins/runtime-adapters.ts
+INSTALLED_POLICY=$GJC_LIVE/node_modules/@gajae-code/coding-agent/src/sdk/gajaeway-lane.ts
+HOST_SESSION=$GJC_LIVE/node_modules/@gajae-code/coding-agent/src/session/agent-session.ts
+ADAPTERS=$GJC_LIVE/node_modules/@gajae-code/coding-agent/src/extensibility/gjc-plugins/runtime-adapters.ts
 if cmp -s "$INSTALLED_POLICY" "$POLICY" &&
 	grep -q -F 'runtimeAdapters: new URL("../extensibility/gjc-plugins/runtime-adapters.ts", import.meta.url).href' "$HOST_SESSION" 2>/dev/null &&
 	[[ -r $ADAPTERS ]]; then
@@ -79,7 +82,7 @@ else
 fi
 
 # 4. The installed system prompt carries no GJC <soul> block.
-SYSTEM_PROMPT=$TEST_HOME/gjc/${PIN}/node_modules/@gajae-code/coding-agent/src/prompts/system/system-prompt.md
+SYSTEM_PROMPT=$GJC_LIVE/node_modules/@gajae-code/coding-agent/src/prompts/system/system-prompt.md
 if [[ -r $SYSTEM_PROMPT ]] && ! grep -q -F -- '<soul>' "$SYSTEM_PROMPT"; then
 	pass "installed system prompt has no <soul> block ($SYSTEM_PROMPT)"
 else
