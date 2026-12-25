@@ -273,6 +273,54 @@ test("a state file with printed check names stays quiet once, then tells the che
 	}
 });
 
+test("a rollback to the earlier script and forward again reports what fails after it, each time", async () => {
+	const w = setup("OPEN");
+	const path = join(w.dir, "state.json");
+	const read = () => JSON.parse(readFileSync(path, "utf8"));
+	/** What the earlier script saves: its own fields, and every field it does not know as it was. */
+	const earlier = (fields: object) => writeFileSync(path, JSON.stringify({ ...read(), head: "abc123", ...fields }));
+	try {
+		w.checks([run("build", "FAILURE")]);
+		expect(w.tick()).toStartWith("Watching PR");
+		for (let round = 0; round < 2; round++) {
+			// The check passed while the earlier script ran, and fails again on the same head.
+			earlier({ failed: [] });
+			expect(w.tick()).toContain("changed. Head abc123.");
+			expect(w.tick()).toBe("");
+			// It still fails, and the earlier script has reported it: nothing to say, not even an old line.
+			earlier({ failed: ["build"] });
+			expect(w.tick(0)).toBe("");
+			expect(read()).not.toHaveProperty("failed");
+			// The time that keeps two lines apart counts seconds.
+			await Bun.sleep(1_100);
+		}
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("a GitHub error on the first run after a rollback is repeated until GitHub answers", () => {
+	const w = setup("OPEN");
+	const path = join(w.dir, "state.json");
+	try {
+		w.tick();
+		writeFileSync(
+			path,
+			JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), failed: [], error_line: "An old error." }),
+		);
+		writeFileSync(join(w.dir, "reviews.jsonl"), "not json");
+		const line = w.tick();
+		expect(line).toContain("cannot read GitHub: github_invalid.");
+		// The gateway may have missed it, so the run after prints the same line.
+		expect(w.tick(78)).toBe(line);
+		writeFileSync(join(w.dir, "reviews.jsonl"), "");
+		w.checks([run("build", "FAILURE")]);
+		expect(w.tick()).toContain("Failed checks: 1 (build).");
+	} finally {
+		w.cleanup();
+	}
+});
+
 test("reviews and review comments beyond the first API page are read", () => {
 	const w = setup("OPEN");
 	try {

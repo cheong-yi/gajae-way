@@ -645,7 +645,7 @@ A rollback that restores the database loses what was written after the backup. T
 
 ### Release step: the PR watch script
 
-`scripts/swap.sh` does not install `scripts/pr-watch.py`. The PR-watch monitors run their own copy, at the path that their `trigger.command[0]` names. That copy and the gateway must come from the same release. The script reports a merged or closed pull request with exit code 79, and only a gateway that knows the code disables the monitor on it. With an old script the monitor of a finished pull request stays enabled. With an old gateway a new script sends its final line again on every run.
+`scripts/swap.sh` does not install `scripts/pr-watch.py`. The PR-watch monitors run their own copy, at the path that their `trigger.command[0]` names. That copy and the gateway must come from the same release. The script reports a merged or closed pull request with exit code 79, and only a gateway that knows the code disables the monitor on it. With an old script the monitor of a finished pull request stays enabled. A gateway of this fork from before exit code 78 takes a run with that code for a failed one. It reports one failure line and drops the real line, so changes on the pull request go unreported. It does know 79. The script and its state file can go back to the earlier release and forward again.
 
 Run this in the release checkout right after `RESULT OK`, with the `STATE` and `BIN` of that swap and its `backups/swap-<stamp>` directory. It asks the gateway for the paths, keeps each old copy in the swap's backup, and replaces each file with one rename. Do not run it after `RESULT ROLLED_BACK`.
 
