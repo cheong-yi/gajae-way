@@ -53,7 +53,7 @@ overlaps() {
 	[[ $a == "$b" || $a == "$b"/* || $b == "$a"/* ]]
 }
 unset BIN STATE
-RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GJC_INSTALLING=0 RESTORE_OWED=0 MISSING=
+RELEASE= GJC= TEST=0 WAIT=60 CURRENT=- HAD_GJC=0 INSTALLING=0 GJC_INSTALLING=0 RESTORE_OWED=0 MISSING=()
 while (($#)); do
 	case $1 in
 		--release) RELEASE=$2; shift 2 ;;
@@ -270,9 +270,12 @@ check_lanes() {
 # Lists only work that may still be in the failed state: a binary-only swap
 # never mentions the gjc pin or the current link.
 manual() {
+	local path
 	log "manual: stop ${UNITS[*]}"
-	[[ -z $MISSING ]] || log "manual: $MISSING is missing; find that old copy before the next steps"
-	if [[ -z $(ls -A -- "$B/bin") ]]; then
+	for path in ${MISSING[@]+"${MISSING[@]}"}; do
+		log "manual: $path is missing; find that old copy before the next steps and put it there"
+	done
+	if [[ -z ${MISSING[*]-} && -z $(ls -A -- "$B/bin") ]]; then
 		:
 	elif ((INSTALLING)); then
 		log "manual: move each file in $B/bin back to $BIN"
@@ -280,7 +283,7 @@ manual() {
 		log "manual: move each file in $B/bin that is missing from $BIN back there"
 	fi
 	if [[ -n $GJC ]]; then
-		if [[ -e $B/gjc/$PIN ]] && { ((GJC_INSTALLING)) || [[ ! -e $STATE/gjc/$PIN ]]; }; then
+		if ((HAD_GJC)) && { ((GJC_INSTALLING)) || [[ ! -e $STATE/gjc/$PIN ]]; }; then
 			log "manual: move $STATE/gjc/$PIN aside and move $B/gjc/$PIN back"
 		elif ((!HAD_GJC)) && [[ -e $STATE/gjc/$PIN ]]; then
 			log "manual: move $STATE/gjc/$PIN aside (none existed before the swap)"
@@ -291,7 +294,7 @@ manual() {
 			log "manual: point $STATE/gjc/current at $CURRENT"
 		fi
 	fi
-	if ((BROKER_SNAP)) && [[ -d $BS/provision ]]; then
+	if ((BROKER_SNAP)); then
 		log "manual: in $BROKER_AGENT replace each of [$BROKER_HAD ] still in $BS/agent with that copy; remove any other of [ ${BROKER_ENTRIES[*]} ]"
 		log "manual: replace $STATE/broker/provision with $BS/provision"
 	fi
@@ -320,8 +323,9 @@ rollback() {
 		else
 			((INSTALLING)) || [[ ! -e $BIN/${path#bin/} ]] || continue
 		fi
-		[[ -e $B/$path ]] || { MISSING=$B/$path; rollback_failed "missing-backup $MISSING"; }
+		[[ -e $B/$path ]] || MISSING+=("$B/$path")
 	done
+	[[ -z ${MISSING[*]-} ]] || rollback_failed "missing-backup ${MISSING[*]}"
 	for entry in "${DESTS[@]}"; do
 		if ((INSTALLING)) || [[ ! -e $BIN/$entry ]]; then
 			mv -f "$B/bin/$entry" "$BIN/$entry" || rollback_failed "restore-bin $entry"
@@ -334,6 +338,7 @@ rollback() {
 		fi
 		if ((HAD_GJC)) && [[ ! -e $STATE/gjc/$PIN ]]; then
 			mv "$B/gjc/$PIN" "$STATE/gjc/$PIN" || rollback_failed "restore-gjc $PIN"
+			GJC_INSTALLING=0
 		fi
 		if [[ $CURRENT == "-" ]]; then
 			[[ -L $STATE/gjc/current ]] && { rm -f "$STATE/gjc/current" || rollback_failed remove-current; }
@@ -346,6 +351,7 @@ rollback() {
 	# provision dir and agent store go back with the binaries.
 	if ((BROKER_SNAP)); then
 		restore_broker || rollback_failed restore-broker
+		BROKER_SNAP=0
 		log "broker provision dir and agent entries restored from $BS"
 	fi
 	rm -rf -- "$BS"

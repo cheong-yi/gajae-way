@@ -652,25 +652,45 @@ Run this in the release checkout right after `RESULT OK`, with the `STATE` and `
 ```sh
 STATE=/home/cheongnet/gajaeway/state BIN=/home/cheongnet/gajaeway/bin
 B=$STATE/backups/swap-<stamp>
-"$BIN/gajaeway" --socket "$STATE/gateway.sock" monitors list --json |
-  jq -r '.monitors[].trigger | select(.kind == "script") | .command[0] | select(endswith("/pr-watch.py"))' |
-  sort -u | xargs -r -d '\n' realpath -e -- | sort -u >"$B/pr-watch-paths"
-cat "$B/pr-watch-paths"
-while IFS= read -r path; do
-  [ -e "$B/pr-watch$path" ] || { mkdir -p "$B/pr-watch${path%/*}" && cp -p -- "$path" "$B/pr-watch$path"; } || break
-  install -m 0755 scripts/pr-watch.py "$path.new" && mv -T -- "$path.new" "$path" && cmp scripts/pr-watch.py "$path" || break
-done <"$B/pr-watch-paths"
+(
+  set -euo pipefail
+  "$BIN/gajaeway" --socket "$STATE/gateway.sock" monitors list --json |
+    jq -r '.monitors[].trigger | select(.kind == "script") | .command[0] | select(endswith("/pr-watch.py"))' |
+    sort -u | xargs -r -d '\n' realpath -e -- >"$B/pr-watch-paths.new"
+  while IFS= read -r path; do
+    [ ! -e "$B/pr-watch$path" ] || continue
+    mkdir -p "$B/pr-watch${path%/*}"
+    cp -p -- "$path" "$B/pr-watch$path.new"
+    mv -T -- "$B/pr-watch$path.new" "$B/pr-watch$path"
+  done <"$B/pr-watch-paths.new"
+  mv -- "$B/pr-watch-paths.new" "$B/pr-watch-paths"
+  while IFS= read -r path; do
+    install -m 0755 scripts/pr-watch.py "$path.new"
+    mv -T -- "$path.new" "$path"
+    cmp scripts/pr-watch.py "$path"
+    echo "installed $path"
+  done <"$B/pr-watch-paths"
+  echo "pr-watch.py: done"
+)
 ```
 
-An empty list with no error means that no monitor runs the script, so there is nothing to install. A monitor added later must name the installed copy.
+The block stops at the first failed step with that step's error and a nonzero exit. Only `pr-watch.py: done` means that every copy is in place. After a fix, run the whole block again: it keeps the old copies that it already saved. All old copies are saved before the first one is replaced, so the rollback also works after a partial install. `done` with no `installed` line means that no monitor runs the script. A monitor added later must name the installed copy.
 
 Rollback step: a swap that ends in `RESULT ROLLED_BACK` never reached this step. If you go back to the previous release after it, put the old copies back first, with the same `B`, and then swap the gateway back:
 
 ```sh
-while IFS= read -r path; do
-  cp -p -- "$B/pr-watch$path" "$path.new" && mv -T -- "$path.new" "$path" && cmp "$B/pr-watch$path" "$path" || break
-done <"$B/pr-watch-paths"
+(
+  set -euo pipefail
+  while IFS= read -r path; do
+    cp -p -- "$B/pr-watch$path" "$path.new"
+    mv -T -- "$path.new" "$path"
+    cmp "$B/pr-watch$path" "$path"
+  done <"$B/pr-watch-paths"
+  echo "pr-watch.py: old copies restored"
+)
 ```
+
+This block stops the same way. Do not swap the gateway back before it prints its last line.
 
 ## Speech gate
 

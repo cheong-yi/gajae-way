@@ -662,6 +662,41 @@ describe("swap.sh", () => {
 		});
 	}
 
+	/** Runs the printed move steps the way an operator reads them, with the lost copies put back. */
+	for (const current of ["0.23.3", "0.21.1"]) {
+		test(`the manual steps name every move that a lost copy leaves owed, with current at ${current}`, () => {
+			const h = makeHome({ releaseReady: "false", current });
+			h.env.SYSTEMCTL_HOOK_AT = "start gajaeway-gateway";
+			h.env.SYSTEMCTL_HOOK = 'rm -rf "$SWAP_STATE"/backups/swap-*/{gjc,bin}/*';
+			const result = swap(h, ["--gjc", h.stage]);
+			expect(result.exitCode).toBe(3);
+			const text = output(result);
+			const kept = backupDir(h);
+			for (const lost of ["gjc/0.23.3", "bin/gajaeway", "bin/package.json"])
+				expect(text).toContain(`manual: ${join(kept, lost)} is missing; find that old copy`);
+			const pin = join(h.state, "gjc", "0.23.3");
+			expect(text).toContain(`manual: move ${pin} aside and move ${join(kept, "gjc", "0.23.3")} back`);
+			expect(text).toContain(`manual: move each file in ${join(kept, "bin")} back to ${h.bin}`);
+			expect(/manual: point .*current at 0\.21\.1/.test(text)).toBe(current === "0.21.1");
+		});
+	}
+
+	test("a prefix already put back is not named when a later rollback step fails", () => {
+		const h = makeHome({ releaseReady: "false", binReady: "false" });
+		const text = output(swap(h, ["--gjc", h.stage]));
+		expect(text).toContain("RESULT ROLLBACK_FAILED stage=health-after-rollback");
+		expect(text).not.toMatch(/manual: move/);
+	});
+
+	test("a lost copy of the broker provision dir is named in the manual steps", () => {
+		const h = makeHome({ brokerVersion: 2, releaseReady: "false" });
+		h.env.SYSTEMCTL_HOOK_AT = "start gajaeway-gateway";
+		h.env.SYSTEMCTL_HOOK = 'rm -rf "$SWAP_STATE"/backups/swap-*/broker/provision';
+		const text = output(swap(h, ["--gjc", h.stage]));
+		expect(text).toContain("RESULT ROLLBACK_FAILED stage=restore-broker");
+		expect(text).toContain(`manual: replace ${h.state}/broker/provision with ${backupDir(h)}/broker/provision`);
+	});
+
 	test("an interrupted swap whose rollback fails prints the recovery steps", () => {
 		const h = makeHome({ binReady: "false" });
 		h.env.MV_HOOK_SOURCE = join(h.bin, "gajaeway-admin");
