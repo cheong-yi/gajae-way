@@ -662,7 +662,6 @@ describe("swap.sh", () => {
 		});
 	}
 
-	/** Runs the printed move steps the way an operator reads them, with the lost copies put back. */
 	for (const current of ["0.23.3", "0.21.1"]) {
 		test(`the manual steps name every move that a lost copy leaves owed, with current at ${current}`, () => {
 			const h = makeHome({ releaseReady: "false", current });
