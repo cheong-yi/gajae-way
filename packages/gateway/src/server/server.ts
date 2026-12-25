@@ -187,6 +187,7 @@ import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import type { WriteTx } from "../store/tx";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
+import { prepareGjcCopyNotice } from "./gjc-copy-notice";
 import {
 	buildHandoffDigest,
 	extendHandoffChain,
@@ -400,6 +401,8 @@ export interface GatewayServerOptions {
 	readonly slo?: SloRecorder;
 	/** Only gateway-owned SDK commands and relays are closed after runtime work drains. */
 	readonly broker?: GlobalGjcClient;
+	/** Describes the installed gjc copy; absent when the executable does not come from the home. */
+	readonly gjcCopy?: () => string;
 	/** Test seam: `/model set` provider models; production asks gjc through the broker (`gjc --list-models`). */
 	readonly listProviderModels?: () => Promise<readonly string[]>;
 	/** Per-process CLI overrides, reapplied on every live reload so they survive it. */
@@ -597,6 +600,8 @@ function startMemoryOperation(runtime: Runtime, opRef: string, work: () => Promi
 }
 
 interface Runtime {
+	/** The installed gjc copy, as last read at boot or at a new broker generation. */
+	gjcCopy?: string;
 	/** The live config republished by SIGHUP/reload. */
 	config: GatewayConfig;
 	/** Serializes concurrent reload operations to prevent stale config application. */
@@ -1369,19 +1374,20 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const restartDrainId = persistedRestartDrainId(options.config.home);
 	// Config reloads replace runtime.config; the notices read whichever is current.
 	const currentConfig = (): GatewayConfig => (runtime === undefined ? options.config : runtime.config);
+	const broadcastCommitted = (payloads: readonly ChatMessagePayload[]): void => {
+		for (const payload of payloads) {
+			delivery.markInflight(payload.deliveryId as string);
+			for (const recipient of connections)
+				if (recipient.negotiated)
+					recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+		}
+	};
 	const restartNotices = new RestartNotices({
 		database: options.database,
 		delivery,
 		enabled: () => currentConfig().restartNotice?.enabled !== false,
 		text: (phase) => restartNoticeText(currentConfig().restartNotice, phase),
-		broadcast: (payloads) => {
-			for (const payload of payloads) {
-				delivery.markInflight(payload.deliveryId as string);
-				for (const recipient of connections)
-					if (recipient.negotiated)
-						recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
-			}
-		},
+		broadcast: broadcastCommitted,
 		...(restartDrainId === undefined ? {} : { inheritedRestartId: restartDrainId }),
 	});
 	const personaSessions = new PersonaSessionManager({
@@ -1760,6 +1766,22 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 				setOnStartupWedgeAlert?: GlobalGjcClient["setOnStartupWedgeAlert"];
 		  })
 		| undefined;
+	// Session hosts run from the broker's copy, which a broker resolves from gjc/current when it starts.
+	const refreshGjcCopy = (): void => {
+		if (options.gjcCopy === undefined) return;
+		try {
+			runtime.gjcCopy = options.gjcCopy();
+			const payload = prepareGjcCopyNotice(
+				options.database,
+				delivery,
+				runtime.config.ownerTarget?.origin,
+				runtime.gjcCopy,
+			);
+			if (payload) broadcastCommitted([payload]);
+		} catch (error) {
+			console.error(`gjc copy notice failed: ${diagnostic(error)}`);
+		}
+	};
 	const stopBrokerGenerationListener =
 		typeof brokerWithGeneration?.onGeneration === "function"
 			? brokerWithGeneration.onGeneration((generation) => {
@@ -1771,6 +1793,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 						.catch((error: unknown) =>
 							console.error(`persona broker-generation reconciliation failed: ${diagnostic(error)}`),
 						);
+					refreshGjcCopy();
 					// A new broker is the first observable sign of a gjc upgrade; re-check its version.
 					if (typeof brokerWithGeneration.refreshVersion === "function")
 						void brokerWithGeneration
@@ -1855,6 +1878,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	} catch (error) {
 		console.error(`restart notice recovery failed: ${diagnostic(error)}`);
 	}
+	refreshGjcCopy();
 	void work.recover().catch((error: unknown) => console.error(`work startup recovery failed: ${diagnostic(error)}`));
 	void personaSessions
 		.recover()
@@ -2256,6 +2280,7 @@ async function handleRequest(
 					startedAt: gatewayStartedAt,
 					schemaVersion: options.database.schemaVersion,
 					forkSchemaVersion: options.database.forkSchemaVersion,
+					...(runtime.gjcCopy === undefined ? {} : { gjcCopy: runtime.gjcCopy }),
 					restartHistory: readGatewayRestartHistory(options.config.home),
 					readiness: (() => {
 						const drainId = runtime.personaSessions.restartDrainId;

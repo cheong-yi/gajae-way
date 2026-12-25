@@ -13,8 +13,7 @@ source "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")/tes
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 checkout=$(git -C "$script_dir" rev-parse --show-toplevel) || exit 2
 PIN=$(jq -r '.gjc.version // empty' "$TEST_HOME/bin/package.json" 2>/dev/null)
-PATCH=$checkout/packages/cli/src/patches/gajae-code/${PIN}-lane-switch.patch
-NO_SOUL_PATCH=$checkout/packages/cli/src/patches/gajae-code/${PIN}-no-soul.patch
+PATCHES=("$checkout/packages/cli/src/patches/gajae-code/$PIN"-*.patch)
 POLICY=$checkout/packages/cli/src/patches/gajae-code/gajaeway-lane.ts
 BINARY=$TEST_HOME/bin/gajaeway-gateway.new
 CONFIG=$TEST_HOME/config.json
@@ -51,20 +50,20 @@ fi
 #    an older version does not prove the running pin.
 expected=$(
 	{
-		cat -- "$PATCH" 2>/dev/null
-		printf '\0'
-		cat -- "$NO_SOUL_PATCH" 2>/dev/null
-		printf '\0'
+		for patch in "${PATCHES[@]}"; do
+			cat -- "$patch" 2>/dev/null
+			printf '\0'
+		done
 		cat -- "$POLICY" 2>/dev/null
 	} | sha256sum | cut -d' ' -f1
 )
 recorded=$(tr -d '[:space:]' <"$STAMP" 2>/dev/null)
 reported=$("$GJC_LIVE/bin/gjc" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?' | head -n 1)
-if [[ -n $PIN && -f $PATCH && -f $NO_SOUL_PATCH && -f $POLICY && -n $expected && $recorded == "$expected" ]] &&
+if [[ -n $PIN && -f ${PATCHES[0]} && -f $POLICY && -n $expected && $recorded == "$expected" ]] &&
 	[[ $reported == "$PIN" ]]; then
 	pass "pin $PIN patch+policy sha256 $expected matches $STAMP"
 else
-	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) version=${reported:-unknown} stamp=${recorded:-missing} patch+policy=${expected:-missing} ($PATCH, $POLICY)"
+	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) version=${reported:-unknown} stamp=${recorded:-missing} patch+policy=${expected:-missing} (${PATCHES[*]}, $POLICY)"
 fi
 
 # 3. The installed policy module carries no baked prefix path; the patched host
@@ -87,6 +86,25 @@ if [[ -r $SYSTEM_PROMPT ]] && ! grep -q -F -- '<soul>' "$SYSTEM_PROMPT"; then
 	pass "installed system prompt has no <soul> block ($SYSTEM_PROMPT)"
 else
 	fail "installed system prompt still has a <soul> block or is missing ($SYSTEM_PROMPT)"
+fi
+
+# 4b. The firewall rule for the pinned gjc, when this host has one, accepts the command line
+#     that a session host in this folder has. Otherwise every model call from it is dropped.
+#     Only the command pattern is checked. A fresh model reply proves the rest.
+RULE=/etc/opensnitchd/rules/100-app-gajaeway-gjc.json
+BUN=$HOME/.bun/bin/bun
+PACKAGE_SRC=$GJC_LIVE/node_modules/@gajae-code/coding-agent/src
+HOST_COMMAND="$BUN --no-env-file --config=$PACKAGE_SRC/sdk/broker/internal-source.bunfig.toml $PACKAGE_SRC/cli.ts sdk session-host-internal"
+if [[ ! -e $RULE ]]; then
+	pass "firewall: no OpenSnitch rule at $RULE, nothing to check"
+elif jq -e --arg command "$HOST_COMMAND" '
+	def accepts: if .type == "regexp" then .data as $re | $command | test($re) else .data == $command end;
+	.enabled == true and .action == "allow"
+	and ([.operator | .. | objects | select(.operand? == "process.command")] | length > 0 and all(.[]; accepts))
+' "$RULE" >/dev/null 2>&1; then
+	pass "firewall: the command pattern in $RULE accepts the session host in $GJC_LIVE; its user, executable and destination conditions are not checked"
+else
+	fail "firewall: the command pattern in $RULE does not accept the session host command of the gjc folder in use, so its model calls would be blocked: $HOST_COMMAND"
 fi
 
 # 5. The deployed gateway binary carries the flag and the env names it forwards;

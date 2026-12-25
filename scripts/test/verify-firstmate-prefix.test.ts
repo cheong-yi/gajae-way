@@ -40,12 +40,21 @@ function scratch() {
 	const fakes = join(root, "fakes");
 	cpSync(join(REPO, SKILL), join(checkout, SKILL), { recursive: true });
 	cpSync(join(REPO, PATCHES), join(checkout, PATCHES), { recursive: true });
-	for (const name of ["test-home-guard.sh", "doctor-test-home.sh", "swap-rollback-check.sh", "config-guard.sh"]) {
+	for (const name of [
+		"test-home-guard.sh",
+		"doctor-test-home.sh",
+		"swap-rollback-check.sh",
+		"config-guard.sh",
+		"fresh-reply-check.sh",
+		"disposable-repo.sh",
+		"gw.sh",
+	]) {
 		const path = join(checkout, SKILL, name);
 		const body = readFileSync(path, "utf8")
 			.replaceAll("/home/cheongnet/gajaeway/test-state-firstmate-20261015", home)
 			.replaceAll("/home/cheongnet/gajaeway/state", join(root, "production"))
 			.replaceAll("/home/cheongnet/gajaeway/verify-scratch", join(root, "scratch"))
+			.replaceAll("/etc/opensnitchd", join(root, "opensnitchd"))
 			.replaceAll("PATH=/usr/bin:/bin", `PATH=${fakes}:/usr/bin:/bin`);
 		expect(body).not.toContain("/home/cheongnet");
 		writeFileSync(path, body);
@@ -61,6 +70,8 @@ function scratch() {
 	const prefix = (path: string, patched = true, version = PIN) => {
 		const patches = join(checkout, PATCHES);
 		const receipt = new Bun.CryptoHasher("sha256")
+			.update(readFileSync(join(patches, `${PIN}-await-hold.patch`)))
+			.update("\0")
 			.update(readFileSync(join(patches, `${PIN}-lane-switch.patch`)))
 			.update("\0")
 			.update(readFileSync(join(patches, `${PIN}-no-soul.patch`)))
@@ -129,6 +140,118 @@ test("the doctor fails an unpatched, outside, missing or other-version current b
 		expect(verdicts(text)[0]).toBe("FAIL");
 		if (kind !== "other version") expect(verdicts(text)).toEqual(["FAIL", "FAIL", "FAIL"]);
 	}
+});
+
+test("the doctor fails a firewall rule that does not accept the session host of the folder in use", () => {
+	const folder = `${PIN}+0a0b0c0d`;
+	const s = scratch();
+	s.prefix(join(s.gjc, folder));
+	s.current(folder);
+	const firewall = () =>
+		s
+			.run("doctor-test-home.sh")
+			.text.split("\n")
+			.filter((line) => /^(PASS|FAIL) firewall/.test(line));
+	const rule = (version: string, enabled = true, action = "allow") => {
+		const source = `${s.gjc}/${version}/node_modules/@gajae-code/coding-agent/src`;
+		const data = `^(bun ${s.gjc}/current/bin/gjc|${s.root}/[.]bun/bin/bun --no-env-file --config=${source}/sdk/broker/internal-source[.]bunfig[.]toml ${source}/cli[.]ts sdk session-host-internal)$`;
+		const list = [
+			{ operand: "process.path", type: "simple", data: "/other" },
+			{ operand: "process.command", type: "regexp", data },
+		];
+		file(
+			join(s.root, "opensnitchd/rules/100-app-gajaeway-gjc.json"),
+			JSON.stringify({ enabled, action, operator: { type: "list", operand: "list", list } }),
+		);
+	};
+	expect(firewall()).toEqual([expect.stringContaining("PASS firewall: no OpenSnitch rule")]);
+	rule("[0-9]+[.][0-9]+[.][0-9]+([+][0-9a-f]{8})?");
+	expect(firewall()).toEqual([expect.stringMatching(/^PASS firewall: the command pattern in .* are not checked$/)]);
+	// The rule before the repaired form was known.
+	rule("[0-9]+[.][0-9]+[.][0-9]+");
+	expect(firewall()).toEqual([expect.stringMatching(/^FAIL firewall: .* does not accept .*session-host-internal$/)]);
+	rule(".*", false);
+	expect(firewall()[0]).toStartWith("FAIL");
+	rule(".*", true, "deny");
+	expect(firewall()[0]).toStartWith("FAIL");
+	file(join(s.root, "opensnitchd/rules/100-app-gajaeway-gjc.json"), "{");
+	expect(firewall()[0]).toStartWith("FAIL");
+});
+
+/**
+ * A test home whose CLI answers `work start` as `kind` says: it writes the lane's session log
+ * and starts a stand-in session host with the real argument order.
+ */
+function freshReplyHome(kind: string, folder = `${PIN}+0a0b0c0d`) {
+	const s = scratch();
+	for (const name of [folder, `${PIN}+ffffffff`]) {
+		s.prefix(join(s.gjc, name));
+		file(join(s.gjc, name, PACKAGE, "cli.ts"), "sleep 20\n");
+	}
+	s.current(folder);
+	file(
+		join(s.home, "bin", "gajaeway"),
+		`#!/bin/bash
+[[ $3 == work && $4 == retire ]] && { echo "$*" >>'${s.root}/retired'; pkill -f '${s.gjc}/.*session-host-internal'; exit 0; }
+[[ $3 == work && $4 == start ]] || exit 0
+kind='${kind}' cwd=$7 text=\${*: -1}
+[[ $kind != refused ]] || { echo 'error: lane already belongs to another repository' >&2; exit 1; }
+codes=(\${text##*: })
+want=\${codes[1]}-\${codes[0]} at=$(date -u +%FT%T.000Z) run=${folder}
+[[ $kind != reused ]] || at=2026-12-01T00:00:00.000Z
+[[ $kind != 'other folder' ]] || run=${PIN}+ffffffff
+[[ $kind != 'no reply' ]] || want=ready
+log=$GAJAEWAY_HOME/broker/agent/sessions/x/s.jsonl
+mkdir -p "\${log%/*}"
+jq -cn --arg cwd "$cwd" --arg at "$at" '{type:"session",id:"sid-1",timestamp:$at,cwd:$cwd}' >"$log"
+jq -cn --arg text "$text" '{type:"message",message:{role:"user",content:[{type:"text",text:$text}]}}' >>"$log"
+jq -cn --arg text "$want" --arg at "$at" '{type:"message",timestamp:$at,message:{role:"assistant",provider:"p",model:"m",usage:{output:9},content:[{type:"text",text:$text}]}}' >>"$log"
+[[ $kind != 'no host' ]] || exit 0
+GJC_SESSION_ID=sid-1 setsid bash "$GAJAEWAY_HOME/gjc/$run/${PACKAGE}/cli.ts" sdk session-host-internal >/dev/null 2>&1 </dev/null &
+`,
+		0o755,
+	);
+	const result = s.run("fresh-reply-check.sh", ["run-1", "--wait", "2"]);
+	return { ...result, s, repo: join(s.root, "scratch", "run-1", "repo") };
+}
+
+test("the fresh reply check passes a new session that a model answered from the repaired copy", () => {
+	const { exitCode, text, s, repo } = freshReplyHome("ok");
+	expect(text).toContain(`fresh-reply-check: ok copy=${s.gjc}/${PIN}+0a0b0c0d`);
+	expect(exitCode).toBe(0);
+	expect(readFileSync(join(s.root, "retired"), "utf8")).toMatch(/work retire fresh-run-1-[0-9a-f]{8}\n$/);
+	expect(existsSync(repo)).toBe(false);
+});
+
+for (const [kind, reason] of [
+	["reused", "FAIL no new session"],
+	["other folder", "FAIL the session host does not run from"],
+	["no reply", "FAIL no model reply"],
+	["no host", "FAIL no session host process"],
+] as const) {
+	test(`the fresh reply check fails with ${kind}`, () => {
+		const { exitCode, text } = freshReplyHome(kind);
+		expect(text).toContain(reason);
+		expect(text).not.toContain("fresh-reply-check: ok");
+		expect(exitCode).toBe(1);
+	});
+}
+
+test("the fresh reply check retires nothing when its lane did not start", () => {
+	const { exitCode, text, s, repo } = freshReplyHome("refused");
+	expect(text).toContain("FAIL work start fresh-run-1");
+	expect(exitCode).toBe(1);
+	expect(existsSync(join(s.root, "retired"))).toBe(false);
+	// The start may have been accepted without an answer, so the repository stays for the operator.
+	expect(text).toContain(`its repository ${repo} stays`);
+	expect(existsSync(repo)).toBe(true);
+});
+
+test("the fresh reply check refuses the normal folder and starts nothing", () => {
+	const { exitCode, text, repo } = freshReplyHome("ok", PIN);
+	expect(text).toContain("not a repaired copy");
+	expect(exitCode).toBe(2);
+	expect(existsSync(repo)).toBe(false);
 });
 
 /** A home the rollback check accepts, and a swap that installs at gjc/<pin> and then runs `rollback`. */

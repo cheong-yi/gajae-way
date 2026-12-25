@@ -31,7 +31,9 @@
 #                  (production /home/cheongnet/gajaeway/state)
 #   --gjc DIR      patched gjc prefix for the release pin; it is copied, never
 #                  moved, and needs its size free beside --bin; the live one
-#                  moves to backups/swap-<stamp>/gjc/<pin>
+#                  moves to backups/swap-<stamp>/gjc/<pin>. Without it the
+#                  installed gjc/current stays, and the swap is refused unless
+#                  that copy carries this release's patches
 #   --test         Promy's co-located home, gajaeway-test-broker and
 #                  gajaeway-test-gateway, gateway installed as gajaeway-gateway.new;
 #                  refused together with another --state or --bin, when a
@@ -176,16 +178,18 @@ health() {
 		sleep 2
 	done
 }
-verify_gjc_stage() {
-	local patch=$GJC_PATCHES/$PIN-lane-switch.patch no_soul=$GJC_PATCHES/$PIN-no-soul.patch policy=$GJC_PATCHES/gajaeway-lane.ts expected receipt reported reported_version
-	[[ -f $patch && -f $no_soul && -f $policy ]] || refuse "gjc-patch-missing $PIN"
-	expected=$({ cat -- "$patch"; printf '\0'; cat -- "$no_soul"; printf '\0'; cat -- "$policy"; } | sha256sum | cut -d' ' -f1)
-	receipt=$(cat -- "$GJC/.lane-switch-patch.sha256" 2>/dev/null) || receipt=
-	[[ -n $receipt && $receipt == "$expected" ]] || refuse "gjc-receipt-mismatch $PIN"
-	reported=$("$GJC/bin/gjc" --version 2>&1) || refuse "gjc-version-failed $PIN"
+# Refuses unless the gjc folder $1 carries this release's patches and reports its pin.
+verify_gjc() {
+	local dir=$1 hint=${2:-}
+	local patches=("$GJC_PATCHES/$PIN"-*.patch) policy=$GJC_PATCHES/gajaeway-lane.ts patch expected receipt reported reported_version
+	[[ -f ${patches[0]} && -f $policy ]] || refuse "gjc-patch-missing $PIN"
+	expected=$({ for patch in "${patches[@]}"; do cat -- "$patch"; printf '\0'; done; cat -- "$policy"; } | sha256sum | cut -d' ' -f1)
+	receipt=$(cat -- "$dir/.lane-switch-patch.sha256" 2>/dev/null) || receipt=
+	[[ -n $receipt && $receipt == "$expected" ]] || refuse "gjc-receipt-mismatch $PIN$hint"
+	reported=$("$dir/bin/gjc" --version 2>&1) || refuse "gjc-version-failed $PIN$hint"
 	reported_version=$(printf '%s\n' "$reported" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?' | head -n 1) || reported_version=
 	[[ -n $reported_version && $reported_version == "$PIN" ]] ||
-		refuse "gjc-version-mismatch expect=$PIN got=${reported_version:-unknown}"
+		refuse "gjc-version-mismatch expect=$PIN got=${reported_version:-unknown}$hint"
 }
 # Decide before anything stops whether the installed broker manifest needs the
 # migration, and refuse a manifest whose source cannot be provisioned from.
@@ -415,9 +419,12 @@ for i in "${!DESTS[@]}"; do
 	install -m 0755 "${FILES[i]}" "$STAGE/${DESTS[i]}" || refuse "stage-file ${DESTS[i]}"
 done
 PIN=$(jq -r '.gjc.version // empty' "$STAGE/package.json" 2>/dev/null)
-if [[ -n $GJC ]]; then
-	[[ -n $PIN ]] || refuse "release-pin-missing $RELEASE/package.json"
-	[[ $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || refuse "release-pin-invalid $PIN"
+[[ -n $PIN ]] || refuse "release-pin-missing $RELEASE/package.json"
+[[ $PIN =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || refuse "release-pin-invalid $PIN"
+if [[ -z $GJC ]]; then
+	# The installed copy stays, so it must already be the one this release needs.
+	verify_gjc "$STATE/gjc/current" " in $STATE/gjc/current; pass --gjc with a copy patched for this release"
+else
 	GJC=$(realpath -m -- "$GJC")
 	[[ -d $GJC ]] || refuse "gjc-stage-missing $GJC"
 	# The source may be a folder that some gateway runs: only this copy moves.
@@ -425,7 +432,7 @@ if [[ -n $GJC ]]; then
 	GJC=$STAGE/gjc
 	path=$(find "$GJC" -type l -lname '/*' -print -quit) || refuse "gjc-copy $GJC"
 	[[ -z $path ]] || refuse "gjc-absolute-link ${path#"$GJC/"} would run files outside the copy"
-	verify_gjc_stage
+	verify_gjc "$GJC"
 	# Only the shapes this swap knows how to move: a directory or nothing at the
 	# pin, and a symlink with a recordable target (or nothing) at current.
 	[[ -d $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN || ! -e $STATE/gjc/$PIN && ! -L $STATE/gjc/$PIN ]] ||

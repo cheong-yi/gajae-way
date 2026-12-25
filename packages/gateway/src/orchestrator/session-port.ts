@@ -605,6 +605,12 @@ export interface SessionSendInput {
 	readonly onRebuildOmitted?: () => void;
 	readonly model?: GjcModelSelection;
 	readonly codingRegister?: boolean;
+	/**
+	 * Keep this turn open while helpers launched with `await: true` run (gjc `turn.prompt`
+	 * `holdAwaitedJobs`, which needs the await-hold patch). Without it gjc ends the turn at the
+	 * launch, with no reply. `sdk.promptMaxRuntimeMs` still ends a turn whose helper never does.
+	 */
+	readonly holdAwaitedJobs?: boolean;
 	/** How long a `busy` refusal is retried before it surfaces as a failure. */
 	readonly busyWaitMs?: number;
 	/** Absolute deadline (epoch ms) after which no prompt may be accepted, including after busy re-arms. */
@@ -2409,6 +2415,7 @@ export class BrokerSessionPort implements SessionPort {
 							text,
 							clientRef: input.opRef,
 							...(input.images?.length ? { images: input.images } : {}),
+							...(input.holdAwaitedJobs ? { holdAwaitedJobs: true } : {}),
 						},
 						{
 							beforeWrite: () => {

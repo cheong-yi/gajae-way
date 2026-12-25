@@ -12,9 +12,8 @@ dest=${2:-/home/cheongnet/gajaeway/verify-scratch/gjc-lane-switch-$version-prist
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 checkout=$(git -C "$here" rev-parse --show-toplevel) || exit 2
 patches=$checkout/packages/cli/src/patches/gajae-code
-lane_switch=$patches/$version-lane-switch.patch
-no_soul=$patches/$version-no-soul.patch
-[[ -f $lane_switch && -f $no_soul ]] || {
+files=("$patches/$version"-*.patch)
+[[ -f ${files[0]} ]] || {
 	echo "gjc-pristine: missing patches for $version in $patches" >&2
 	exit 2
 }
@@ -40,7 +39,7 @@ while IFS= read -r relative; do
 	mkdir -p -- "$dest/$(dirname -- "$relative")"
 	cp -- "$source" "$dest/$relative"
 	count=$((count + 1))
-done < <(grep -h '^+++ b/' "$lane_switch" "$no_soul" | sed 's|^+++ b/||' | sort -u)
+done < <(grep -h '^+++ b/' "${files[@]}" | sed 's|^+++ b/||' | sort -u)
 
 ((count > 0)) || {
 	echo "gjc-pristine: no patched files found in $patches for $version" >&2

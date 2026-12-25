@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
 import {
 	access,
 	chmod,
@@ -17,6 +18,7 @@ import {
 import { basename, dirname, join, sep } from "node:path";
 import { homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
+import awaitHoldPatch0233 from "./patches/gajae-code/0.23.3-await-hold.patch" with { type: "text" };
 import laneSwitchPatch0233 from "./patches/gajae-code/0.23.3-lane-switch.patch" with { type: "text" };
 import noSoulPatch0233 from "./patches/gajae-code/0.23.3-no-soul.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
@@ -40,10 +42,13 @@ interface InstallPatch {
 	readonly text: string;
 }
 
-// Applied in this order. The no-soul patch deletes GJC's built-in <soul> block
-// from the top-level system prompt.
+// Applied in this order, which is the file name order `scripts/swap.sh` and the
+// verify-firstmate doctor hash. The await-hold patch passes `holdAwaitedJobs` on to
+// the session. The no-soul patch deletes GJC's built-in <soul> block from the
+// top-level system prompt.
 const INSTALL_PATCHES: Readonly<Record<string, readonly InstallPatch[]>> = {
 	"0.23.3": [
+		{ name: "await-hold", text: awaitHoldPatch0233 },
 		{ name: "lane-switch", text: laneSwitchPatch0233 },
 		{ name: "no-soul", text: noSoulPatch0233 },
 	],
@@ -63,6 +68,34 @@ function laneSwitchDigest(version: string): string | undefined {
 	const hash = createHash("sha256");
 	for (const patch of patches) hash.update(`${patch.text}\0`);
 	return hash.update(LANE_POLICY_SOURCE).digest("hex");
+}
+
+/**
+ * One line for the owner on the folder that `gjc/current` names, read from the folder's name
+ * and its patch receipt. A receipt that is not this build's reads as unknown, never official.
+ * The running broker may still use the folder that `current` named when it started.
+ */
+export function describeGjcCopy(home: string): string {
+	const { gjcPrefix, gjcCurrent } = homeLayout(home);
+	let dir: string;
+	try {
+		dir = realpathSync(gjcCurrent);
+	} catch {
+		return `gjc/current in ${home} names no folder: unknown.`;
+	}
+	const folder = basename(dir);
+	const [, version = "", id] = /^(\d+\.\d+\.\d+)(\+[0-9a-f]{8})?$/.exec(folder) ?? [];
+	const digest = laneSwitchDigest(version);
+	let receipt: string | undefined;
+	try {
+		if (dir === join(realpathSync(gjcPrefix), folder)) receipt = readFileSync(join(dir, LANE_SWITCH_RECEIPT), "utf8");
+	} catch {
+		// A folder without a receipt is reported as unknown below.
+	}
+	if (digest === undefined || receipt !== digest)
+		return `gjc/current in ${home} names gjc/${folder}: unknown. Its name and patch receipt do not match this build, so its version and patches are not confirmed.`;
+	const patches = installPatches(version)?.map((patch) => patch.name);
+	return `gjc/current in ${home} names the ${id === undefined ? "normal" : "repaired"} folder gjc/${folder}: official version ${version} with our patches ${patches?.join(", ")} (set ${digest.slice(0, 8)}).`;
 }
 
 async function defaultRunner(command: readonly string[], cwd: string): Promise<GjcInstallRunResult> {
@@ -321,8 +354,8 @@ export async function pointGjcCurrent(home: string, name: string): Promise<void>
 }
 
 /**
- * Point gjc/current at a verified install of `version`. When the only install is the one
- * already running it stays, verified or not. Returns true when `current` moved.
+ * Point gjc/current at a verified install of `version`, and throw when none verifies.
+ * Returns true when `current` moved.
  */
 export async function flipGjcPin(options: {
 	readonly home: string;
@@ -336,9 +369,11 @@ export async function flipGjcPin(options: {
 	const names = await installedDirs(gjcPrefix, version, running);
 	if (names.length === 0)
 		throw new Error(`pinned gjc version ${version} is not installed (current: ${running ?? "unknown"})`);
-	const verified = await firstVerified(gjcPrefix, names, version, options.runner ?? defaultRunner);
-	const target = verified ?? (names.length === 1 && names[0] === running ? running : undefined);
-	if (target === undefined) throw new Error(`no install of gjc ${version} verifies: ${names.join(", ")}`);
+	const target = await firstVerified(gjcPrefix, names, version, options.runner ?? defaultRunner);
+	if (target === undefined)
+		throw new Error(
+			`no install of gjc ${version} verifies: ${names.join(", ")}; run \`gajaeway update --force\` to install one`,
+		);
 	if (target === running) return false;
 	await pointGjcCurrent(home, target);
 	return true;

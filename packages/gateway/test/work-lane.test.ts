@@ -4259,6 +4259,44 @@ for (const code of ["output_pending", "transport_error"] as const) {
 	});
 }
 
+test("FirstMate attempt that gjc stopped at its deadline settles after the ordinary reads and admits no correction", async () => {
+	let clock = Date.now();
+	const f = await firstmateFixture({ now: () => clock });
+	const start = await startWorker(f);
+	expect(f.port.sends[0]).toMatchObject({ opRef: start.opRef, holdAwaitedJobs: true });
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	Object.assign(f.port, { turnRunning: async () => false });
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "failed",
+			commandId: "command-1",
+			turnId: "turn-1",
+			clientRef: input.opRef,
+			startedAt: clock,
+			terminalAt: clock + 1,
+			receiptState: "missing",
+			error: { code: "prompt_deadline_exceeded" },
+		},
+		summaryCompleted: true,
+	});
+	const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+	await until(() => {
+		clock += 1_000;
+		return runtime().settledAt !== null;
+	});
+	expect(runtime()).toMatchObject({
+		terminal: { reasonCode: "prompt_deadline_exceeded" },
+		output: { disposition: "unavailable", reads: 3 },
+	});
+	expect(f.job().attempts.at(-1)?.endedAt).toBeDefined();
+	// The helpers that gjc stopped may still be unwinding, so no correction may follow this attempt.
+	await expect(f.manager.startFirstmateCorrection(correctionInput(f, start.opRef))).rejects.toMatchObject({
+		detail: { reason: "correction_predecessor_not_settled" },
+	});
+	expect(f.port.sends).toHaveLength(1);
+});
+
 test("FirstMate force retirement with a never-settled receipt settles its output as unavailable", async () => {
 	const f = await firstmateFixture();
 	const start = await startWorker(f);

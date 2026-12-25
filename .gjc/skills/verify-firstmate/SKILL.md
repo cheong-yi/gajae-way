@@ -52,7 +52,15 @@ The guard prints the path only when it accepts the test home and exits 2 otherwi
 .gjc/skills/verify-firstmate/scripts/doctor-test-home.sh
 ```
 
-Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, the installed system prompt has no `<soul>` block, the daemon binary, that the daemon started after `config.json`, and that `config.json` and `broker/agent/config.yml` match the saved copy from `config-guard.sh save`. On a test home without a saved copy, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` once first.
+Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, the installed system prompt has no `<soul>` block, the OpenSnitch rule `100-app-gajaeway-gjc.json` (when this host has it) accepts the session-host command of the gjc folder in use, the daemon binary, that the daemon started after `config.json`, and that `config.json` and `broker/agent/config.yml` match the saved copy from `config-guard.sh save`. On a test home without a saved copy, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` once first.
+
+## Network
+
+Never judge the network with `curl` on this host. The firewall decides per program and command line, so `curl` may fail where gjc works, and the reverse. Read `/var/log/opensnitchd.log` for the denied connection and the process command it names.
+
+## Repaired copy, on every release
+
+A release is not verified until `.gjc/skills/verify-firstmate/scripts/fresh-reply-check.sh RUN_ID` exits 0 while the test home runs a repaired copy, `gjc/X.Y.Z+<8 hex>`. The steps are in `features/repaired-copy.md`. A reused session, a ready gateway or a `curl` answer does not replace it.
 
 ## Deterministic command
 
@@ -132,6 +140,7 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 - `gw.sh ARGS...` is the host-shell CLI entry point: it runs the test home's `bin/gajaeway --socket <test home>/gateway.sock ARGS...` after `test-home-guard.sh`. Use it for every host-shell CLI call in a drive. It refuses `--socket` (exit 2) because it owns the destination, and refuses any subcommand outside its allowlist (exit 2): `status`, `work start|status|jobs|inspect|directive|approve|retire|dispose`, `monitors add|inspect|list|remove`, and `--help` or `--version`.
 
 - `doctor-test-home.sh [test-home]` reads the deployment and writes nothing.
+- `fresh-reply-check.sh RUN_ID [--wait SECONDS]` starts one new lane on a repaired gjc copy and makes one model call. It passes when a model answers in that new session and the session host's command line names the folder that `gjc/current` resolves to. It refuses the normal folder (exit 2).
 - `disposable-repo.sh create [--local-origin] <absolute-path>` creates a repository with no remotes and one setup commit. `--local-origin` adds an empty bare `origin` at `<path>.origin/<basename>.git`, so the origin's repository name, and the pane's repo slug, is the path's basename. The correction drive and the pane-parent drive use it. `destroy` removes only a repository this helper created, and its local origin.
 - `correction-evidence.sh --lane NAME --session ID --prior OP_REF --since <UTC ISO>` checks that a correction kept the session id, appended a new attempt to the same JSONL, and created no replacement session. Exit codes are in the script header.
 - `live-evidence.sh --since <UTC ISO> [test-home]` reads session logs and work status.
@@ -142,7 +151,7 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 - `fake-red-checks-gh.sh` is a test-only `gh` for the red-report drive. It answers the first head it sees red in a repository marked `verify-gajaeway-fake-red-checks`, with a log that names the marker's line, and every later head green, so the pane's correction can settle `done`.
 - `operator-post.py thread <name> <file>|reply <thread-id> <file>|read <thread-id> [after-id]|channel <thread-id>` is the operator-bot stand-in for a human mention. It reads the text from a file, so the shell never expands the mandate, and it never prints the bot credential. Drive files hold the text without a mention: the script adds `<@TEST_BOT>` only when the text does not already start with it. `thread` handles the test gateway opening the mention's thread first. `channel` prints a thread's `parent_id`. The operator identity is the production bot; it may post only in the test channel.
 - `config-guard.sh save|restore|check` snapshots, restores or compares the test home's `config.json` and `broker/agent/config.yml` against `/home/cheongnet/gajaeway/verify-scratch/verify-firstmate-config-baseline` (override with `VERIFY_FIRSTMATE_CONFIG_BASELINE`). `save` refuses when the current file differs from an existing saved copy.
-- `gjc-pristine.sh <version> [dest]` installs the unpatched `@gajae-code/coding-agent` and `@gajae-code/agent-core` at that version in a temporary directory and copies the files the embedded lane-switch and no-soul patches touch to `dest`, default `/home/cheongnet/gajaeway/verify-scratch/gjc-lane-switch-<version>-pristine`. `packages/cli/test/gjc-install.test.ts` applies the patches to that copy.
+- `gjc-pristine.sh <version> [dest]` installs the unpatched `@gajae-code/coding-agent` and `@gajae-code/agent-core` at that version in a temporary directory and copies the files the embedded patches touch to `dest`, default `/home/cheongnet/gajaeway/verify-scratch/gjc-lane-switch-<version>-pristine`. `packages/cli/test/gjc-install.test.ts` applies the patches to that copy.
 - `pane-order-check.sh` runs the local pane-order, pane-claim and pane-parent unit tests. Exit 0 is those tests. It does not prove a live Discord `parent_id`.
 - `uncertain-receipt-check.sh` runs the local unit tests for a FirstMate attempt with an uncertain receipt: it stays open, is re-read slowly, is never resent, and settles on a late receipt. Exit 0 is those tests. It does not prove a live uncertain receipt.
 
