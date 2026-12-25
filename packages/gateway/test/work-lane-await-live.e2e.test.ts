@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { originKey } from "@gajae-gateway/protocol";
@@ -150,6 +150,12 @@ async function liveLane(helper: Helper) {
 		if (daemon.exitCode !== null) console.error(await Bun.file(join(root, "broker.err")).text());
 		daemon.kill("SIGTERM");
 		await daemon.exited;
+		// Session hosts outlive their broker. The scratch agent folder in their environment marks this test's own.
+		for (const pid of (await readdir("/proc")).filter((name) => /^\d+$/.test(name))) {
+			const environ = await readFile(`/proc/${pid}/environ`, "utf8").catch(() => "");
+			if (Number(pid) !== process.pid && environ.split("\0").includes(`GJC_CODING_AGENT_DIR=${agentDir}`))
+				process.kill(Number(pid), "SIGKILL");
+		}
 	});
 	const broker = new GlobalGjcClient({ executable: executable!, agentDir, cwd: repo, log: () => {} });
 	await waitForBroker("preflight", () => broker.preflight(), { initialMs: 200, deadlineMs: 30_000, log: () => {} });
