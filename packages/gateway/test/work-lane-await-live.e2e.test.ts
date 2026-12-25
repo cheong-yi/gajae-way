@@ -26,21 +26,28 @@ afterEach(async () => {
 });
 
 type Helper = "ok" | "fail" | "never";
+/** Where gjc compacts and then continues the same turn: before the launch, or on the first request after it. */
+type Compact = "mid-run" | "overflow" | "after launch";
+const SUMMARY = "SUMMARY_OF_EARLIER_WORK";
 
-function scriptedModel(helper: Helper) {
+function scriptedModel(helper: Helper, compact?: Compact) {
 	const calls: string[] = [];
 	let release: () => void = () => {};
 	const released = new Promise<void>((resolve) => (release = resolve));
-	const chunk = (delta: object, finish: string | null) =>
+	let pause: () => void = () => {};
+	const pausing = new Promise<void>((resolve) => (pause = resolve));
+	const chunk = (delta: object, finish: string | null, promptTokens = 3000) =>
 		`data: ${JSON.stringify({
 			id: `c${calls.length}`,
 			object: "chat.completion.chunk",
 			created: 1,
 			model: "fake",
 			choices: [{ index: 0, delta, finish_reason: finish }],
-			...(finish ? { usage: { prompt_tokens: 3000, completion_tokens: 20, total_tokens: 3020 } } : {}),
+			...(finish
+				? { usage: { prompt_tokens: promptTokens, completion_tokens: 20, total_tokens: promptTokens + 20 } }
+				: {}),
 		})}\n\n`;
-	const reply = (content: string, tool?: { name: string; args: unknown }) =>
+	const reply = (content: string, tool?: { name: string; args: unknown }, promptTokens?: number) =>
 		new Response(
 			chunk(
 				tool
@@ -58,7 +65,7 @@ function scriptedModel(helper: Helper) {
 					: { role: "assistant", content },
 				null,
 			) +
-				chunk({}, tool ? "tool_calls" : "stop") +
+				chunk({}, tool ? "tool_calls" : "stop", promptTokens) +
 				"data: [DONE]\n\n",
 			{ headers: { "content-type": "text/event-stream" } },
 		);
@@ -73,6 +80,12 @@ function scriptedModel(helper: Helper) {
 			};
 			const text = JSON.stringify(body.messages);
 			const tools = body.tools?.map((tool) => tool.function.name) ?? [];
+			if (text.includes("PAUSABLE_HELPER") && !text.includes("PARENT_TASK")) {
+				calls.push("pausable-helper");
+				await pausing;
+				// A helper pauses after its tool call.
+				return reply("", { name: "read", args: { path: "." } });
+			}
 			if (text.includes("HELPER_ASSIGNMENT") && !text.includes("PARENT_TASK")) {
 				calls.push("helper");
 				await released;
@@ -88,30 +101,60 @@ function scriptedModel(helper: Helper) {
 				calls.push("other");
 				return reply("ready");
 			}
+			if (compact && tools.length === 0) {
+				calls.push("summary");
+				return reply(`PARENT_TASK ${SUMMARY}`);
+			}
 			if (!tools.includes("task") && calls.length < 3) {
 				calls.push("parent-activate");
-				return reply("", { name: "search_tool_bm25", args: { query: "task launch subagents", limit: 5 } });
+				return reply(
+					"",
+					{ name: "search_tool_bm25", args: { query: "task launch subagents", limit: 5 } },
+					compact === "mid-run" ? 95_000 : undefined,
+				);
 			}
-			const launched = text.includes("HELPER_ASSIGNMENT");
-			calls.push(launched ? "parent-final" : "parent-launch");
-			if (launched) return reply(FINAL);
-			return reply("", {
-				name: "task",
-				args: {
-					agent: "executor",
-					tasks: [{ id: "Helper", description: "helper", assignment: "HELPER_ASSIGNMENT: reply.", await: true }],
-				},
-			});
+			if (compact === "overflow" && !calls.includes("summary")) {
+				calls.push("parent-overflow");
+				return Response.json(
+					{ error: { message: "maximum context length is 100000 tokens", code: "context_length_exceeded" } },
+					{ status: 400 },
+				);
+			}
+			if (text.includes("PAUSE_THE_HELPER")) {
+				if (calls.includes("parent-pause")) pause();
+				else {
+					calls.push("parent-pause");
+					const id = text.match(/\d+-Pausable/)?.[0] ?? "Pausable";
+					return reply("", { name: "subagent", args: { action: "pause", ids: [id] } });
+				}
+			}
+			const pausable = text.includes("LAUNCH_PAUSABLE");
+			const launch = pausable ? "parent-launch-pausable" : "parent-launch";
+			if (calls.includes(launch)) {
+				calls.push(text.includes(SUMMARY) ? "parent-final-after-summary" : "parent-final");
+				return reply(FINAL);
+			}
+			if (compact && compact !== "after launch") expect(text).toContain(SUMMARY);
+			calls.push(launch);
+			const task = pausable
+				? { id: "Pausable", assignment: "PAUSABLE_HELPER: read, then reply." }
+				: { id: "Helper", assignment: "HELPER_ASSIGNMENT: reply." };
+			return reply(
+				"",
+				{ name: "task", args: { agent: "executor", tasks: [{ ...task, description: "helper", await: true }] } },
+				compact === "after launch" ? 95_000 : undefined,
+			);
 		},
 	});
 	cleanups.push(() => {
 		release();
+		pause();
 		return server.stop(true);
 	});
 	return { calls, release, port: server.port };
 }
 
-async function liveLane(helper: Helper) {
+async function liveLane(helper: Helper, compact?: Compact) {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "aw-")));
 	cleanups.push(() => rm(root, { recursive: true, force: true }));
 	const agentDir = join(root, "agent");
@@ -129,7 +172,7 @@ async function liveLane(helper: Helper) {
 	git("init", "-q", "--bare", join(root, "origin.git"));
 	git("remote", "add", "origin", join(root, "origin.git"));
 	git("push", "-q", "-u", "origin", "main");
-	const model = scriptedModel(helper);
+	const model = scriptedModel(helper, compact);
 	await writeFile(
 		join(agentDir, "models.yml"),
 		`providers:\n  fake:\n    baseUrl: http://127.0.0.1:${model.port}/v1\n    apiKeyEnv: FAKE_KEY\n    api: openai-completions\n    auth: apiKey\n    models:\n      - id: fake\n        input: [text]\n        contextWindow: 100000\n        maxTokens: 4096\n`,
@@ -138,7 +181,7 @@ async function liveLane(helper: Helper) {
 	await writeFile(
 		join(agentDir, "config.yml"),
 		// The shortest limits gjc accepts. The hard cap must outlast the idle limit to be told apart from it.
-		"modelRoles:\n  default: fake/fake\nsdk:\n  promptDeadlineMs: 60000\n  promptMaxRuntimeMs: 100000\n",
+		"modelRoles:\n  default: fake/fake\nsdk:\n  promptDeadlineMs: 60000\n  promptMaxRuntimeMs: 100000\ncompaction:\n  keepRecentTokens: 1\n",
 	);
 	// Nothing else is inherited: a lane's shell carries the GJC_* paths of the live broker.
 	const env = {
@@ -313,24 +356,36 @@ const describeAttempt = (live: Live, opRef: string) => {
 
 for (const firstmate of [false, true]) {
 	const kind = firstmate ? "FirstMate round" : "ordinary lane";
-	for (const [name, helper, restart] of [
-		["a helper that finishes", "ok", false],
-		["a helper that fails", "fail", false],
-		["a gateway restart while waiting", "ok", true],
+	for (const [name, helper, during, compact] of [
+		["a helper that finishes", "ok", undefined, undefined],
+		["a helper that fails", "fail", undefined, undefined],
+		["a gateway restart while waiting", "ok", "restart", undefined],
+		["a helper launched after a mid-run compaction", "ok", undefined, "mid-run"],
+		["a helper launched after a context overflow", "ok", undefined, "overflow"],
+		["a compaction once the helper is done", "ok", undefined, "after launch"],
+		["a steer that compacts while waiting", "ok", "steer", "after launch"],
 	] as const)
 		liveTest(
 			`${kind}: ${name}`,
 			async () => {
-				const live = await liveLane(helper);
+				const live = await liveLane(helper, compact);
 				const opRef = await start(live, firstmate);
 				await until(
 					() => live.model.calls.includes("helper"),
 					() => describeAttempt(live, opRef),
 				);
+				if (during === "steer") {
+					const { sessionId, cwd } = live.db.work.workAttemptGet(opRef)!;
+					await live.port.steer({ sessionId, repo: cwd, text: "PARENT_TASK: status?", clientRef: "steer-1" });
+					await until(
+						() => live.model.calls.includes("parent-final-after-summary"),
+						() => describeAttempt(live, opRef),
+					);
+				}
 				// Longer than the observer's fallback poll: the attempt must still be open and clean.
 				await Bun.sleep(7_000);
 				expect(live.db.work.workAttemptGet(opRef)).toMatchObject({ settledAt: null, terminal: null });
-				if (restart) await live.restart();
+				if (during === "restart") await live.restart();
 				live.model.release();
 				await until(
 					() => live.db.work.workAttemptGet(opRef)?.settledAt !== null,
@@ -339,6 +394,7 @@ for (const firstmate of [false, true]) {
 				const runtime = live.db.work.workAttemptGet(opRef)!;
 				expect(runtime.terminal?.reasonCode).toBe("end_turn");
 				expect(runtime.output).toMatchObject({ disposition: "available", excerpt: FINAL });
+				if (compact) expect(live.model.calls).toContain("summary");
 			},
 			180_000,
 		);

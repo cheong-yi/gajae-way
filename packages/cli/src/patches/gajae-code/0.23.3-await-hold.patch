@@ -77,16 +77,18 @@
  									return session;
 --- a/coding-agent/src/session/agent-session.ts
 +++ b/coding-agent/src/session/agent-session.ts
-@@ -5055,6 +5055,8 @@
+@@ -5055,6 +5055,10 @@
  		});
  	});
  	#activeHeldAwaitedTurn = false;
++	/** Epoch of the last held prompt. A continuation of that turn keeps the epoch, so it is held too. */
++	#heldTurnEpoch: number | undefined;
 +	/** Last time a turn was held for awaited jobs; Infinity while it still is. */
 +	awaitedHoldAt = 0;
  	#deferHeldAwaitedResults = false;
  	#awaitedResultPending = false;
  	#awaitedResultGeneration = 0;
-@@ -9263,6 +9265,13 @@
+@@ -9236,6 +9240,13 @@
  		return this.#ownedAsyncJobManager;
  	}
  
@@ -100,7 +102,7 @@
  	/** One admission policy shared by reminder owners, timers and result delivery. */
  	get isAwaitingJobs(): boolean {
  		return this.#awaitedJobs.holding || this.#awaitedResultPending;
-@@ -9353,6 +9362,7 @@
+@@ -9326,6 +9337,7 @@
  		const unsubscribe = this.#ownedAsyncJobManager?.onChange(wake);
  		signal.addEventListener("abort", wake, { once: true });
  		this.emitNotice("info", "Waiting for awaited jobs.", "awaited-jobs-wait");
@@ -108,7 +110,7 @@
  		try {
  			while (!signal.aborted && this.#awaitedJobs.holding && !this.#awaitedJobs.ready) {
  				// The loop already polled steering. Promote accepted user input through
-@@ -9393,6 +9403,7 @@
+@@ -9366,6 +9378,7 @@
  		} finally {
  			unsubscribe?.();
  			signal.removeEventListener("abort", wake);
@@ -116,3 +118,41 @@
  			this.emitNotice("info", "Awaited job wait released.", "awaited-jobs-resume");
  		}
  	}
+@@ -11920,7 +11933,8 @@
+ 							"prompt",
+ 							async () => {
+ 								const canContinue = (): boolean => {
+-									if (this.isAwaitingJobs && !options?.continueQueuedOnly) {
++									const held = this.#heldTurnEpoch === this.#promptGeneration;
++									if (this.isAwaitingJobs && !options?.continueQueuedOnly && !held) {
+ 										skip("queue_drained");
+ 										return false;
+ 									}
+@@ -12200,7 +12214,16 @@
+ 	}
+ 
+ 	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
+-		return this.agent.continue(options, this.#isCleanupWarning);
++		const held = this.#heldTurnEpoch === this.#promptGeneration;
++		const onRunAccepted: AgentPromptOptions["onRunAccepted"] = (handle, acceptance) => {
++			// Compaction and retries continue the turn. Queued input that starts its own run does not.
++			if (held && (options.maintenanceContinuation || !acceptance.consumedQueuedMessages.length)) {
++				this.#deferHeldAwaitedResults = false;
++				this.#activeHeldAwaitedTurn = true;
++			}
++			options.onRunAccepted?.(handle, acceptance);
++		};
++		return this.agent.continue({ ...options, onRunAccepted }, this.#isCleanupWarning);
+ 	}
+ 
+ 	#stripOverflowFailedTurnForRetry(): void {
+@@ -21254,7 +21277,8 @@
+ 				...(options?.sdkRunToken ? { sdkRunToken: options.sdkRunToken } : {}),
+ 				onRunAccepted: (handle: AttemptRunHandle) => {
+ 					this.#deferHeldAwaitedResults = false;
+-					this.#activeHeldAwaitedTurn = options?.holdAwaitedJobs === true;
++					if (options?.holdAwaitedJobs) this.#heldTurnEpoch = this.#promptGeneration;
++					this.#activeHeldAwaitedTurn = this.#heldTurnEpoch === this.#promptGeneration;
+ 					// Remote input comes only from an explicit `sdkRunRemote`: SDK ingress sets it, a
+ 					// continuation passes its ownership's, a re-submitted queued message its own. A
+ 					// token passed without it fails safe as local input.
