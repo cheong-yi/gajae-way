@@ -645,7 +645,7 @@ A rollback that restores the database loses what was written after the backup. T
 
 ### Release step: the PR watch script
 
-`scripts/swap.sh` does not install `scripts/pr-watch.py`. The PR-watch monitors run their own copy, at the path that their `trigger.command[0]` names. That copy and the gateway must come from the same release. The script reports a merged or closed pull request with exit code 79, and only a gateway that knows the code disables the monitor on it. With an old script the monitor of a finished pull request stays enabled. A gateway of this fork from before exit code 78 takes a run with that code for a failed one. It reports one failure line and drops the real line, so changes on the pull request go unreported. It does know 79. The script and its state file can go back to the earlier release and forward again.
+`scripts/swap.sh` does not install `scripts/pr-watch.py`. The PR-watch monitors run their own copy, at the path that their `trigger.command[0]` names. That copy and the gateway must come from the same release. The script reports a merged or closed pull request with exit code 79, and only a gateway that knows the code disables the monitor on it. With an old script the monitor of a finished pull request stays enabled. A gateway of this fork from before exit code 78 takes a run with that code for a failed one. It reports one failure line and drops the real line, so changes on the pull request go unreported. It does know 79. The script and its state file can go back to the earlier release and forward again. After going back, the earlier script reports each check that still fails once more.
 
 Run this in the release checkout right after `RESULT OK`, with the `STATE` and `BIN` of that swap and its `backups/swap-<stamp>` directory. It asks the gateway for the paths, keeps each old copy in the swap's backup, and replaces each file with one rename. Do not run it after `RESULT ROLLED_BACK`.
 
@@ -674,7 +674,7 @@ B=$STATE/backups/swap-<stamp>
 )
 ```
 
-The block stops at the first failed step with that step's error and a nonzero exit. Only `pr-watch.py: done` means that every copy is in place. After a fix, run the whole block again: it keeps the old copies that it already saved. All old copies are saved before the first one is replaced, so the rollback also works after a partial install. `done` with no `installed` line means that no monitor runs the script. A monitor added later must name the installed copy.
+The block stops at the first failed step with that step's error and a nonzero exit. Only `pr-watch.py: done` means that every copy is in place. After a fix, run the whole block again: it keeps the old copies that it already saved. All old copies are saved before the first one is replaced, so the rollback also works after a partial install. `done` with no `installed` line means that no monitor runs the script. A `realpath` error names a monitor whose script is gone: repair or remove that monitor first. If the block failed before the first `installed` line, a rollback block that finds no `pr-watch-paths` file has nothing to put back. A monitor added later must name the installed copy.
 
 Rollback step: a swap that ends in `RESULT ROLLED_BACK` never reached this step. If you go back to the previous release after it, put the old copies back first, with the same `B`, and then swap the gateway back:
 
