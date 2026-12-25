@@ -71,7 +71,14 @@ async function startGateway(port: ScriptedSessionPort) {
 	const config = gatewayConfig();
 	database = await Store.open(config.dbPath);
 	attachTestBrokerOwnership(database, port, join(directory, "agent"));
-	server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database?.close() });
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort: port,
+		// The restart tests stop with a turn open; it never settles before the stop.
+		personaShutdownDrainMs: 100,
+		onStop: () => database?.close(),
+	});
 	const client = await connect(config.socketPath);
 	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 	for (let attempt = 0; attempt < 60 && client.frames.length < 1; attempt++) await Bun.sleep(5);

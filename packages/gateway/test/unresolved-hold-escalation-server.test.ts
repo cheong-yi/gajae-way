@@ -15,6 +15,8 @@ import { Store } from "../src/store";
 import { ScriptedSessionPort } from "./session-port.fake";
 
 const MINUTE = 60_000;
+/** The held turn never settles, so every stop waits this long. */
+const SHUTDOWN_DRAIN_MS = 100;
 let home = "";
 let server: GatewayServer | undefined;
 
@@ -112,7 +114,13 @@ test("a fresh epoch after escalation never re-renders the held request or its cl
 		}),
 	);
 
-	server = await startUnixServer({ config, database: db, sessionPort: port, onStop: () => db.close() });
+	server = await startUnixServer({
+		config,
+		database: db,
+		sessionPort: port,
+		personaShutdownDrainMs: SHUTDOWN_DRAIN_MS,
+		onStop: () => db.close(),
+	});
 	for (let i = 0; i < 400 && !port.sends.some((send) => send.sessionId === "session-1"); i++) await Bun.sleep(5);
 	const fresh = port.sends.find((send) => send.sessionId === "session-1");
 	expect(fresh).toBeDefined();
@@ -253,6 +261,7 @@ for (const state of ["bound", "accepted"] as const) {
 			database: opened,
 			sessionPort: f.port,
 			workspace: f.workspace,
+			personaShutdownDrainMs: SHUTDOWN_DRAIN_MS,
 			onStop: () => opened.close(),
 		});
 		await until(() => f.port.sends.some((send) => send.sessionId === "session-1"));
@@ -304,6 +313,7 @@ test("a late answer settled after a restart commits only the context its prompt 
 		database: first,
 		sessionPort: f.port,
 		workspace: f.workspace,
+		personaShutdownDrainMs: SHUTDOWN_DRAIN_MS,
 		onStop: () => first.close(),
 	});
 	await until(() => first.bindings.getSessionRecord(f.originKey)?.epoch === 1);
@@ -321,6 +331,7 @@ test("a late answer settled after a restart commits only the context its prompt 
 		database: second,
 		sessionPort: f.port,
 		workspace: f.workspace,
+		personaShutdownDrainMs: SHUTDOWN_DRAIN_MS,
 		onStop: () => second.close(),
 	});
 	await until(() => second.inbox.turnRow(heldOpRef)?.turn_state === "done");
@@ -381,6 +392,7 @@ test("a queued message the held prompt carried as context is closed as its input
 		database: db,
 		sessionPort: f.port,
 		workspace: f.workspace,
+		personaShutdownDrainMs: SHUTDOWN_DRAIN_MS,
 		onStop: () => db.close(),
 	});
 	await until(() => f.port.sends.some((send) => send.sessionId === "session-1"));

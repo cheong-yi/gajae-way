@@ -418,6 +418,10 @@ export interface GatewayServerOptions {
 	readonly stallCheckIntervalMs?: number;
 	/** Test seam for bounded persona recovery deadlines; production uses the system clock. */
 	readonly personaNow?: () => number;
+	/** Test seam for the shutdown wait on open persona turns; production waits up to 15s. */
+	readonly personaShutdownDrainMs?: number;
+	/** Test seam for the delay before an autonomous run's notice; production waits 3s. */
+	readonly agentRunNoticeDelayMs?: number;
 	/** Test seam for periodic delivery recovery; production sweeps every 15s. */
 	readonly deliverySweepIntervalMs?: number;
 	/** Test seam for the periodic persona/lane reconciliation sweep; production runs it every 60s. */
@@ -1396,6 +1400,8 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		sessionModel: options.config.model,
 		stallTimeoutMs: options.config.stallTimeoutMs,
 		...(options.personaNow ? { now: options.personaNow } : {}),
+		shutdownDrainMs: options.personaShutdownDrainMs,
+		agentRunNoticeDelayMs: options.agentRunNoticeDelayMs,
 		maxLiveHosts: options.config.sessions?.maxLiveHosts,
 		hostIdleRetireMs: options.config.sessions?.idleRetireMs,
 		busyStallMs: options.config.sessions?.busyStallMs,

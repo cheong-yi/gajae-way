@@ -14,6 +14,8 @@ import { initializeTestBrokerAuthority } from "./session-port.fake";
 
 const ORIGIN = { platform: "telegram", kind: "dm", conversationId: "8390645913", peerId: "8390645913" } as const;
 const KEY = originKey(ORIGIN);
+/** Long enough for a scripted turn to settle before the notice fires, as it does with the 3s default. */
+const NOTICE_DELAY_MS = 250;
 let home = "";
 let server: GatewayServer | undefined;
 let broker: GlobalGjcClient | undefined;
@@ -45,6 +47,8 @@ async function fixture(
 		host: ReturnType<typeof testOnlyBrokerDependencies>,
 	) => "task" | "monitor" | undefined,
 	reconcileIntervalMs?: number,
+	/** `null` leaves the production default. */
+	agentRunNoticeDelayMs: number | null = NOTICE_DELAY_MS,
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-agent-run-"));
 	const config: GatewayConfig = {
@@ -95,6 +99,7 @@ async function fixture(
 			database: db,
 			sessionPort: port,
 			...(reconcileIntervalMs ? { reconcileIntervalMs } : {}),
+			...(agentRunNoticeDelayMs === null ? {} : { agentRunNoticeDelayMs }),
 		});
 		const socket = await Bun.connect({ unix: config.socketPath, socket: { data() {} } });
 		restore.push(() => socket.end());
@@ -160,9 +165,12 @@ async function fixture(
 
 test("delayed notices use the completed human turn, not later internal reports", async () => {
 	const seed = "작업을 부탁합니다";
-	const f = await fixture(0, "완료", 128, seed);
+	const f = await fixture(0, "완료", 128, seed, undefined, undefined, null);
+	const endedAt = performance.now();
 	f.wake();
 	await until(() => f.notices().length === 1);
+	// This test keeps the 3s default; the others shorten it.
+	expect(performance.now() - endedAt).toBeGreaterThan(2_900);
 	expect(f.notices()[0]!.body).toContain("[게이트웨이 알림]");
 	expect(f.db.inbox.latestHumanBody(KEY)).toBe(seed);
 });
@@ -229,7 +237,7 @@ test("raw and positioned correlated ends from another relay never enqueue a noti
 	});
 	f.chat("successor-gateway-turn");
 	await until(() => f.host.submitted.length === 2 && f.db.inbox.nonterminalTurns(KEY).length === 0);
-	await Bun.sleep(3_100);
+	await Bun.sleep(2 * NOTICE_DELAY_MS);
 	expect(f.notices()).toHaveLength(0);
 	expect(f.logs.filter((line) => line.startsWith("agent_run_autonomous_end "))).toHaveLength(0);
 });
@@ -310,7 +318,7 @@ test("bare uncorrelated end without an autonomous start is attributed to nobody 
 	const f = await fixture();
 	f.host.endAgentRun(f.sessionId);
 	await until(() => f.logs.some((line) => line.startsWith("agent_run_unattributed_end ")));
-	await Bun.sleep(3_100);
+	await Bun.sleep(2 * NOTICE_DELAY_MS);
 	expect(f.notices()).toHaveLength(0);
 });
 
