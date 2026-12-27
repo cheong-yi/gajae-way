@@ -33,6 +33,7 @@ import {
 	type WorkInspectParams,
 	type WorkInspectResult,
 	type WorkProgressResult,
+	type WorkQuarantineLiftResult,
 	type WorkQueueAddParams,
 	type WorkQueueAddResult,
 	type WorkQueueLimitResult,
@@ -68,11 +69,18 @@ import {
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "@gajae-gateway/subsession";
-import type { GjcModelSelection, WorkCommonsConfig } from "../config";
+import { DEFAULT_WORK_HELD_WAIT_LIMIT_MS, type GjcModelSelection, type WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
+import { probeLaneGitHubAuth } from "../guard/gh-guard";
 import { withMainThreadOperation } from "../main-thread-activity";
 import { MONITOR_REPORT_MESSAGE_ID_PREFIX } from "../monitors/propagate";
 import { verifyOperatorToken } from "../operator-auth";
+import {
+	monitorRepoFollowupTokens,
+	normalizeRepositoryIdentity,
+	repositoryIdentitiesMatch,
+	repositoryTokenMatchesIdentity,
+} from "../repository-identity";
 import {
 	BrokerAuthorityError,
 	type FirstmateAssignment,
@@ -96,6 +104,7 @@ import {
 	unresolvedTerminalReceipt,
 	WORK_OUTCOME_TOKENS,
 	type WorkAttemptAdmission,
+	type WorkAttemptHeldWaitAbort,
 	type WorkAttemptOutputProof,
 	type WorkAttemptPatch,
 	type WorkAttemptRuntime,
@@ -228,6 +237,8 @@ const reasons = new Set([
 ]);
 /** The lane policy's hidden custom message; its content names the outcome. */
 const LANE_NOTICE_TYPE = "prewalk-notice";
+const isLaneNoticeFrame = (frame: { readonly rawKind: string; readonly payload: Record<string, unknown> }): boolean =>
+	frame.rawKind === "message_end" && frame.payload.customType === LANE_NOTICE_TYPE;
 /** Minimum spacing between streamed-frame activity writes for one attempt. */
 const ACTIVITY_TOUCH_MS = 1_000;
 const HOST_LOST_GRACE_MS = 30_000;
@@ -236,6 +247,7 @@ const HOST_LOST_GRACE_MS = 30_000;
  * fast read budget. The attempt stays open and the prompt is never resent (#827's rule).
  */
 const FIRSTMATE_RECEIPT_RECHECK_MS = 60_000;
+const HELD_ABORT_ESCALATE_AFTER = 3;
 /** Conversation platforms a lane report can be admitted into as an internal turn. */
 const PERSONA_PARENT_PLATFORMS: readonly string[] = ["discord", "slack", "telegram", "loopback"];
 
@@ -607,6 +619,62 @@ interface Observer {
 	wakeRequested?: boolean;
 	touchedAt?: number;
 	turnEndObservedAt?: string;
+	/** Elapsed time of completed awaited-jobs holds in this attempt. */
+	heldWaitMs?: number;
+	/** Start of the open awaited-jobs hold, cleared on `awaited-jobs-resume`. */
+	heldSince?: number;
+	/** Cumulative held time crossed the limit during the open hold. */
+	heldExceeded?: boolean;
+	/**
+	 * Monotonic generation of the observed hold state. Every awaited-jobs notice
+	 * receipt (applied or deferred while an abort is in flight) and every lost
+	 * watch boundary advances it, so an abort can prove it still targets the same
+	 * open hold after its asynchronous broker effect returns.
+	 */
+	heldGeneration?: number;
+	/** Host turn identity the open held-wait abort is bound to. */
+	heldTurnId?: string;
+	/** An operator abort for the open hold is awaiting its broker effect. */
+	heldAbortInFlight?: boolean;
+	/** Hold notices received while the abort effect is in flight, applied after it settles. */
+	pendingHeldNotices?: Array<"awaited-jobs-wait" | "awaited-jobs-resume">;
+	/** gjc acknowledged `turn.abort` with `turn: "stopped"` and `ownedWork: "stopped"`. */
+	heldAbortAcknowledged?: boolean;
+	/**
+	 * Recovery found a durable held-wait abort intent whose outcome was never
+	 * persisted. It is unresolved until the saved idempotency request replays
+	 * with proof that owned work stopped; until then the lane fails closed.
+	 */
+	heldAbortUnresolved?: boolean;
+	/**
+	 * The abort stopped the turn but could not prove owned work terminated
+	 * (`ownedWork` was uncertain or absent). The lane is held for the operator
+	 * instead of settling as a continuable `attempt_ended`.
+	 */
+	heldAbortOwnedUnproven?: boolean;
+	/**
+	 * The abort's broker effect crossed a hold-generation change (a resume or
+	 * lost watch arrived while it was in flight). It is never acknowledged as a
+	 * held-wait limit enforcement; the lane is held for the operator instead.
+	 */
+	heldAbortStale?: boolean;
+	/** Consecutive unacknowledged abort attempts, used to escalate visibly. */
+	heldAbortFailures?: number;
+	/**
+	 * Sequence in the durable abort idempotency key. It advances after a
+	 * definitive no-effect reply or a resumed hold; uncertain retries keep it.
+	 * In-memory is sufficient: a recovered observer has `heldWatchLost` and never
+	 * sends an abort, so a gateway restart cannot reuse a key.
+	 */
+	heldAbortSeq?: number;
+	/** Connection epoch whose awaited-jobs notices this observer can trust. */
+	heldWatchEpoch?: number;
+	/** Relay changed or recovery started mid-attempt: hold state is no longer observable. */
+	heldWatchLost?: boolean;
+	/** An operator escalation for an unenforceable held-wait limit was recorded. */
+	heldEscalated?: boolean;
+	/** A persisted proof loaded for a new observer still needs live execution revalidation before it can settle. */
+	turnEndUnverified?: boolean;
 	/** Earliest next directive reconciliation retry while delivery remains unconfirmed. */
 	directiveRetryAt?: number;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
@@ -693,6 +761,8 @@ export interface WorkLaneManagerOptions {
 	readonly helperRecheckMs?: number;
 	/** How long consecutive host-gone verdicts must persist before a live observer settles `host_lost`. */
 	readonly hostLostGraceMs?: number;
+	/** Held awaited-jobs wait allowed per attempt before the gateway aborts the turn. */
+	readonly heldWaitLimitMs?: number;
 	readonly now?: () => number;
 	readonly checkStatusClient?: CheckStatusClient;
 	/** Closes a FirstMate lane's pane before its owner decision reaches the native retire. */
@@ -1189,9 +1259,9 @@ export class WorkLaneManager {
 		return this.#db.transaction(operation);
 	}
 
-	#job(name: string, required = false): LaneJobRecord | undefined {
+	#job(name: string, required = false, ignoreQuarantine = false): LaneJobRecord | undefined {
 		const { jobId } = laneJobIdentity(name);
-		this.#assertNotQuarantined(jobId, name);
+		if (!ignoreQuarantine) this.#assertNotQuarantined(jobId, name);
 		try {
 			const { jobId, laneKey } = laneJobIdentity(name);
 			const byId = this.#db.work.laneJobJson(jobId);
@@ -1420,6 +1490,64 @@ export class WorkLaneManager {
 		const opRef = this.#job(name)?.attempts.at(-1)?.opRef;
 		return opRef ? this.#db.work.workAttemptGet(opRef) : undefined;
 	}
+	#rawJob(name: string): LaneJobRecord | undefined {
+		const json = this.#db.work.laneJobJson(laneJobIdentity(name).jobId);
+		if (json === undefined) return undefined;
+		try {
+			return parseLaneJobRecord(json);
+		} catch {
+			return undefined;
+		}
+	}
+	#authorizeWorkOperator(callerSessionId: string | undefined, name: string, job = this.#rawJob(name)): string {
+		if (callerSessionId === undefined) return "local-operator";
+		const caller = this.#db.bindings.originForSessionId(callerSessionId);
+		if (!caller || caller.startsWith(WORK_SESSION_PREFIX))
+			throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
+		const attempt = job?.attempts.at(-1);
+		let runtime: WorkAttemptRuntime | undefined;
+		if (attempt?.opRef) {
+			try {
+				runtime = this.#db.work.workAttemptGet(attempt.opRef);
+			} catch {
+				/* Corrupt history falls through to the conversation/operator check. */
+			}
+		}
+		const owner = runtime ? runtimeAuthorizationOwner(runtime) : null;
+		const ownerKey = owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey;
+		const configuredOwner = this.#options.ownerTarget?.();
+		const configuredOwnerKey = configuredOwner ? originKey(configuredOwner) : undefined;
+		if (caller === ownerKey || caller === configuredOwnerKey) return caller;
+		if (this.#monitorCanOperateLane(caller, job)) return caller;
+		throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
+	}
+	#monitorCanOperateLane(caller: string, job: LaneJobRecord | undefined): boolean {
+		let monitorOrigin: OriginRef;
+		try {
+			monitorOrigin = parseOriginKey(caller);
+		} catch {
+			return false;
+		}
+		if (monitorOrigin.platform !== "monitor" || !monitorOrigin.parentId) return false;
+		const monitor = this.#db.monitors.row(monitorOrigin.parentId);
+		if (!monitor) return false;
+		const scope = monitorRepoScope(monitor.name, monitor.event_types_json, monitor.canonical_repository);
+		// The caller's event-type session must itself carry a repo-followup token
+		// that agrees with the validated monitor scope; a contradictory sibling
+		// event session cannot inherit the monitor's canonical repository.
+		if (scope?.identity !== undefined) {
+			const callerTokens = monitorRepoFollowupTokens("", [monitorOrigin.conversationId]);
+			if (callerTokens.length !== 1 || !repositoryTokenMatchesIdentity(callerTokens[0]!, scope.identity)) return false;
+		}
+		const repository = job?.lane.repository?.trim();
+		// A shared publication target is delivery scope, not repo ownership, and a
+		// cwd path or lane name cannot prove repository identity: a repository-less
+		// lane has no durable identity to compare, so a repo-followup monitor can
+		// never dispose it. Only an owning conversation or local operator can.
+		if (!repository || !scope?.identity) return false;
+		const identity = normalizeRepositoryIdentity(repository);
+		return identity !== undefined && repositoryIdentitiesMatch(identity, scope.identity);
+	}
 	#successorProvenance(name: string): WorkAttemptRuntime["successorOf"] {
 		return this.#db.work.workAttemptLinkedByLane(laneJobIdentity(name).laneKey, "successorOf")?.successorOf;
 	}
@@ -1461,6 +1589,41 @@ export class WorkLaneManager {
 		}
 		if (owner === null) return true;
 		return this.#laneOwnerMatchesCurrent(row.parent_name, owner);
+	}
+	#laneReportSourceHeldAbortUnresolved(row: LaneReportRow): boolean {
+		const direct = this.#attemptByOpRef(row.child_op_ref);
+		if (direct) return this.#heldAbortSourceUnresolved(direct);
+		try {
+			const job = this.#job(row.child_name);
+			const event = job?.holdEvents?.find((entry) => entry.id === row.report_id);
+			const source = this.#attemptByOpRef(event?.opRef ?? job?.attempts.at(-1)?.opRef ?? null);
+			return this.#heldAbortSourceUnresolved(source);
+		} catch {
+			return false;
+		}
+	}
+	/**
+	 * A held-wait abort whose outcome is missing, unproven or stale may have left
+	 * owned work running in the shared checkout. Keep its reports parked until the
+	 * broker proves owned work stopped or the operator explicitly resumes the
+	 * source lane (which adds a later attempt to the same job).
+	 */
+	#heldAbortSourceUnresolved(source: WorkAttemptRuntime | undefined): boolean {
+		const abort = source?.heldWaitAbort;
+		if (!abort || abort.outcome === "acknowledged") return false;
+		// A completed end_turn after the hold proves the awaited work settled.
+		if (source?.terminal?.kind === "broker" && source.terminal.reasonCode === "end_turn") return false;
+		return !(source && this.#laneResumedAfter(source));
+	}
+	#laneResumedAfter(source: WorkAttemptRuntime): boolean {
+		try {
+			if (!source.sessionKey.startsWith("work/task/")) return false;
+			const job = this.#job(source.sessionKey.slice("work/task/".length));
+			const index = job?.attempts.findIndex((attempt) => attempt.opRef === source.opRef) ?? -1;
+			return index >= 0 && job !== undefined && job.attempts.length > index + 1;
+		} catch {
+			return false;
+		}
 	}
 	#laneReportBlockedReason(row: LaneReportRow): "source_disposed" | "owner_mismatch" | undefined {
 		if (this.#db.work.laneReportChildDisposed(row.child_name)) return "source_disposed";
@@ -4126,6 +4289,11 @@ export class WorkLaneManager {
 		}
 		const { binding, runtime, notice, helperNotice } = prepared;
 		const opRef = runtime.opRef;
+		// Only the latest attempt can still hold an unresolved wait abort: any later
+		// attempt resolves earlier sources. Read that one attempt to stay within the
+		// bounded provenance budget for long histories.
+		const resumedSource = input.resume ? this.#attemptByOpRef(initialJob.attempts.at(-1)?.opRef ?? null) : undefined;
+		const resumedParents = resumedSource?.parent?.kind === "lane" ? [resumedSource.parent.name] : [];
 
 		if (context.runCall?.active && !this.#detachedOwners.has(context.runCall.owner)) {
 			context.runCall.opRef = opRef;
@@ -4148,13 +4316,15 @@ export class WorkLaneManager {
 			if (correctionFresh) await releaseFresh(correctionFresh);
 			throw error;
 		}
-		return this.#sendPrepared(
+		const started = await this.#sendPrepared(
 			observer,
 			input.text,
 			{ notice: notice?.text, helper: helperNotice },
 			binding.startupModelApplied === true ? undefined : input.model,
 			prompt,
 		);
+		for (const parentName of resumedParents) await this.#drainLaneReports(parentName);
+		return started;
 	}
 	async #sendPrepared(
 		observer: Observer,
@@ -4234,6 +4404,8 @@ export class WorkLaneManager {
 				...(observer.tail ? { relay: observer.tail } : {}),
 				...(fittedPreamble ? { systemPreamble: fittedPreamble } : {}),
 				codingRegister: true,
+				// A `task` launched with `await: true` keeps this attempt's turn open
+				// until its jobs settle, so the attempt ends with the final reply.
 				holdAwaitedJobs: true,
 				...(model ? { model } : {}),
 			};
@@ -4251,6 +4423,7 @@ export class WorkLaneManager {
 				if (!this.#writeCurrent(observer)) throw error;
 				receipt = await this.#port.send(request);
 			}
+			if (receipt.turnId) observer.heldTurnId = receipt.turnId;
 			observer.tail?.correlate(opRef, receipt);
 			accepted = receipt.operationRef === opRef && receipt.sessionId === runtime.sessionId;
 		} catch (error) {
@@ -4283,6 +4456,7 @@ export class WorkLaneManager {
 		if (!accepted && !rejected) {
 			try {
 				statusFromQuery = await this.#query(latest, observer.tail);
+				if (statusFromQuery.turnId) observer.heldTurnId = statusFromQuery.turnId;
 				accepted = provesAcceptance(statusFromQuery);
 				source = "status";
 			} catch {
@@ -4667,6 +4841,220 @@ export class WorkLaneManager {
 		});
 		return result;
 	}
+	async #provenExecutionEnd(job: LaneJobRecord): Promise<boolean> {
+		const attempt = job.attempts.at(-1);
+		if (!attempt) return false;
+		const runtime = this.#db.work.workAttemptGet(attempt.opRef);
+		// A correlated broker terminal receipt persisted with the attempt is proof.
+		if (
+			runtime?.terminal?.kind === "broker" &&
+			hasTerminalReceipt(runtime.terminal.status) &&
+			(runtime.terminal.status?.clientRef === undefined || runtime.terminal.status.clientRef === attempt.opRef)
+		)
+			return true;
+		try {
+			const result = await this.#port.status({
+				sessionId: attempt.sessionId,
+				repo: job.lane.worktreePath,
+				opRef: attempt.opRef,
+			});
+			if (
+				result.operationRef === attempt.opRef &&
+				(result.status.clientRef === undefined || result.status.clientRef === attempt.opRef) &&
+				hasTerminalReceipt(result.status)
+			)
+				return true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			/* unavailable status is not execution-end proof */
+		}
+		try {
+			const live = await this.#port.liveness?.({
+				sessionId: attempt.sessionId,
+				repo: job.lane.worktreePath,
+			});
+			if (
+				live !== undefined &&
+				!live.disowned &&
+				live.unprovenDead !== true &&
+				(live.live === false || (live.live === undefined && live.deleted === true))
+			)
+				return true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			/* unavailable liveness is not execution-end proof */
+		}
+		try {
+			if (
+				(await this.#port.hostExited?.({
+					sessionId: attempt.sessionId,
+					repo: job.lane.worktreePath,
+				})) === true
+			)
+				return true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			/* process-exit probe failure is not proof */
+		}
+		return false;
+	}
+	async quarantineLift(params: unknown, principal?: SessionPrincipal): Promise<WorkQuarantineLiftResult> {
+		const name = parseName(params);
+		const input = params as Record<string, unknown>;
+		const usageFields = ["name", "reason", "evidence", "key", "dryRun", "callerSessionId", "operatorToken"];
+		for (const field of Object.keys(input)) if (!usageFields.includes(field)) invalid(field);
+		for (const field of ["reason", "evidence", "key"])
+			if (
+				typeof input[field] !== "string" ||
+				!(input[field] as string).trim() ||
+				Buffer.byteLength((input[field] as string).trim(), "utf8") > 2048
+			)
+				throw new ProtocolError("invalid_params", `work quarantine lift requires ${field} (1-2048 UTF-8 bytes)`);
+		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
+			throw new ProtocolError("invalid_params", "dryRun must be boolean");
+		// Lifting undoes quarantine fencing, so authority never comes from a routing hint.
+		// A connection that authenticated a hosted session principal is a session caller
+		// even when it omits callerSessionId; only the local operator holding the operator
+		// credential may lift.
+		const authorize = () => {
+			if (principal) {
+				this.#requireCurrentSessionPrincipal(principal);
+				throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
+			}
+			if (input.callerSessionId !== undefined)
+				throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
+			if (!verifyOperatorToken(input.operatorToken))
+				throw new ProtocolError("unauthorized", "work quarantine lift requires a valid operator token");
+		};
+		authorize();
+		const key = (input.key as string).trim();
+		const reason = (input.reason as string).trim();
+		const evidence = (input.evidence as string).trim();
+		const actor = "local-operator";
+		const { jobId, laneKey } = laneJobIdentity(name);
+		this.#live();
+		return this.#port.runExclusive(workSessionKey(name), async () => {
+			this.#live();
+			const validate = () => {
+				authorize();
+				const job = this.#job(name, true, true)!;
+				if (this.#db.bindings.getSessionRecord(workSessionKey(name))?.sessionId)
+					throw new ProtocolError("invalid_params", "quarantine lift requires an unbound lane");
+				const quarantine = this.#db.bindings.quarantineRow("work", jobId);
+				if (!quarantine)
+					throw new ProtocolError("invalid_params", "work lane is not quarantined", {
+						reasonCode: "not_quarantined",
+						name,
+					});
+				const active = this.#db.bindings.activeQuarantineLift("work", jobId);
+				if (active) {
+					if (
+						active.quarantineCutoverId !== quarantine.cutoverId ||
+						active.key !== key ||
+						active.reason !== reason ||
+						active.evidence !== evidence ||
+						active.actor !== actor
+					)
+						throw new ProtocolError("invalid_params", "conflicting quarantine lift");
+					return { job, quarantine, active };
+				}
+				const attempt = job.attempts.at(-1);
+				if (
+					!attempt ||
+					!attempt.endedAt ||
+					!attempt.endState ||
+					["running", "accepted"].includes(attempt.endState) ||
+					this.#db.work.workAttemptOpenByLane(laneKey, true) ||
+					this.#admissions.has(name)
+				)
+					throw new ProtocolError("invalid_params", "quarantine lift requires a settled attempt", {
+						reasonCode: "quarantine_lift_attempt_open",
+						name,
+					});
+				if (
+					this.#db.bindings.hasPendingBrokerOperation("turn.prompt", JSON.stringify([attempt.sessionId, attempt.opRef]))
+				)
+					throw new ProtocolError("invalid_params", "quarantine lift attempt dispatch pending");
+				return { job, quarantine, active: undefined };
+			};
+			let state = validate();
+			let provenOpRef: string | undefined;
+			if (!state.active) {
+				const attempt = state.job.attempts.at(-1)!;
+				const runtime = this.#db.work.workAttemptGet(attempt.opRef);
+				// Completed is the only terminal ledger end state recorded from a broker
+				// receipt. Terminal-uncertain/recovery-indeterminate history needs fresh
+				// terminal or host-exit proof before this checkout can be reused.
+				const proven =
+					attempt.endState === "completed" && runtime === undefined ? true : await this.#provenExecutionEnd(state.job);
+				if (!proven)
+					throw new ProtocolError("invalid_params", "quarantine lift execution end unproven", {
+						reasonCode: "quarantine_lift_execution_unproven",
+						name,
+					});
+				provenOpRef = attempt.opRef;
+			}
+			const publicLift = (lift: {
+				readonly liftId: number;
+				readonly subjectId: string;
+				readonly quarantineCutoverId: string;
+				readonly cutoverSeq: number;
+				readonly reason: string;
+				readonly evidence: string;
+				readonly key: string;
+				readonly actor: string;
+				readonly at: string;
+			}) => ({
+				liftId: lift.liftId,
+				subjectId: lift.subjectId,
+				quarantineCutoverId: lift.quarantineCutoverId,
+				cutoverSeq: lift.cutoverSeq,
+				actor: lift.actor,
+				reason: lift.reason,
+				evidence: lift.evidence,
+				key: lift.key,
+				at: lift.at,
+			});
+			return this.#db.transaction((tx) => {
+				this.#live();
+				state = validate();
+				if (!state.active && provenOpRef !== undefined && state.job.attempts.at(-1)?.opRef !== provenOpRef)
+					throw new ProtocolError("invalid_params", "quarantine lift attempt changed", {
+						reasonCode: "quarantine_lift_attempt_changed",
+						name,
+					});
+				const dryRun = input.dryRun === true;
+				if (state.active) return { jobId, eligible: true as const, dryRun, lift: publicLift(state.active) };
+				const at = this.#at();
+				if (dryRun) {
+					const lift = {
+						liftId: 0,
+						subjectId: jobId,
+						quarantineCutoverId: state.quarantine.cutoverId,
+						cutoverSeq: this.#db.bindings.latestCutoverSeq(),
+						reason,
+						evidence,
+						key,
+						actor,
+						at,
+					};
+					return { jobId, eligible: true as const, dryRun, lift: publicLift(lift) };
+				}
+				const lift = this.#db.bindings.recordQuarantineLift(tx, {
+					kind: "work",
+					subjectId: jobId,
+					quarantineCutoverId: state.quarantine.cutoverId,
+					cutoverSeq: this.#db.bindings.latestCutoverSeq(),
+					reason,
+					evidence,
+					key,
+					actor,
+					at,
+				});
+				return { jobId, eligible: true as const, dryRun, lift: publicLift(lift) };
+			});
+		});
+	}
 	async dispose(params: unknown): Promise<WorkDisposeResult> {
 		const name = parseName(params);
 		const input = params as Record<string, unknown>;
@@ -4688,21 +5076,7 @@ export class WorkLaneManager {
 		this.#live();
 		return this.#port.runExclusive(workSessionKey(name), async () => {
 			this.#live();
-			const authorize = () => {
-				if (input.callerSessionId === undefined) return "local-operator";
-				const caller = this.#db.bindings.originForSessionId(input.callerSessionId as string);
-				const runtime = this.#latestRuntime(name);
-				const owner = runtime && runtimeAuthorizationOwner(runtime);
-				const configuredOwner = this.#options.ownerTarget?.();
-				if (
-					!caller ||
-					caller.startsWith(WORK_SESSION_PREFIX) ||
-					(caller !== (owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey) &&
-						caller !== (configuredOwner ? originKey(configuredOwner) : undefined))
-				)
-					throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
-				return caller;
-			};
+			const authorize = () => this.#authorizeWorkOperator(input.callerSessionId as string | undefined, name);
 			const actor = authorize();
 			const validate = () => {
 				const job = this.#job(name, true)!;
@@ -4720,12 +5094,7 @@ export class WorkLaneManager {
 					return job;
 				}
 				const attempt = job.attempts.at(-1)!;
-				const authority = this.#db.bindings.brokerAuthority();
-				if (
-					authority &&
-					this.#db.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify([attempt.sessionId, opRef]))
-						?.state === "pending"
-				)
+				if (this.#db.bindings.hasPendingBrokerOperation("turn.prompt", JSON.stringify([attempt.sessionId, opRef])))
 					throw new ProtocolError("invalid_params", "dispose attempt dispatch pending");
 				if (
 					job.state !== "awaiting_operator" ||
@@ -4741,20 +5110,74 @@ export class WorkLaneManager {
 			let job = validate();
 			if (!job.disposition) {
 				const attempt = job.attempts.at(-1)!;
+				const monitorCaller = isMonitorOriginKey(actor);
+				// hostExited() proves only the broker's selected host row for one session.
+				// A same-session resume creates a newer incarnation, so a monitor's
+				// disposal proof must independently cover every earlier unresolved
+				// attempt: without a correlated terminal receipt we cannot prove that
+				// attempt's detached host exited.
+				if (monitorCaller) {
+					for (const prior of job.attempts.slice(0, -1)) {
+						if (prior.endState !== undefined && !UNPROVEN_ATTEMPT_END_STATES.has(prior.endState)) continue;
+						let terminalReceipt = false;
+						try {
+							const result = await this.#port.status({
+								sessionId: prior.sessionId,
+								repo: job.lane.worktreePath,
+								opRef: prior.opRef,
+							});
+							const correlated =
+								result.operationRef === prior.opRef &&
+								(result.status.clientRef === undefined || result.status.clientRef === prior.opRef);
+							terminalReceipt = correlated && hasTerminalReceipt(result.status);
+						} catch {
+							/* Absence of terminal proof rejects monitor disposal below. */
+						}
+						if (!terminalReceipt) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					}
+				}
 				let terminal = false;
+				let operationLive = false;
 				try {
 					const result = await this.#port.status({ sessionId: attempt.sessionId, repo: job.lane.worktreePath, opRef });
-					terminal =
+					const correlated =
 						result.operationRef === opRef &&
-						(result.status.clientRef === undefined || result.status.clientRef === opRef) &&
-						hasTerminalReceipt(result.status);
+						(result.status.clientRef === undefined || result.status.clientRef === opRef);
+					terminal = correlated && hasTerminalReceipt(result.status);
+					operationLive = correlated && (result.status.status === "accepted" || result.status.status === "in_flight");
 				} catch {
 					/* Liveness must independently prove absence below. */
 				}
 				if (!terminal) {
 					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
-					if (!live || live.live !== false || live.disowned)
-						throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					const genuinelyLive = operationLive || live?.live === true;
+					if (genuinelyLive) throw new ProtocolError("invalid_params", "dispose execution end unproven");
+					const hostExited = async (): Promise<boolean> => {
+						try {
+							return (
+								(await this.#port.hostExited?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath })) === true
+							);
+						} catch (error) {
+							if (error instanceof BrokerAuthorityError) throw error;
+							return false;
+						}
+					};
+					// A broker-deleted session record proves absence too: a deleted row cannot
+					// carry a live process. Without this, dispose can never settle the unbound
+					// historical lanes it exists for once their session is gone (#1022).
+					// Only an exclusive row proves anything: an ambiguous or mismatched dead
+					// row is `unprovenDead` and carries no deleted marker.
+					const proven =
+						live !== undefined &&
+						!live.disowned &&
+						live.unprovenDead !== true &&
+						(live.live === false || (live.live === undefined && live.deleted === true));
+					// A repo-followup monitor's newly authorized disposal must not treat
+					// broker live:false as worker-host exit proof: the broker can report
+					// live:false while the OS process is still alive. Require OS-PID
+					// host-exit evidence when no correlated terminal receipt exists.
+					const processExited = monitorCaller ? await hostExited() : proven || (await hostExited());
+					if (!processExited) throw new ProtocolError("invalid_params", "dispose execution end unproven");
 				}
 			}
 			// No await between revalidation and the journaled write; rollback covers both state and audit.
@@ -4792,8 +5215,44 @@ export class WorkLaneManager {
 			});
 		});
 	}
-	async status(params: unknown): Promise<WorkStatusResult> {
+	async status(params: unknown, principal?: SessionPrincipal): Promise<WorkStatusResult> {
 		const name = parseName(params);
+		const input = params as Record<string, unknown>;
+		if (input.githubAuth !== undefined && typeof input.githubAuth !== "boolean") invalid("githubAuth");
+		if (input.githubAuth === true) {
+			// A lane's login state is only visible to its bound owner or the local operator.
+			const authorize = () => {
+				if (principal) {
+					this.#requireCurrentSessionPrincipal(principal);
+					const runtime = this.#latestRuntime(name);
+					const owner = runtime && runtimeAuthorizationOwner(runtime);
+					const caller = principal.originKey;
+					if (
+						!owner ||
+						(owner.kind === "persona"
+							? owner.originKey !== caller
+							: workSessionKey(owner.name) !== caller || !this.#laneOwnerMatchesCurrent(owner.name, owner))
+					)
+						throw new ProtocolError("unauthorized", "GitHub auth status requires the lane owner");
+				} else if (!verifyOperatorToken(input.operatorToken)) {
+					throw new ProtocolError("unauthorized", "GitHub auth status requires the lane owner or operator");
+				}
+			};
+			authorize();
+			this.#job(name, true);
+			const githubAuth = await probeLaneGitHubAuth(this.#options.gajaewayHome, name);
+			authorize();
+			const job = this.#job(name, true)!;
+			return {
+				jobId: job.jobId,
+				state: job.state,
+				sessionId: this.#db.bindings.getSessionRecord(workSessionKey(name))?.sessionId ?? "",
+				lastActivityAt: null,
+				attempt: null,
+				op: null,
+				githubAuth,
+			};
+		}
 		const admission = this.#job(name) ? undefined : this.#admissions.get(name);
 		if (admission)
 			return {
@@ -5332,16 +5791,33 @@ export class WorkLaneManager {
 			throw new Error("invalid status identity");
 		return safeStatus(report.status);
 	}
-	#register(runtime: WorkAttemptRuntime): Observer {
+	#register(runtime: WorkAttemptRuntime, heldWatchLost = false): Observer {
 		const existing = this.#observers.get(runtime.opRef);
 		if (existing && this.#current(existing)) return existing;
 		const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
+		const heldAbort = runtime.heldWaitAbort;
+		const heldTurnId = heldAbort?.expectedTurnId ?? runtime.terminal?.status?.turnId;
+		// A persisted proof must be revalidated by every new observer when the
+		// terminal is absent or still lacks its receipt. This includes recovery that
+		// discovers the unresolved terminal after registration and replacement
+		// observers created after a broker-generation detach.
+		const unverifiedPersistedProof =
+			runtime.turnEndObservedAt !== undefined &&
+			(runtime.terminal === null || unresolvedTerminalReceipt(runtime.terminal));
 		const observer: Observer = {
 			runtime,
 			generation: this.#options.brokerGeneration?.() ?? 0,
 			abort: new AbortController(),
 			binding: binding ? { sessionId: binding.sessionId, epoch: binding.epoch } : undefined,
 			...(runtime.turnEndObservedAt ? { turnEndObservedAt: runtime.turnEndObservedAt } : {}),
+			...(heldWatchLost ? { heldWatchLost: true } : {}),
+			...(heldAbort && heldAbort.outcome === undefined ? { heldAbortUnresolved: true } : {}),
+			...(heldAbort?.outcome === "acknowledged" ? { heldAbortAcknowledged: true } : {}),
+			...(heldAbort?.outcome === "owned_uncertain" ? { heldAbortOwnedUnproven: true } : {}),
+			...(heldAbort?.outcome === "stale" ? { heldAbortStale: true } : {}),
+			...(heldAbort ? { heldAbortSeq: heldAbort.abortSeq } : {}),
+			...(heldTurnId ? { heldTurnId } : {}),
+			...(unverifiedPersistedProof ? { turnEndUnverified: true } : {}),
 		};
 		this.#observers.set(runtime.opRef, observer);
 		return observer;
@@ -5446,6 +5922,360 @@ export class WorkLaneManager {
 		this.#observerDisposals.add(disposal);
 		return disposal;
 	}
+	#heldWaitLimitMs(): number {
+		return this.#options.heldWaitLimitMs ?? DEFAULT_WORK_HELD_WAIT_LIMIT_MS;
+	}
+	/**
+	 * Records gjc's awaited-jobs hold boundaries. Held time is cumulative per
+	 * attempt and enforced only while a hold is open: a resumed turn is never
+	 * aborted, though its completed held time carries into the next hold.
+	 *
+	 * gjc streams these notices only to the connection that submitted the prompt
+	 * and exposes no hold state to a reconnecting client (`context.get` reports
+	 * only isStreaming and queue depths). A relay reopen or gateway recovery
+	 * therefore loses the hold state. `#markHeldWatchLost` freezes the count and
+	 * stops limit aborts; once such an attempt's wall-clock age reaches the limit
+	 * the gateway escalates it to `awaiting_operator` instead of hanging silently.
+	 */
+	#observeHeldNotice(observer: Observer, source: "awaited-jobs-wait" | "awaited-jobs-resume"): void {
+		if (observer.heldWatchLost) return;
+		observer.heldGeneration = (observer.heldGeneration ?? 0) + 1;
+		if (observer.heldAbortInFlight) {
+			// Serialize the notice behind the in-flight abort: the abort's effect is
+			// still the in-flight one, and applying a resume now would let the stale
+			// abort race a hold generation the gateway already left. The generation
+			// bump above still exposes the overlap when the abort returns.
+			const pending = observer.pendingHeldNotices ?? [];
+			pending.push(source);
+			observer.pendingHeldNotices = pending;
+			return;
+		}
+		this.#applyHeldNotice(observer, source);
+	}
+	#applyHeldNotice(observer: Observer, source: "awaited-jobs-wait" | "awaited-jobs-resume"): void {
+		if (observer.heldWatchLost) return;
+		if (source === "awaited-jobs-wait") {
+			observer.heldSince ??= this.#now();
+			this.#refreshHeldLimit(observer);
+		} else {
+			if (observer.heldSince !== undefined) {
+				observer.heldWaitMs = this.#heldWaitMs(observer);
+				observer.heldSince = undefined;
+				if (!observer.heldAbortAcknowledged) {
+					observer.heldExceeded = false;
+					observer.heldAbortFailures = 0;
+				}
+			}
+			// gjc caches the abort outcome by key; a resumed hold is a new abort.
+			observer.heldAbortSeq = (observer.heldAbortSeq ?? 0) + 1;
+		}
+	}
+	#drainHeldNotices(observer: Observer): void {
+		const pending = observer.pendingHeldNotices;
+		if (!pending?.length) return;
+		observer.pendingHeldNotices = undefined;
+		for (const source of pending) this.#applyHeldNotice(observer, source);
+	}
+	#refreshHeldLimit(observer: Observer): void {
+		if (observer.heldSince === undefined || observer.heldAbortAcknowledged) {
+			observer.heldExceeded = false;
+			return;
+		}
+		if (this.#heldWaitMs(observer) >= this.#heldWaitLimitMs()) observer.heldExceeded = true;
+	}
+	#heldWaitMs(observer: Observer): number {
+		return (observer.heldWaitMs ?? 0) + (observer.heldSince === undefined ? 0 : this.#now() - observer.heldSince);
+	}
+	#checkHeldWatchEpoch(observer: Observer): void {
+		const epoch = observer.tail?.connectionEpoch;
+		if (epoch === undefined) return;
+		if (observer.heldWatchEpoch === undefined) {
+			observer.heldWatchEpoch = epoch;
+			return;
+		}
+		if (epoch !== observer.heldWatchEpoch) this.#markHeldWatchLost(observer, "relay_reconnected");
+	}
+	#markHeldWatchLost(observer: Observer, reason: "relay_lost" | "relay_dead" | "relay_reconnected"): void {
+		if (observer.heldWatchLost) return;
+		observer.heldWatchLost = true;
+		observer.heldGeneration = (observer.heldGeneration ?? 0) + 1;
+		if (observer.heldSince !== undefined) {
+			observer.heldWaitMs = this.#heldWaitMs(observer);
+			observer.heldSince = undefined;
+		}
+		if (!observer.heldAbortAcknowledged) observer.heldExceeded = false;
+		console.error(`work_held_wait_unobserved opRef=${observer.runtime.opRef} reason=${reason}`);
+	}
+	#recordHeldWaitAbortIntent(opRef: string, intent: WorkAttemptHeldWaitAbort): boolean {
+		const current = this.#db.work.workAttemptGet(opRef);
+		if (!current || current.settledAt !== null) return false;
+		return this.#updateAttempt(opRef, current.version, { heldWaitAbort: intent }) !== undefined;
+	}
+	/**
+	 * Replays a recovered held-wait abort under the same saved idempotency key.
+	 * Only proof that owned work stopped resolves the missing outcome; anything
+	 * else (declined, unsupported, uncertain, transport failure) stays fail-closed.
+	 */
+	async #reconcileRecoveredHeldAbort(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
+		const intent = runtime.heldWaitAbort;
+		if (!observer.heldAbortUnresolved || !intent || intent.outcome !== undefined || observer.heldAbortInFlight) return;
+		observer.heldAbortInFlight = true;
+		let outcome: Awaited<ReturnType<SessionPort["abortTurn"]>> | undefined;
+		let failure: unknown;
+		try {
+			outcome = await this.#port.abortTurn({
+				sessionId: runtime.sessionId,
+				repo: runtime.cwd,
+				opRef: runtime.opRef,
+				abortSeq: intent.abortSeq,
+				expectedTurnId: intent.expectedTurnId,
+				expectedHoldGeneration: intent.holdGeneration,
+			});
+		} catch (error) {
+			failure = error;
+		} finally {
+			observer.heldAbortInFlight = false;
+		}
+		if (!this.#writeCurrent(observer)) return;
+		if (outcome?.aborted === true && !outcome.conditionalUnsupported && outcome.ownedWork === "stopped") {
+			if (!this.#recordHeldWaitAbortOutcome(observer, "acknowledged")) return;
+			observer.heldAbortUnresolved = false;
+			observer.heldAbortAcknowledged = true;
+			observer.heldAbortFailures = 0;
+			console.error(
+				`work_held_wait_abort_reconciled opRef=${runtime.opRef} abortSeq=${intent.abortSeq} ownedWork=stopped`,
+			);
+			return;
+		}
+		observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
+		const reason = outcome
+			? outcome.conditionalUnsupported
+				? "conditional_unsupported"
+				: !outcome.aborted
+					? "no_effect"
+					: `ownedWork=${outcome.ownedWork ?? "unknown"}`
+			: failureReason(failure);
+		console.error(
+			`work_held_wait_abort_recovery_unresolved opRef=${runtime.opRef} abortSeq=${intent.abortSeq} reason=${reason}`,
+		);
+	}
+	#recordHeldWaitAbortOutcome(observer: Observer, outcome: NonNullable<WorkAttemptHeldWaitAbort["outcome"]>): boolean {
+		const current = this.#db.work.workAttemptGet(observer.runtime.opRef);
+		const intent = current?.heldWaitAbort;
+		if (!current || current.settledAt !== null || !intent) return false;
+		return (
+			this.#updateAttempt(current.opRef, current.version, {
+				heldWaitAbort: {
+					expectedTurnId: intent.expectedTurnId,
+					holdGeneration: intent.holdGeneration,
+					abortSeq: intent.abortSeq,
+					attemptedAt: intent.attemptedAt,
+					outcome,
+					...(outcome === "acknowledged" ? { acknowledgedAt: this.#at() } : {}),
+				},
+			}) !== undefined
+		);
+	}
+	/** Maps a broker terminal under a proven/failed held-wait abort; a completed reply still wins. */
+	#heldWaitTerminal(observer: Observer, terminal: WorkAttemptTerminalEvidence): WorkAttemptTerminalEvidence {
+		if (observer.heldAbortUnresolved) {
+			// A completed reply still proves the turn ended normally. Every other
+			// outcome stays uncertain until the abort intent is replayed and proven.
+			if (terminal.kind === "broker" && terminal.reasonCode === "end_turn") return terminal;
+			return terminal.kind === "local" && terminal.reasonCode === "terminal_uncertain"
+				? terminal
+				: { kind: "local", observedAt: this.#at(), reasonCode: "terminal_uncertain" };
+		}
+		if (terminal.kind === "broker" && terminal.reasonCode === "end_turn") return terminal;
+		if (observer.heldAbortAcknowledged)
+			return terminal.kind === "local" && terminal.reasonCode === "held_wait_exceeded"
+				? terminal
+				: { kind: "local", observedAt: this.#at(), reasonCode: "held_wait_exceeded" };
+		if (observer.heldAbortOwnedUnproven || observer.heldAbortStale)
+			return terminal.kind === "local" && terminal.reasonCode === "terminal_uncertain"
+				? terminal
+				: { kind: "local", observedAt: this.#at(), reasonCode: "terminal_uncertain" };
+		return terminal;
+	}
+	/**
+	 * Sends the cross-connection operator abort until gjc acknowledges
+	 * `turn: "stopped"` with proven owned-work termination. The request carries
+	 * the expected host turn identity and hold generation for a host-side atomic
+	 * conditional abort (gajae-code issue #8740; the older 0.23.3 C04
+	 * turn.abort accepted only mode/scope/operator and could not honor the condition).
+	 * The gateway never falls back to an unconditional abort: host rejection or
+	 * an unacknowledged/raced effect fails closed and holds the lane for an
+	 * operator. The prompt path withholds holds on runtimes that lack the
+	 * conditional contract, so reaching this rejection means the host capability
+	 * changed under an already-held turn; it still fails closed. Notices received
+	 * while the request is in flight are serialized behind it and still expose a
+	 * stale generation boundary after the return.
+	 */
+	async #abortHeldAttempt(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
+		const persisted = runtime.heldWaitAbort;
+		const replay =
+			observer.heldAbortUnresolved &&
+			persisted !== undefined &&
+			persisted.outcome === undefined &&
+			persisted.abortSeq === (observer.heldAbortSeq ?? 0)
+				? persisted
+				: undefined;
+		let expectedTurnId = replay?.expectedTurnId ?? observer.heldTurnId ?? persisted?.expectedTurnId;
+		let failure: unknown;
+		if (!expectedTurnId) {
+			try {
+				const status = await this.#query(runtime, observer.tail);
+				expectedTurnId = status.turnId;
+				if (expectedTurnId) observer.heldTurnId = expectedTurnId;
+			} catch (error) {
+				failure = error;
+			}
+		}
+		if (!this.#writeCurrent(observer)) return;
+		if (!expectedTurnId) {
+			observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
+			console.error(
+				`work_held_wait_abort_failed opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} abortSeq=${observer.heldAbortSeq ?? 0} reason=${failureReason(failure ?? "expected turn identity unavailable")}`,
+			);
+			return;
+		}
+		// Local gate after any status lookup: a resume may have cleared the open
+		// hold while the expected turn identity was being resolved. Re-read the
+		// generation so the request binds to the hold state being aborted.
+		if (!observer.heldAbortUnresolved && (observer.heldSince === undefined || observer.heldExceeded !== true)) return;
+		const generation = replay?.holdGeneration ?? observer.heldGeneration ?? 0;
+		const abortSeq = replay?.abortSeq ?? observer.heldAbortSeq ?? 0;
+		const intent: WorkAttemptHeldWaitAbort = replay
+			? {
+					expectedTurnId: replay.expectedTurnId,
+					holdGeneration: replay.holdGeneration,
+					abortSeq: replay.abortSeq,
+					attemptedAt: replay.attemptedAt,
+				}
+			: {
+					expectedTurnId,
+					holdGeneration: generation,
+					abortSeq,
+					attemptedAt: this.#at(),
+				};
+		if (!replay && !this.#recordHeldWaitAbortIntent(runtime.opRef, intent)) return;
+		observer.heldAbortInFlight = true;
+		let outcome: Awaited<ReturnType<SessionPort["abortTurn"]>> | undefined;
+		try {
+			outcome = await this.#port.abortTurn({
+				sessionId: runtime.sessionId,
+				repo: runtime.cwd,
+				opRef: runtime.opRef,
+				abortSeq,
+				expectedTurnId,
+				expectedHoldGeneration: generation,
+			});
+		} catch (error) {
+			failure = error;
+		} finally {
+			observer.heldAbortInFlight = false;
+		}
+		try {
+			if (!this.#writeCurrent(observer)) return;
+			if (!outcome) {
+				// Uncertain or transport-failed: keep the same sequence and keep the
+				// attempt unresolved. Retrying the same key is gjc's documented
+				// replay/reconcile path; a non-end_turn terminal must not settle it
+				// before that replay proves owned work stopped.
+				observer.heldAbortUnresolved = true;
+				observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
+				console.error(
+					`work_held_wait_abort_failed opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} abortSeq=${observer.heldAbortSeq ?? 0} reason=${failureReason(failure)}`,
+				);
+				return;
+			}
+			if (outcome.conditionalUnsupported) {
+				// The runtime rejected the conditional fields before any effect. Never
+				// retry without the condition: count the failure and fail closed.
+				observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
+				observer.heldAbortSeq = (observer.heldAbortSeq ?? 0) + 1;
+				console.error(
+					`work_held_wait_abort_conditional_unsupported opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} nextAbortSeq=${observer.heldAbortSeq}`,
+				);
+				return;
+			}
+			if (!outcome.aborted) {
+				observer.heldAbortFailures = (observer.heldAbortFailures ?? 0) + 1;
+				// A definitive no-effect reply is cached under this key; advance so the
+				// next tick's abort reaches gjc as a fresh request instead of a replay.
+				observer.heldAbortSeq = (observer.heldAbortSeq ?? 0) + 1;
+				console.error(
+					`work_held_wait_abort_declined opRef=${runtime.opRef} abortFailures=${observer.heldAbortFailures} nextAbortSeq=${observer.heldAbortSeq}`,
+				);
+				return;
+			}
+			const currentGeneration = observer.heldGeneration ?? 0;
+			if (currentGeneration !== generation) {
+				// A notice receipt or lost watch changed the hold generation while the
+				// broker applied the abort. Never acknowledge that stale effect, and
+				// persist the disposition so crash recovery keeps the lane held.
+				if (!this.#recordHeldWaitAbortOutcome(observer, "stale")) return;
+				observer.heldAbortUnresolved = false;
+				observer.heldAbortStale = true;
+				this.#holdOpenExecution(
+					observer,
+					"held-wait abort raced an awaited-jobs hold change; reconcile the stopped turn before resuming",
+				);
+				console.error(
+					`work_held_wait_abort_stale opRef=${runtime.opRef} heldGeneration=${generation} currentGeneration=${currentGeneration} ownedWork=${outcome.ownedWork ?? "unknown"}`,
+				);
+				return;
+			}
+			if (outcome.ownedWork !== "stopped") {
+				// `turn: "stopped"` only proves the root turn stopped. scope:"owned"
+				// must also prove the awaited work stopped; uncertain work may still be
+				// running in this worktree. Hold the lane for an operator instead of
+				// mapping a later non-end-turn terminal to continuable attempt_ended.
+				if (!this.#recordHeldWaitAbortOutcome(observer, "owned_uncertain")) return;
+				observer.heldAbortUnresolved = false;
+				observer.heldAbortOwnedUnproven = true;
+				this.#holdOpenExecution(
+					observer,
+					"held-wait abort stopped the turn but owned work termination is unproven; reconcile the worktree before resuming",
+				);
+				console.error(
+					`work_held_wait_abort_owned_uncertain opRef=${runtime.opRef} ownedWork=${outcome.ownedWork ?? "unknown"}`,
+				);
+				return;
+			}
+			if (!this.#recordHeldWaitAbortOutcome(observer, "acknowledged")) return;
+			observer.heldAbortUnresolved = false;
+			observer.heldAbortAcknowledged = true;
+			observer.heldAbortFailures = 0;
+			console.error(
+				`work_held_wait_exceeded opRef=${runtime.opRef} heldMs=${this.#heldWaitMs(observer)} aborted=true ownedWork=stopped`,
+			);
+		} finally {
+			this.#drainHeldNotices(observer);
+		}
+	}
+	#escalateHeldWait(observer: Observer, runtime: WorkAttemptRuntime): void {
+		if (observer.heldEscalated) return;
+		if (observer.heldAbortOwnedUnproven || observer.heldAbortStale) return;
+		if (runtime.terminal || observer.turnEndObservedAt !== undefined || runtime.turnEndObservedAt !== undefined) return;
+		const abortUnacknowledged =
+			observer.heldExceeded === true &&
+			!observer.heldAbortAcknowledged &&
+			(observer.heldAbortFailures ?? 0) >= HELD_ABORT_ESCALATE_AFTER;
+		const watchLost =
+			observer.heldWatchLost === true && this.#now() - Date.parse(runtime.startedAt) >= this.#heldWaitLimitMs();
+		if (!abortUnacknowledged && !watchLost) return;
+		observer.heldEscalated = true;
+		this.#holdOpenExecution(
+			observer,
+			abortUnacknowledged
+				? "held-wait abort was not acknowledged; the limit could not end the turn"
+				: "held-wait limit is unverifiable after the relay changed; an operator must check the lane",
+		);
+		console.error(
+			`work_held_wait_unenforceable opRef=${runtime.opRef} cause=${abortUnacknowledged ? "abort_not_acknowledged" : "hold_unobservable"}`,
+		);
+	}
 	/** Counts the failure and reports it once per distinct reason instead of on every poll. */
 	#failed(observer: Observer, error: unknown): void {
 		const opRef = observer.runtime.opRef;
@@ -5492,31 +6322,49 @@ export class WorkLaneManager {
 				observer.receiptDeadSince = undefined;
 				observer.goneSince = undefined;
 			};
+			const invalidateExecutionEnd = () => {
+				invalidateActivity();
+				this.#invalidateExecutionEndProof(observer);
+			};
 			const tail = await this.#port.attachTail({
 				sessionId: runtime.sessionId,
 				brokerGeneration: observer.generation,
 				repo: runtime.cwd,
 				signal: observer.abort.signal,
 				originKey: runtime.sessionKey,
-				onTurnActivity: invalidateActivity,
+				onTurnActivity: (frame) => {
+					if (isLaneNoticeFrame(frame)) invalidateActivity();
+					else invalidateExecutionEnd();
+				},
 				onObserverLifecycle: (kind) => {
 					// A native run can start without SDK correlation or content. It
 					// invalidates end proof, but cannot supply an attempt's receipt.
-					if (kind === "agent_start") invalidateActivity();
+					if (kind === "agent_start") invalidateExecutionEnd();
 				},
-				onRelayLost: invalidateActivity,
+				onRelayLost: () => {
+					invalidateActivity();
+					this.#markHeldWatchLost(observer, "relay_lost");
+				},
 				onRelayDead: () => {
 					invalidateActivity();
+					this.#markHeldWatchLost(observer, "relay_dead");
 					if (this.#writeCurrent(observer)) this.#readopt(observer, "reconciliation_unavailable");
 				},
 				// Observed session content after reconnect is execution evidence too:
 				// it must invalidate a pending idle/host-dead proof, not only touch last=.
 				onSessionActivity: () => {
-					invalidateActivity();
+					invalidateExecutionEnd();
 					if (this.#writeCurrent(observer)) this.#touch(observer);
 				},
 				onFrame: (frame) => {
 					if (!this.#writeCurrent(observer)) return;
+					if (frame.turnId !== undefined) observer.heldTurnId = frame.turnId;
+					this.#checkHeldWatchEpoch(observer);
+					if (frame.kind === "notice") {
+						const source = typeof frame.payload.source === "string" ? frame.payload.source : undefined;
+						if (source === "awaited-jobs-wait" || source === "awaited-jobs-resume")
+							this.#observeHeldNotice(observer, source);
+					}
 					if (frame.assistantText && !isSilentOutput(frame.assistantText)) {
 						const pane = readLanePane(this.#db, runtime.sessionKey.slice("work/task/".length));
 						if (pane) {
@@ -5576,6 +6424,8 @@ export class WorkLaneManager {
 			}
 			observer.tail = tail;
 			await tail.ready;
+			if (observer.heldWatchEpoch === undefined && tail.connectionEpoch !== undefined)
+				observer.heldWatchEpoch = tail.connectionEpoch;
 			if (this.#writeCurrent(observer) && this.#db.work.workAttemptGet(runtime.opRef)?.settledAt === null) {
 				tail.beginTurn(runtime.opRef);
 				tail.setTurnRunning(observer.turnEndObservedAt === undefined);
@@ -5600,7 +6450,7 @@ export class WorkLaneManager {
 	 * is still open, has no terminal, and its turn has not ended.
 	 */
 	#noteLaneNotice(observer: Observer, frame: { rawKind: string; payload: Record<string, unknown> }): void {
-		if (frame.rawKind !== "message_end" || frame.payload.customType !== LANE_NOTICE_TYPE) return;
+		if (!isLaneNoticeFrame(frame)) return;
 		const content = typeof frame.payload.content === "string" ? frame.payload.content : "";
 		const runtime = this.#db.work.workAttemptGet(observer.runtime.opRef);
 		if (!runtime || runtime.settledAt !== null || runtime.terminal) return;
@@ -5741,7 +6591,69 @@ export class WorkLaneManager {
 		}
 		return true;
 	}
-	#holdOpenExecution(observer: Observer): void {
+	#invalidateExecutionEndProof(observer: Observer): void {
+		observer.turnEndObservedAt = undefined;
+		observer.turnEndUnverified = false;
+		if (!this.#writeCurrent(observer)) return;
+		const current = this.#db.work.workAttemptGet(observer.runtime.opRef);
+		if (current && current.settledAt === null && current.turnEndObservedAt !== undefined)
+			this.#updateAttempt(current.opRef, current.version, { turnEndObservedAt: undefined });
+	}
+	/**
+	 * A proof persisted before this manager started can be contradicted by
+	 * execution that resumed while the gateway was down. Require current live
+	 * evidence (correlated idle or dead host) before allowing it to settle.
+	 */
+	async #revalidatePersistedExecutionEnd(
+		observer: Observer,
+		runtime: WorkAttemptRuntime,
+	): Promise<"valid" | "invalidated" | "pending"> {
+		this.#attach(observer);
+		const activityVersion = observer.activityVersion;
+		const tail = observer.attaching ? undefined : observer.tail;
+		if (!tail || tail.connectionEpoch === undefined || observer.attaching) return "pending";
+		let status: PromptStatusBody;
+		try {
+			status = await this.#query(runtime, tail);
+		} catch {
+			return "pending";
+		}
+		if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion) return "pending";
+		const terminal = terminalEvidence(status, this.#at());
+		if (!terminal) {
+			if (status.status === "unknown") return "pending";
+			this.#invalidateExecutionEndProof(observer);
+			return "invalidated";
+		}
+		if (!unresolvedTerminalReceipt(terminal)) {
+			// Fresh receipt-bearing status must go through normal reconciliation.
+			this.#invalidateExecutionEndProof(observer);
+			return "invalidated";
+		}
+		let idle: boolean | undefined;
+		try {
+			idle = await this.#observeIdleTurnEnd(observer, runtime, status);
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return "pending";
+		}
+		if (idle === true) return "valid";
+		if (idle === false) {
+			this.#invalidateExecutionEndProof(observer);
+			return "invalidated";
+		}
+		let live: SessionLiveness | undefined;
+		try {
+			live = await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd });
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+		}
+		if (!this.#writeCurrent(observer) || observer.activityVersion !== activityVersion) return "pending";
+		if (live?.live === false && !live.disowned) return "valid";
+		this.#invalidateExecutionEndProof(observer);
+		return "invalidated";
+	}
+	#holdOpenExecution(observer: Observer, reason = "execution end unproven; no replay or same-checkout takeover"): void {
 		if (!this.#writeCurrent(observer)) return;
 		const name = observer.runtime.sessionKey.slice("work/task/".length);
 		const source = this.#job(name, true)!;
@@ -5750,16 +6662,54 @@ export class WorkLaneManager {
 			...source,
 			state: "awaiting_operator",
 			updatedAt: this.#at(),
-			escalations: [
-				...source.escalations,
-				`${this.#at()} execution end unproven; no replay or same-checkout takeover`,
-			].slice(-32),
+			escalations: [...source.escalations, `${this.#at()} ${reason}`].slice(-32),
 		});
 	}
 	async #tick(observer: Observer): Promise<void> {
 		if (!this.#writeCurrent(observer)) return;
 		let runtime = this.#db.work.workAttemptGet(observer.runtime.opRef)!;
 		if (runtime.settledAt) return;
+		if (observer.turnEndUnverified) {
+			// A terminal with its receipt or a local verdict does not consume the
+			// persisted proof; only an unresolved receipt still needs live evidence.
+			if (runtime.terminal !== null && !unresolvedTerminalReceipt(runtime.terminal)) {
+				observer.turnEndUnverified = false;
+			} else {
+				const revalidated = await this.#revalidatePersistedExecutionEnd(observer, runtime);
+				if (!this.#writeCurrent(observer)) return;
+				runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
+				if (runtime.settledAt) return;
+				if (revalidated !== "valid") return;
+				observer.turnEndUnverified = false;
+			}
+		}
+		if (runtime.terminal) {
+			const relabeled = this.#heldWaitTerminal(observer, runtime.terminal);
+			if (relabeled !== runtime.terminal) {
+				const updated = this.#updateAttempt(runtime.opRef, runtime.version, { terminal: relabeled });
+				if (!updated) return;
+				runtime = updated;
+			}
+		}
+		this.#checkHeldWatchEpoch(observer);
+		const abortSettled =
+			observer.heldAbortAcknowledged === true ||
+			observer.heldAbortOwnedUnproven === true ||
+			observer.heldAbortStale === true;
+		if (observer.heldAbortAcknowledged) observer.heldExceeded = false;
+		else if (observer.heldSince !== undefined) this.#refreshHeldLimit(observer);
+		else if (!observer.heldAbortUnresolved) observer.heldExceeded = false;
+		if (
+			observer.heldExceeded &&
+			!abortSettled &&
+			(observer.turnEndObservedAt === undefined || observer.heldAbortUnresolved)
+		) {
+			await this.#abortHeldAttempt(observer, runtime);
+			if (!this.#writeCurrent(observer)) return;
+			runtime = this.#db.work.workAttemptGet(observer.runtime.opRef) ?? runtime;
+			if (runtime.settledAt) return;
+		}
+		this.#escalateHeldWait(observer, runtime);
 		const unresolvedReceipt = unresolvedTerminalReceipt(runtime.terminal) && runtime.turnEndObservedAt === undefined;
 		if (!runtime.terminal || unresolvedReceipt) this.#attach(observer);
 		// A saved SDK terminal is still incomplete without execution-end proof.
@@ -5789,6 +6739,7 @@ export class WorkLaneManager {
 				if (this.#now() - observer.goneSince < (this.#options.hostLostGraceMs ?? HOST_LOST_GRACE_MS)) return;
 			}
 			if (!this.#writeCurrent(observer)) return;
+			if (status?.turnId) observer.heldTurnId = status.turnId;
 			if (status?.status === "unknown") {
 				observer.receiptDeadSince = undefined;
 				return;
@@ -5797,6 +6748,22 @@ export class WorkLaneManager {
 			let terminal = status
 				? terminalEvidence(status, this.#at())
 				: { kind: "local" as const, observedAt: this.#at(), reasonCode: "host_lost" };
+			// A turn the held-wait limit aborted settles under that reason, not as a
+			// generic cancellation or failure; a reply that still completed wins.
+			// Only an acknowledged abort with proven owned-work termination relabels
+			// to held_wait_exceeded. An abort that crossed a hold-generation change or
+			// left owned work unproven maps to terminal_uncertain, which holds the
+			// lane in awaiting_operator instead of a continuable attempt_ended.
+			if (terminal) terminal = this.#heldWaitTerminal(observer, terminal);
+			// A live uncertain abort stays unresolved until replay proves owned work
+			// stopped. A non-end_turn terminal observed before that proof must not
+			// settle the attempt as continuable or permanently strand its report.
+			if (
+				terminal &&
+				observer.heldAbortUnresolved &&
+				!(terminal.kind === "broker" && terminal.reasonCode === "end_turn")
+			)
+				terminal = undefined;
 			let hostDeathProved = false;
 			if (unresolvedReceipt && !terminal) {
 				observer.receiptDeadSince = undefined;
@@ -6172,7 +7139,20 @@ export class WorkLaneManager {
 			if (!current || current.version !== runtime.version || current.settledAt) return;
 			const name = runtime.sessionKey.slice("work/task/".length);
 			const at = this.#at();
-			const reason = runtime.terminal?.reasonCode ?? "unknown";
+			const rawReason = runtime.terminal?.reasonCode ?? "unknown";
+			// Defensive settlement fence: an acknowledged held-wait abort labels the
+			// limit violation, and an unproven or stale abort must never end this
+			// attempt as a continuable attempt_ended, even if a broker terminal was
+			// already persisted before the abort settled.
+			const reason = observer.heldAbortUnresolved
+				? rawReason === "end_turn"
+					? rawReason
+					: "terminal_uncertain"
+				: observer.heldAbortAcknowledged && rawReason !== "end_turn"
+					? "held_wait_exceeded"
+					: (observer.heldAbortOwnedUnproven || observer.heldAbortStale) && rawReason !== "end_turn"
+						? "terminal_uncertain"
+						: rawReason;
 			// Preserve bounded transport diagnostics independently of the classified cause.
 			let output = runtime.output;
 			if (
@@ -7302,6 +8282,10 @@ export class WorkLaneManager {
 			let unavailable = this.#db.bindings.isQuarantined("work", laneJobIdentity(parentName).jobId);
 			for (let row of this.#db.work.laneReportsByParent(parentName)) {
 				if (this.#stopped) return;
+				// A held-abort recovery whose outcome was lost cannot prove the child's
+				// owned work stopped. Keep its reports parked so a parent sharing the
+				// checkout is not steered or woken until the abort is reconciled.
+				if (this.#laneReportSourceHeldAbortUnresolved(row)) continue;
 				// The observer holds a lane outside this session lock, so an awaited steer above may
 				// have parked the parent. Re-read the durable job before admitting the next report.
 				if (!unavailable) {
@@ -7523,6 +8507,7 @@ export class WorkLaneManager {
 			this.#invalidateLaneReport(row, blockedReason);
 			return;
 		}
+		if (this.#laneReportSourceHeldAbortUnresolved(row)) return;
 		if (!this.#steerAdmissible(row.parent_name, runtime)) return;
 		const claimSeq = row.claim_seq + 1;
 		const clientRef = laneSteerClientRef(row.report_id, claimSeq);
@@ -7540,6 +8525,7 @@ export class WorkLaneManager {
 			this.#invalidateLaneReport(row, blockedReason);
 			return;
 		}
+		if (this.#laneReportSourceHeldAbortUnresolved(row)) return;
 		const runtime = this.#attemptByOpRef(row.claim_target_op_ref);
 		if (!runtime) {
 			if (this.#reportMutation((tx) => this.#db.work.laneReportHold(tx, row.report_id, "steer_acceptance_uncertain")))
@@ -7570,6 +8556,7 @@ export class WorkLaneManager {
 						this.#invalidateLaneReport(row, fencedReason);
 						throw new LaneReportEffectFencedError();
 					}
+					if (this.#laneReportSourceHeldAbortUnresolved(row)) throw new LaneReportEffectFencedError();
 					const current = this.#db.work.laneReportGet(row.report_id);
 					if (!current || (current.state !== "claimed" && current.state !== "held") || current.claim_ref !== clientRef)
 						throw new LaneReportEffectFencedError();
@@ -7636,6 +8623,7 @@ export class WorkLaneManager {
 			this.#invalidateLaneReport(row, blockedReason);
 			return;
 		}
+		if (this.#laneReportSourceHeldAbortUnresolved(row)) return;
 		// Leave the report queued until recovery durably reports a failed start.
 		if (job.completionCheck?.pendingResteer) return;
 		let claimed = row;
@@ -7928,10 +8916,10 @@ export class WorkLaneManager {
 	async #recover(): Promise<void> {
 		this.#db.reconcileLaneReportSources();
 		this.#recoverAnswers();
-		for (const row of this.#db.work.laneJobRows()) {
+		for (const laneKey of this.#db.work.laneJobRecoveryKeys()) {
 			if (this.#stopped) return;
-			if (!row.lane_key.startsWith("work-")) continue;
-			const name = row.lane_key.slice(5);
+			if (!laneKey.startsWith("work-")) continue;
+			const name = laneKey.slice(5);
 			const sessionKey = workSessionKey(name);
 			// This call already owns the key. runExclusive waits on its own chain,
 			// so re-entry never returns to the timer. The owner still holds the lock.
@@ -7948,6 +8936,8 @@ export class WorkLaneManager {
 				} catch {
 					return undefined;
 				}
+				// Disposed lanes are terminal; a lifted quarantine must never reopen them.
+				if (job?.state === "disposed") return undefined;
 				const open = job?.attempts.find((attempt) => attempt.endedAt === undefined);
 				// The settlement and the re-steer start are two transactions; this closes the gap between them.
 				if (job?.completionCheck?.pendingResteer && !open) {
@@ -8018,7 +9008,8 @@ export class WorkLaneManager {
 			const lastValid = rows.at(-1)?.opRef ?? after;
 			const nextAfter = invalidAfter > lastValid ? invalidAfter : lastValid;
 			if (!rows.length && nextAfter === after) break;
-			for (const runtime of rows) {
+			for (const rowRuntime of rows) {
+				let runtime = rowRuntime;
 				const prior = this.#observers.get(runtime.opRef);
 				if (prior && this.#writeCurrent(prior)) continue;
 				if (prior) {
@@ -8027,7 +9018,19 @@ export class WorkLaneManager {
 					await disposal;
 				}
 				if (this.#stopped) return;
-				const observer = this.#register(runtime);
+				const observer = this.#register(runtime, true);
+				if (observer.heldAbortUnresolved) {
+					await this.#reconcileRecoveredHeldAbort(observer, runtime);
+					if (!this.#current(observer)) continue;
+					runtime = this.#db.work.workAttemptGet(runtime.opRef) ?? runtime;
+					if (observer.heldAbortUnresolved) {
+						this.#holdOpenExecution(
+							observer,
+							"held-wait abort outcome unresolved; owned work termination is unproven until reconciled",
+						);
+					}
+					if (runtime.settledAt !== null) continue;
+				}
 				if (runtime.terminal) {
 					this.#schedule(observer, 0);
 					continue;
@@ -8041,6 +9044,7 @@ export class WorkLaneManager {
 					statusError = error;
 				}
 				if (!this.#current(observer)) continue;
+				if (status?.turnId) observer.heldTurnId = status.turnId;
 				if (status?.status === "unknown" && this.#port.promptRefusal) {
 					// Serialize with live send/retry owners. Unknown alone is never a
 					// rejection: only the port's durable non-admission proof may end it.
@@ -8079,7 +9083,7 @@ export class WorkLaneManager {
 									sendEvidence: runtime.sendEvidence ?? { source: "status" as const, observedAt: this.#at() },
 								}
 							: {}),
-						terminal,
+						terminal: this.#heldWaitTerminal(observer, terminal),
 					});
 					this.#schedule(observer, 0);
 					continue;
@@ -8172,14 +9176,8 @@ export class WorkLaneManager {
 			after = nextAfter;
 		}
 		if (this.#stopped) return;
-		const parents = new Set([
-			...this.#db.work.laneReportParentNames(),
-			...this.#db.work
-				.laneJobRows(true)
-				.filter((row) => row.lane_key.startsWith("work-"))
-				.map((row) => row.lane_key.slice("work-".length)),
-		]);
-		for (const parentName of parents) {
+		// Only pending, claimed and held reports need draining; every other state is final.
+		for (const parentName of this.#db.work.laneReportParentNames()) {
 			if (this.#stopped) return;
 			await this.#drainLaneReports(parentName);
 		}
@@ -8400,6 +9398,60 @@ function directiveText(
 
 function invalid(field: string): never {
 	throw new ProtocolError("invalid_params", "invalid work parameters", { reasonCode: "invalid_work_params", field });
+}
+/** A repo-followup monitor's configured scope. A bare basename is not a full repository identity. */
+type MonitorRepoScope = {
+	/** The configured token with any `.git` suffix and trailing separators removed, case preserved. */
+	readonly token: string;
+	/** Canonical repository identity (host-normalized, provider-case remote path, case-preserved local literal) verified against the repo-followup token. */
+	readonly identity?: string;
+};
+
+function monitorTopLevelEventTypes(eventTypesJson: string): string[] {
+	try {
+		const parsed = JSON.parse(eventTypesJson) as unknown;
+		return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+	} catch {
+		/* An unparseable event list cannot contribute a repository scope. */
+		return [];
+	}
+}
+
+function monitorRepoScope(
+	name: string,
+	eventTypesJson: string,
+	canonicalRepository: string | null | undefined,
+): MonitorRepoScope | undefined {
+	const token = monitorRepoFollowupTokens(name, monitorTopLevelEventTypes(eventTypesJson))[0];
+	if (!token) return undefined;
+	if (canonicalRepository !== null && canonicalRepository !== undefined) {
+		const identity = normalizeRepositoryIdentity(canonicalRepository);
+		if (identity === undefined) return undefined;
+		const tokens = monitorRepoFollowupTokens(name, monitorTopLevelEventTypes(eventTypesJson));
+		if (!tokens.every((candidate) => repositoryTokenMatchesIdentity(candidate, identity))) return undefined;
+		return { token, identity };
+	}
+	return { token };
+}
+
+/** Only a monitor with a validated canonical repository scope can authorize lane disposal. */
+export function monitorHasRepositoryDisposalAuthority(monitor: {
+	readonly name: string;
+	readonly eventTypes: readonly string[];
+	readonly canonicalRepository?: string | null;
+}): boolean {
+	return (
+		monitorRepoScope(monitor.name, JSON.stringify(monitor.eventTypes), monitor.canonicalRepository)?.identity !==
+		undefined
+	);
+}
+
+function isMonitorOriginKey(value: string): boolean {
+	try {
+		return parseOriginKey(value).platform === "monitor";
+	} catch {
+		return false;
+	}
 }
 function parseName(params: unknown): string {
 	const name = (params as { name?: unknown } | null)?.name;

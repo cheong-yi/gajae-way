@@ -1,7 +1,7 @@
 diff -ruN a/agent-core/src/agent-loop.ts b/agent-core/src/agent-loop.ts
---- a/agent-core/src/agent-loop.ts
-+++ b/agent-core/src/agent-loop.ts
-@@ -4648,6 +4648,10 @@
+--- a/agent-core/src/agent-loop.ts	2026-12-26 08:33:56.000000000 +0000
++++ b/agent-core/src/agent-loop.ts	2026-12-27 23:37:08.549993128 +0000
+@@ -4719,6 +4719,10 @@
  		// Inner loop: process tool calls and steering messages
  		while (hasMoreToolCalls || pendingMessages.length > 0) {
  			lastAttemptAcceptedFinalAssistantMessage = false;
@@ -12,7 +12,7 @@ diff -ruN a/agent-core/src/agent-loop.ts b/agent-core/src/agent-loop.ts
  			const scope =
  				initialScope ?? (firstTurn ? config.initialScope : undefined) ?? config.attemptMinter?.mint("main");
  			initialScope = undefined;
-@@ -5354,6 +5358,12 @@
+@@ -5547,6 +5551,12 @@
  
  			stream.push({ type: "turn_end", message, toolResults, scope: attemptScope });
  
@@ -26,8 +26,8 @@ diff -ruN a/agent-core/src/agent-loop.ts b/agent-core/src/agent-loop.ts
  				// Same aborted-run guard as the drain below: the steer interrupt unwound
  				// the tools, and a user interrupt that landed during that unwind must not
 diff -ruN a/agent-core/src/agent.ts b/agent-core/src/agent.ts
---- a/agent-core/src/agent.ts
-+++ b/agent-core/src/agent.ts
+--- a/agent-core/src/agent.ts	2026-12-26 08:33:56.000000000 +0000
++++ b/agent-core/src/agent.ts	2026-12-27 23:37:08.550311147 +0000
 @@ -670,6 +670,11 @@
  	 * to the steering or follow-up queue (not for internal restores). Reassign at any time.
  	 */
@@ -57,8 +57,8 @@ diff -ruN a/agent-core/src/agent.ts b/agent-core/src/agent.ts
  				if (this.#activeRunId !== runId) {
  					return [];
 diff -ruN a/agent-core/src/types.ts b/agent-core/src/types.ts
---- a/agent-core/src/types.ts
-+++ b/agent-core/src/types.ts
+--- a/agent-core/src/types.ts	2026-12-26 08:33:56.000000000 +0000
++++ b/agent-core/src/types.ts	2026-12-27 23:37:08.550529507 +0000
 @@ -563,6 +563,21 @@
  	getReasoning?: () => Effort | undefined;
  
@@ -99,9 +99,9 @@ diff -ruN a/agent-core/src/types.ts b/agent-core/src/types.ts
   * Result returned from `beforeToolCall`.
   *
 diff -ruN a/coding-agent/src/extensibility/extensions/types.ts b/coding-agent/src/extensibility/extensions/types.ts
---- a/coding-agent/src/extensibility/extensions/types.ts
-+++ b/coding-agent/src/extensibility/extensions/types.ts
-@@ -1061,6 +1061,14 @@
+--- a/coding-agent/src/extensibility/extensions/types.ts	2026-12-26 08:33:56.000000000 +0000
++++ b/coding-agent/src/extensibility/extensions/types.ts	2026-12-27 23:37:08.550735691 +0000
+@@ -1067,6 +1067,16 @@
  }
  
  /** Union of all event types */
@@ -109,6 +109,8 @@ diff -ruN a/coding-agent/src/extensibility/extensions/types.ts b/coding-agent/sr
 +	type: "gajaeway_lane_bind";
 +	/** The live session. The policy narrows it with its own structural contract. */
 +	session: unknown;
++	/** Runtime adapters module URL relative to the host package. */
++	runtimeAdapters: string;
 +	/** Called by the policy once it has attached. The host refuses a policy that never calls it. */
 +	bound: () => void;
 +}
@@ -116,7 +118,7 @@ diff -ruN a/coding-agent/src/extensibility/extensions/types.ts b/coding-agent/sr
  export type ExtensionEvent =
  	| ResourcesDiscoverEvent
  	| SessionEvent
-@@ -1094,7 +1102,8 @@
+@@ -1100,7 +1110,8 @@
  	| UserPythonEvent
  	| InputEvent
  	| ToolCallEvent
@@ -127,9 +129,9 @@ diff -ruN a/coding-agent/src/extensibility/extensions/types.ts b/coding-agent/sr
  // ============================================================================
  // Event Results
 diff -ruN a/coding-agent/src/sdk/session.ts b/coding-agent/src/sdk/session.ts
---- a/coding-agent/src/sdk/session.ts
-+++ b/coding-agent/src/sdk/session.ts
-@@ -4786,7 +4786,17 @@
+--- a/coding-agent/src/sdk/session.ts	2026-12-26 08:33:56.000000000 +0000
++++ b/coding-agent/src/sdk/session.ts	2026-12-27 23:37:08.552260144 +0000
+@@ -5246,7 +5246,17 @@
  		// its documented opt-out semantics: explicit paths still load, matching
  		// `cli/list-models.ts`. A caller-supplied `preloadedExtensions` result
  		// suppresses discovery entirely.
@@ -148,7 +150,7 @@ diff -ruN a/coding-agent/src/sdk/session.ts b/coding-agent/src/sdk/session.ts
  		// The merged `extensions` value includes the project layer, which can name
  		// any module. Only the user/global list is imported. A hand-edited value
  		// with an invalid shape contributes no extra paths.
-@@ -4830,6 +4840,11 @@
+@@ -5294,6 +5304,11 @@
  		};
  		const extensionsResult: LoadExtensionsResult = options.preloadedExtensions ?? (await loadStartupExtensions());
  		releaseExtensionResources = extensionsResult.release;
@@ -160,7 +162,7 @@ diff -ruN a/coding-agent/src/sdk/session.ts b/coding-agent/src/sdk/session.ts
  		if (options.preloadedExtensions === undefined) {
  			for (const { path: extPath, error } of extensionsResult.errors) {
  				logger.warn("Failed to load extension", { path: extPath, error });
-@@ -6915,6 +6930,7 @@
+@@ -7504,6 +7519,7 @@
  		// A writable resume must finish checking for restart cleanup before the
  		// caller observes the restored history and workflow tools.
  		await session.workflowGateToolRestoration;
@@ -169,9 +171,9 @@ diff -ruN a/coding-agent/src/sdk/session.ts b/coding-agent/src/sdk/session.ts
  		if (deferredExactMcpConfig || deferredConventionalMcp) {
  			let cancelled = false;
 diff -ruN a/coding-agent/src/session/agent-session.ts b/coding-agent/src/session/agent-session.ts
---- a/coding-agent/src/session/agent-session.ts
-+++ b/coding-agent/src/session/agent-session.ts
-@@ -8421,6 +8421,33 @@
+--- a/coding-agent/src/session/agent-session.ts	2026-12-26 08:33:56.000000000 +0000
++++ b/coding-agent/src/session/agent-session.ts	2026-12-27 23:37:08.564008034 +0000
+@@ -8691,6 +8691,33 @@
  		return this.#workflowGateToolRestoration;
  	}
  
@@ -205,7 +207,7 @@ diff -ruN a/coding-agent/src/session/agent-session.ts b/coding-agent/src/session
  	/** Model registry for API key resolution and model discovery */
  	get modelRegistry(): ModelRegistry {
  		return this.#modelRegistry;
-@@ -27689,6 +27716,8 @@
+@@ -28981,6 +29008,8 @@
  			persistAsSessionDefault?: boolean;
  			cause?: ModelChangeCause;
  			reason?: TemporaryModelReason;
@@ -214,7 +216,7 @@ diff -ruN a/coding-agent/src/session/agent-session.ts b/coding-agent/src/session
  			providerSessionScope?: TemporaryProviderSessionScope;
  			signal?: AbortSignal;
  			shouldMutate?: () => boolean;
-@@ -27796,6 +27825,7 @@
+@@ -29115,6 +29144,7 @@
  			this.sessionManager.appendModelChange(
  				`${model.provider}/${model.id}`,
  				options?.persistAsSessionDefault ? "default" : "temporary",
@@ -222,7 +224,7 @@ diff -ruN a/coding-agent/src/session/agent-session.ts b/coding-agent/src/session
  			);
  			// A run-scoped CLI override and a rollback to a captured model are not usage
  			// choices. A profile activation records its DEFAULT only once the whole
-@@ -35651,7 +35681,26 @@
+@@ -37541,7 +37571,26 @@
  					throw err;
  				}
  				if (Date.now() >= deadline) {

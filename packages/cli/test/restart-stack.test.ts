@@ -2052,7 +2052,7 @@ test("update restart flips gjc pin before broker step and restores on failure", 
 for (const drainFails of [false, true]) {
 	test(`update restart ${drainFails ? "leaves the active pin alone when the drain fails" : "places a staged replacement of the active pin before the broker step"}`, async () => {
 		const { home, cleanup } = await tempHome();
-		const version = "0.23.3";
+		const version = "0.24.1";
 		const executable = join(home, "gjc", "current", "bin", "gjc");
 		const newGjc = `#!/bin/sh\necho gjc/${version}\n`;
 		const runner: GjcInstallRunner = async (command, cwd) => {
@@ -2107,7 +2107,7 @@ for (const drainFails of [false, true]) {
 
 test("update restart restores the old copy of the same gjc version when the broker start fails", async () => {
 	const { home, cleanup } = await tempHome();
-	const version = "0.23.3";
+	const version = "0.24.1";
 	const executable = join(home, "gjc", "current", "bin", "gjc");
 	const runner: GjcInstallRunner = async (command, cwd) => {
 		if (command[0] === "bun") {

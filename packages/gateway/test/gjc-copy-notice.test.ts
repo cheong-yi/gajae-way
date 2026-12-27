@@ -15,9 +15,8 @@ import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-p
 const OWNER: OriginRef = { platform: "discord", kind: "dm", conversationId: "dm-owner", peerId: "owner" };
 const PATCH_DIR = join(import.meta.dir, "../../cli/src/patches/gajae-code");
 const DIGEST = createHash("sha256")
-	.update(`${await readFile(join(PATCH_DIR, "0.23.3-await-hold.patch"), "utf8")}\0`)
-	.update(`${await readFile(join(PATCH_DIR, "0.23.3-lane-switch.patch"), "utf8")}\0`)
-	.update(`${await readFile(join(PATCH_DIR, "0.23.3-no-soul.patch"), "utf8")}\0`)
+	.update(`${await readFile(join(PATCH_DIR, "0.24.1-lane-switch.patch"), "utf8")}\0`)
+	.update(`${await readFile(join(PATCH_DIR, "0.24.1-no-soul.patch"), "utf8")}\0`)
 	.update(await readFile(join(PATCH_DIR, "gajaeway-lane.ts"), "utf8"))
 	.digest("hex");
 
@@ -101,35 +100,35 @@ async function statusOf(socketPath: string): Promise<GatewayStatusResult> {
 
 test("the owner hears once about each change of the gjc copy, and status carries the same line", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-gjc-copy-"));
-	await copy("0.23.3", DIGEST);
-	const normal = `gjc/current in ${home} names the normal folder gjc/0.23.3: official version 0.23.3 with our patches await-hold, lane-switch, no-soul (set ${DIGEST.slice(0, 8)}).`;
+	await copy("0.24.1", DIGEST);
+	const normal = `gjc/current in ${home} names the normal folder gjc/0.24.1: official version 0.24.1 with our patches lane-switch, no-soul (set ${DIGEST.slice(0, 8)}).`;
 	const first = await boot();
 	expect(first.status.gjcCopy).toBe(normal);
 	expect(first.notices).toEqual([`[operator notice] ${normal}`]);
 	// A restart with the same copy says nothing.
 	expect((await boot()).notices).toHaveLength(1);
 
-	await copy("0.23.3+0a0b0c0d", DIGEST);
+	await copy("0.24.1+0a0b0c0d", DIGEST);
 	const repaired = await boot();
 	expect(repaired.status.gjcCopy).toContain(
-		"names the repaired folder gjc/0.23.3+0a0b0c0d: official version 0.23.3 with",
+		"names the repaired folder gjc/0.24.1+0a0b0c0d: official version 0.24.1 with",
 	);
 	expect(repaired.notices.slice(1)).toEqual([`[operator notice] ${repaired.status.gjcCopy}`]);
 	expect((await boot()).notices).toHaveLength(2);
 
 	// The same folder name with other patch contents.
-	await copy("0.23.3", "f".repeat(64));
+	await copy("0.24.1", "f".repeat(64));
 	expect((await boot()).notices).toHaveLength(3);
 });
 
 test("a folder whose name or patch receipt this build cannot confirm is unknown, never official", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-gjc-copy-"));
 	for (const [folder, receipt] of [
-		["0.23.3", undefined],
-		["0.23.3", ""],
-		["0.23.3", DIGEST.slice(0, 8)],
-		["0.23.3", "f".repeat(64)],
-		["0.23.3+copy", DIGEST],
+		["0.24.1", undefined],
+		["0.24.1", ""],
+		["0.24.1", DIGEST.slice(0, 8)],
+		["0.24.1", "f".repeat(64)],
+		["0.24.1+copy", DIGEST],
 		["0.18.8", DIGEST],
 		["other", DIGEST],
 	] as const) {
@@ -140,9 +139,9 @@ test("a folder whose name or patch receipt this build cannot confirm is unknown,
 	}
 	expect((await boot()).notices).toHaveLength(1);
 	// A folder outside gjc/ is not an install, whatever its name and receipt say.
-	await copy("0.23.3", DIGEST);
-	await rename(join(home, "gjc", "0.23.3"), join(home, "0.23.3"));
-	await symlink("../0.23.3", join(home, "gjc", "0.23.3"));
+	await copy("0.24.1", DIGEST);
+	await rename(join(home, "gjc", "0.24.1"), join(home, "0.24.1"));
+	await symlink("../0.24.1", join(home, "gjc", "0.24.1"));
 	expect(describeGjcCopy(home)).toContain("unknown.");
 	await rm(join(home, "gjc", "current"));
 	expect(describeGjcCopy(home)).toContain("names no folder: unknown.");
@@ -150,7 +149,7 @@ test("a folder whose name or patch receipt this build cannot confirm is unknown,
 
 test("without an owner nothing is sent, and the notice goes out once an owner is configured", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-gjc-copy-"));
-	await copy("0.23.3", DIGEST);
+	await copy("0.24.1", DIGEST);
 	const silent = await boot(false);
 	expect(silent.status.gjcCopy).toContain("normal folder");
 	expect(silent.notices).toEqual([]);
@@ -159,7 +158,7 @@ test("without an owner nothing is sent, and the notice goes out once an owner is
 
 test("a booted gateway describes the copy that gjc/current names", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-gjc-copy-"));
-	await copy("0.23.3+0a0b0c0d", DIGEST);
+	await copy("0.24.1+0a0b0c0d", DIGEST);
 	await mkdir(join(home, "gjc", "current", "bin"));
 	await writeFile(join(home, "gjc", "current", "bin", "gjc"), "");
 	await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1 }));

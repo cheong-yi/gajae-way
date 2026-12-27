@@ -33,6 +33,14 @@ export const DEFAULT_WORK_MAX_LANES = 4;
 export const DEFAULT_WORK_IDLE_RETIRE_MS = 6 * 60 * 60_000;
 const WORK_IDLE_RETIRE_MIN_MS = 60_000;
 const WORK_IDLE_RETIRE_MAX_MS = 7 * 24 * 60 * 60_000;
+/**
+ * How long a worker lane attempt may stay in a held awaited-jobs wait before the
+ * gateway aborts it. Matches gjc's default `sdk.promptMaxRuntimeMs` (6h), which
+ * the hold pauses; a held turn gets one more such window before it is failed.
+ */
+export const DEFAULT_WORK_HELD_WAIT_LIMIT_MS = 6 * 60 * 60_000;
+const WORK_HELD_WAIT_LIMIT_MIN_MS = 60_000;
+const WORK_HELD_WAIT_LIMIT_MAX_MS = 7 * 24 * 60 * 60_000;
 /** Wall-clock bound for one completion-check command. */
 export const DEFAULT_COMPLETION_CHECK_TIMEOUT_MS = 30_000;
 const COMPLETION_CHECK_TIMEOUT_MIN_MS = 1_000;
@@ -55,6 +63,7 @@ export interface WorkCompletionCheckConfig {
 export interface WorkLaneConfig {
 	readonly maxLanes?: number;
 	readonly idleRetireMs?: number;
+	readonly heldWaitLimitMs?: number;
 	readonly allowNested?: boolean;
 	/**
 	 * Ask each new lane session host to plan on its planning model, which also
@@ -84,7 +93,8 @@ export interface WorkCommonsConfig {
 export const DEFAULT_SESSIONS_MAX_LIVE_HOSTS = 8;
 /** A persona host idle for this long is ended by the sweep; its session resumes with history on the next turn. */
 export const DEFAULT_SESSIONS_IDLE_RETIRE_MS = 6 * 60 * 60_000;
-const SESSIONS_MAX_LIVE_HOSTS_MAX = 256;
+const SESSIONS_MAX_LIVE_HOSTS_MAX = 100_000;
+const WORK_MAX_LANES_MAX = 10_000;
 const SESSIONS_IDLE_RESET_MIN_MS = 60_000;
 const SESSIONS_IDLE_RESET_MAX_MS = 30 * 24 * 60 * 60_000;
 /**
@@ -209,6 +219,24 @@ export interface GatewayConfigFile {
 	readonly locale?: "en" | "ko";
 	/** Platform-specific policies. */
 	readonly slack?: SlackGatewayPolicy;
+	/**
+	 * Opt-in mirroring of an agent's thread-root summon answer to its parent channel
+	 * root (round scoring reads only the root; summons arrive in a thread). Unset or
+	 * an empty `channels` map means off: no answer is ever mirrored by default.
+	 * Supported parents accept ordinary channel messages (Slack channels and
+	 * Discord text/announcement channels); Discord forum/media parents are refused.
+	 */
+	readonly threadSummonMirror?: ThreadSummonMirrorConfig;
+}
+
+export interface ThreadSummonMirrorChannelConfig {
+	/** Platform-scoped author ids whose thread-root summon qualifies for mirroring; empty/absent matches nobody. */
+	readonly summonerAuthorIds: readonly string[];
+}
+
+export interface ThreadSummonMirrorConfig {
+	/** Keyed by parent channel conversation id (legacy bare id on Discord, or `platform:id`), same lookup as `channels`. */
+	readonly channels: Readonly<Record<string, ThreadSummonMirrorChannelConfig>>;
 }
 
 export interface SlackGatewayPolicy {
@@ -473,6 +501,37 @@ function parseChannels(value: unknown): Readonly<Record<string, ChannelPolicy>> 
 	return channels;
 }
 
+function parseThreadSummonMirror(value: unknown): ThreadSummonMirrorConfig | undefined {
+	if (value === undefined) return undefined;
+	const input = requireObject(value, "threadSummonMirror");
+	const known = ["channels"] as const;
+	if (Object.keys(input).some((key) => !known.includes(key as (typeof known)[number])))
+		throw new ConfigError("config_invalid", "threadSummonMirror contains an unknown field");
+	const channelsInput =
+		input.channels === undefined ? {} : requireObject(input.channels, "threadSummonMirror.channels");
+	const channels: Record<string, ThreadSummonMirrorChannelConfig> = {};
+	for (const [conversationId, channel] of Object.entries(channelsInput)) {
+		const item = requireObject(channel, `threadSummonMirror.channels.${conversationId}`);
+		const knownChannelFields = ["summonerAuthorIds"] as const;
+		if (Object.keys(item).some((key) => !knownChannelFields.includes(key as (typeof knownChannelFields)[number])))
+			throw new ConfigError(
+				"config_invalid",
+				`threadSummonMirror.channels.${conversationId} contains an unknown field`,
+			);
+		const summonerAuthorIds = parseStringArray(
+			item.summonerAuthorIds,
+			`threadSummonMirror.channels.${conversationId}.summonerAuthorIds`,
+		);
+		if (summonerAuthorIds.length === 0)
+			throw new ConfigError(
+				"config_invalid",
+				`threadSummonMirror.channels.${conversationId}.summonerAuthorIds must be a non-empty array`,
+			);
+		channels[conversationId] = { summonerAuthorIds };
+	}
+	return { channels };
+}
+
 /** Turn budgets are whole positive counts; 0 would mean "never admit", which `audience` already expresses. */
 function parsePositiveTurnCount(value: unknown, field: string): number | undefined {
 	if (value === undefined) return undefined;
@@ -714,6 +773,7 @@ function parseWork(value: unknown): WorkLaneConfig {
 			(key) =>
 				key !== "maxLanes" &&
 				key !== "idleRetireMs" &&
+				key !== "heldWaitLimitMs" &&
 				key !== "allowNested" &&
 				key !== "prewalk" &&
 				key !== "commons" &&
@@ -722,13 +782,15 @@ function parseWork(value: unknown): WorkLaneConfig {
 	)
 		throw new ConfigError(
 			"config_invalid",
-			"work may only contain maxLanes, idleRetireMs, allowNested, prewalk, commons, and completionCheck",
+			"work may only contain maxLanes, idleRetireMs, heldWaitLimitMs, allowNested, prewalk, commons, and completionCheck",
 		);
 	if (
 		input.maxLanes !== undefined &&
-		(!Number.isInteger(input.maxLanes) || (input.maxLanes as number) < 1 || (input.maxLanes as number) > 256)
+		(!Number.isInteger(input.maxLanes) ||
+			(input.maxLanes as number) < 1 ||
+			(input.maxLanes as number) > WORK_MAX_LANES_MAX)
 	)
-		throw new ConfigError("config_invalid", "work.maxLanes must be an integer between 1 and 256");
+		throw new ConfigError("config_invalid", `work.maxLanes must be an integer between 1 and ${WORK_MAX_LANES_MAX}`);
 	if (
 		input.idleRetireMs !== undefined &&
 		(!Number.isInteger(input.idleRetireMs) ||
@@ -741,12 +803,23 @@ function parseWork(value: unknown): WorkLaneConfig {
 		);
 	if (input.allowNested !== undefined && typeof input.allowNested !== "boolean")
 		throw new ConfigError("config_invalid", "work.allowNested must be a boolean");
+	if (
+		input.heldWaitLimitMs !== undefined &&
+		(!Number.isInteger(input.heldWaitLimitMs) ||
+			(input.heldWaitLimitMs as number) < WORK_HELD_WAIT_LIMIT_MIN_MS ||
+			(input.heldWaitLimitMs as number) > WORK_HELD_WAIT_LIMIT_MAX_MS)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`work.heldWaitLimitMs must be an integer between ${WORK_HELD_WAIT_LIMIT_MIN_MS} and ${WORK_HELD_WAIT_LIMIT_MAX_MS}`,
+		);
 	if (input.prewalk !== undefined && typeof input.prewalk !== "boolean")
 		throw new ConfigError("config_invalid", "work.prewalk must be a boolean");
 	const commons = parseWorkCommons(input.commons);
 	return {
 		...(input.maxLanes === undefined ? {} : { maxLanes: input.maxLanes as number }),
 		...(input.idleRetireMs === undefined ? {} : { idleRetireMs: input.idleRetireMs as number }),
+		...(input.heldWaitLimitMs === undefined ? {} : { heldWaitLimitMs: input.heldWaitLimitMs as number }),
 		...(input.allowNested === undefined ? {} : { allowNested: input.allowNested as boolean }),
 		...(input.prewalk === undefined ? {} : { prewalk: input.prewalk as boolean }),
 		...(commons === undefined ? {} : { commons }),
@@ -1037,6 +1110,9 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
 		...(input.locale === undefined ? {} : { locale: parseLocale(input.locale) }),
 		...(input.slack === undefined ? {} : { slack: parseSlackConfig(input.slack) }),
+		...(input.threadSummonMirror === undefined
+			? {}
+			: { threadSummonMirror: parseThreadSummonMirror(input.threadSummonMirror) }),
 	};
 }
 
@@ -1149,9 +1225,10 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
  * resolved per inbound message), `stallTimeoutMs` (tail liveness alarms) and
  * `sessions` (persona host cap, host retirement, and idle session reset, applied
  * to the next bind and sweep), `model` (applied to inherited sessions at their
- * next turn), and `restartNotice` (read when the next restart drain starts or
- * closes). Removing a configured model requires restart because GJC has no
- * live reset to its unspecified default.
+ * next turn), `restartNotice` (read when the next restart drain starts or
+ * closes), and `threadSummonMirror` (read per terminal reply to decide whether
+ * to mirror a thread-root summon answer). Removing a configured model requires
+ * restart because GJC has no live reset to its unspecified default.
  */
 export const RELOADABLE_FIELDS = [
 	"mentionAllowlist",
@@ -1165,6 +1242,7 @@ export const RELOADABLE_FIELDS = [
 	"restartNotice",
 	"locale",
 	"slack",
+	"threadSummonMirror",
 ] as const;
 
 /** Fields bound to live startup resources and therefore changeable only by restart. */

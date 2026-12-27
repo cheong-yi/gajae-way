@@ -115,7 +115,7 @@ test("migrate backs up and upgrades schema 64 while preserving recorded authorit
 			raw
 				.query("SELECT version FROM schema_migrations WHERE version >= 64 AND version < 1000 ORDER BY version")
 				.values(),
-		).toEqual([[64], [65], [66], [67], [68], [69]]);
+		).toEqual([[64], [65], [66], [67], [68], [69], [70], [71], [72]]);
 	} finally {
 		raw.close();
 	}

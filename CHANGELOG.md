@@ -4,6 +4,7 @@
 
 ### Features
 - **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored in a durable key that a rolled-back binary cannot erase, so resumes, `--firstmate-correction`, restarts, config edits and a rollback/reinstall keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, a post-commit checklist failure is reported without claiming the switch was kept, and the hidden continue nudge is sent at most once per session.
+- **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
 
 ### Fixes
 - **gateway**: Start a new `awaiting_checks` cycle only after the lane's HEAD moves past its admission head, and bind a discovered PR only when its head is that commit, so a lane on a shared checkout no longer adopts the branch's existing PR (#727)
@@ -22,6 +23,7 @@
 - **gateway**: Rebind conversation sessions after trusted runtime-owned rebindable terminal failures such as `managed_append_identity_mismatch`, without replaying the failed turn or rerouting queued messages (#1026)
 - **merge**: Merge upstream/dev 2bfc88d58 (#1019) and upstream/main 07da91831 (0.5.7). `scripts/swap.sh` provisions the broker through `gajaeway-gateway broker-agent provision`, so it gets the canonical trigger allowance without a change of its own.
 - **merge**: Merge upstream/dev 5768fc21f (#1027 live-helper holds, #1028 requester-answer recovery, #1038/#1039 Discord enforceNonce, #1047/#1048 watchdog lag, #970/#1016/#1013/#852/#1004). Schema moves from upstream 67 to 69; fork schema stays 1001 through 1006.
+- **merge**: Merge upstream/dev b82afee9b (#1050 stdin GJC session credentials, #1051 autolink sweep, #1052 settled lane recovery, #1053 high-scale, #1056 regressions, #1057 stored session replacement, #1022/#1024 quarantine lift and stuck-lane recovery). Schema moves from upstream 69 to 72; fork schema stays 1001 through 1006.
 
 ## [0.5.7] - 2026-12-21
 
@@ -52,7 +54,7 @@
 - **cli**: Authenticate GitHub release lookups with `GH_TOKEN` or `GITHUB_TOKEN` and report API rate limits (#984)
 
 ### Deps
-- **gateway**: Pin GJC 0.23.3 (a patch update within the verified 0.23 contract, replacing 0.23.0)
+- **gateway**: Pin GJC 0.24.1 (a feature update within the 0.24 contract, replacing 0.23.3); the lane-switch and no-soul patches are ported to 0.24.1, and the await-hold patch is dropped because 0.24.1 already holds awaited work through the prompt deadline.
 
 ### Fixes
 - **gateway**: Resolve service pin candidates from the wired binaries first, serialize install/repair/restart leases, and resolve one home for CLI sockets, services, and update leases (#762)

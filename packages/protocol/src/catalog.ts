@@ -805,6 +805,20 @@ export interface MonitorSpec {
 	 * suppressed per monitor, target origin and fact. See issue #930.
 	 */
 	readonly changeOnlyPolicy?: boolean;
+	/**
+	 * Opaque typed canonical repository identity binding this repo-followup
+	 * monitor's disposal scope. Returned forms are `:remote:<host>/<path>` for a
+	 * hosted remote, `:remote:/<owner>/<repo>` for a hostless bare token, and
+	 * `:local:<path>` for an absolute local path (including `~` expansion,
+	 * decoded `file://` URLs, and lexically resolved `.`/`..` segments; escaping
+	 * dot segments are rejected). It is not a plain `owner/repo` string. Set only
+	 * when creating the monitor from a direct local operator connection with a
+	 * server-verified operator credential (session principals, including the
+	 * configured owner's session, and token-less connections cannot bind it); the
+	 * scope is immutable for an existing monitor ID, so bind or change it by
+	 * creating a new monitor ID.
+	 */
+	readonly canonicalRepository?: string;
 	readonly enabled?: boolean;
 }
 
@@ -828,7 +842,13 @@ export interface MonitorInvalidRecord {
 	readonly loadable: boolean;
 }
 
-export interface MonitorUpdateParams extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens">> {
+/**
+ * Writable monitor fields for an existing monitor ID. Repository scope
+ * (`canonicalRepository`) is intentionally absent: it is immutable once the
+ * monitor exists, and binding or changing it requires a new monitor ID.
+ */
+export interface MonitorUpdateParams
+	extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens" | "canonicalRepository">> {
 	readonly monitorId: string;
 	/** Null clears the observed-usage roll threshold on update. */
 	readonly contextRollTokens?: number | null;
@@ -1227,6 +1247,8 @@ export interface PromptStatusBody {
 
 export interface WorkStatusParams {
 	readonly name: string;
+	readonly githubAuth?: boolean;
+	readonly operatorToken?: string;
 }
 
 /** Select an immutable task and exact operation, never the latest attempt. */
@@ -1436,6 +1458,7 @@ export interface WorkInspectResult {
 
 /** Read-only durable snapshot plus a matching-binding live operation query. */
 export interface WorkStatusResult {
+	readonly githubAuth?: "authenticated" | "unauthenticated" | "unavailable";
 	readonly disposition?: WorkDisposition;
 	readonly jobId: string;
 	readonly state: string;
@@ -1627,6 +1650,13 @@ export interface WorkDisposition {
 	readonly at: string;
 	readonly priorState: "awaiting_operator";
 }
+/**
+ * Dispose an unbound `awaiting_operator` obligation with an ended attempt.
+ * Only the owning conversation, a local operator, or an operator-authorized
+ * repo-followup monitor session whose canonical repository identity matches
+ * the lane's persisted repository prove authorization. A repository-less lane
+ * (no persisted `lane.repository`) cannot be disposed by a monitor session.
+ */
 export interface WorkDisposeParams {
 	readonly name: string;
 	readonly opRef: string;
@@ -1641,6 +1671,35 @@ export interface WorkDisposeResult {
 	readonly eligible: true;
 	readonly dryRun: boolean;
 	readonly disposition: WorkDisposition;
+}
+
+export interface WorkQuarantineLiftParams {
+	readonly name: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly dryRun?: boolean;
+	/** Operator credential; session callers are rejected even when it is valid. */
+	readonly operatorToken: string;
+}
+
+export interface WorkQuarantineLift {
+	readonly liftId: number;
+	readonly subjectId: string;
+	readonly quarantineCutoverId: string;
+	readonly cutoverSeq: number;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly at: string;
+}
+
+export interface WorkQuarantineLiftResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly lift: WorkQuarantineLift;
 }
 
 /**
@@ -2418,6 +2477,7 @@ export interface VerbCatalogV01 {
 		params: WorkDisposeParams;
 		result: WorkDisposeResult;
 	};
+	"work.quarantine.lift": { params: WorkQuarantineLiftParams; result: WorkQuarantineLiftResult };
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
@@ -2496,6 +2556,7 @@ export const VERBS_V01 = [
 	"work.jobs",
 	"work.retire",
 	"work.dispose",
+	"work.quarantine.lift",
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",

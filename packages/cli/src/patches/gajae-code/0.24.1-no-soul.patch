@@ -1,7 +1,7 @@
 diff -ruN a/coding-agent/src/prompts/system/system-prompt.md b/coding-agent/src/prompts/system/system-prompt.md
---- a/coding-agent/src/prompts/system/system-prompt.md
-+++ b/coding-agent/src/prompts/system/system-prompt.md
-@@ -246,34 +246,4 @@
+--- a/coding-agent/src/prompts/system/system-prompt.md	2026-12-26 08:33:56.000000000 +0000
++++ b/coding-agent/src/prompts/system/system-prompt.md	2026-12-27 23:37:08.688322813 +0000
+@@ -251,34 +251,4 @@
  </verification>
  </workflow>
  

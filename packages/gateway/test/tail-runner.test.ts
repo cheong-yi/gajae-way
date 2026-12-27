@@ -124,6 +124,37 @@ test("a custom message keeps its type, so the lane policy's notice is readable",
 	expect(speech?.assistantText).toBe("done");
 });
 
+test("decodes real gjc awaited-jobs notice frames from the relay stream", () => {
+	for (const source of ["awaited-jobs-wait", "awaited-jobs-resume"] as const) {
+		const frame = {
+			type: "event",
+			kind: "notice",
+			commandId: "cmd-1",
+			turnId: "turn-1",
+			payload: {
+				event_type: "notice",
+				event: {
+					type: "notice",
+					level: "info",
+					message: source === "awaited-jobs-wait" ? "Waiting for awaited jobs." : "Awaited job wait released.",
+					source,
+				},
+			},
+		};
+		expect(decodeStreamFrame(frame)).toEqual([
+			{
+				kind: "notice",
+				rawKind: "notice",
+				commandId: "cmd-1",
+				turnId: "turn-1",
+				payload: { source },
+				steerEcho: false,
+				idle: false,
+			},
+		]);
+	}
+});
+
 test("passive observer attach uses only free capacity and never evicts an existing handle", async () => {
 	const relay = scriptedRelay(async () => ({ ok: true }));
 	const runner = new TailRunner({ stream: relay.spawn, repo: "/tmp", maxTailProcesses: 1 });

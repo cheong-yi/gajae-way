@@ -17,7 +17,7 @@ import { dirname, join } from "node:path";
 const REPO = join(import.meta.dir, "..", "..");
 const SKILL = ".gjc/skills/verify-firstmate/scripts";
 const PATCHES = "packages/cli/src/patches/gajae-code";
-const PIN = "0.23.3";
+const PIN = "0.24.1";
 const PACKAGE = "node_modules/@gajae-code/coding-agent/src";
 const roots: string[] = [];
 
@@ -70,8 +70,6 @@ function scratch() {
 	const prefix = (path: string, patched = true, version = PIN) => {
 		const patches = join(checkout, PATCHES);
 		const receipt = new Bun.CryptoHasher("sha256")
-			.update(readFileSync(join(patches, `${PIN}-await-hold.patch`)))
-			.update("\0")
 			.update(readFileSync(join(patches, `${PIN}-lane-switch.patch`)))
 			.update("\0")
 			.update(readFileSync(join(patches, `${PIN}-no-soul.patch`)))

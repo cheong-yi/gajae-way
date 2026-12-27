@@ -509,7 +509,9 @@ describe("explicit completed-job reopening", () => {
 		);
 		for (const attempts of [[attempt({ endState: "completed" })], [attempt(), later]]) {
 			const invalid = { ...original, attempts };
-			expect(() => reopenCompletedJob(invalid, attempts.at(-1)!.opRef)).toThrow(LaneJobError);
+			const lastAttempt = attempts.at(-1);
+			if (!lastAttempt) throw new Error("attempt fixture is empty");
+			expect(() => reopenCompletedJob(invalid, lastAttempt.opRef)).toThrow(LaneJobError);
 		}
 		expect(() =>
 			reopenCompletedJob(

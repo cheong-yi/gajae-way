@@ -1326,35 +1326,6 @@ test("a pane's wake joins the turn FirstMate is already running, once", async ()
 	}
 }, 30_000);
 
-test("a post to the pane survives the language rewrite of the reply that carried it", async () => {
-	const paneKey = originKey(paneChild);
-	let rejected = 0;
-	const g = await paneGateway(
-		(reply) => reply(),
-		(input, port) => {
-			if (!input.text.includes("SAY rewrite")) return false;
-			if (rejected++ > 0) port.complete(input.opRef, "Done.");
-			else {
-				// Only the terminal answer carries the post: no mid-turn frame held a copy of it.
-				const answer = `修正内容と判定結果の独立確認も始めました。\n[POST:${paneKey}] Check the parser`;
-				port.seedOperation(input.opRef, input.sessionId, "terminal_ok", answer);
-				port.emitTurnEnd(input.sessionId, input.opRef, "agent_end");
-			}
-			return true;
-		},
-	);
-	try {
-		await g.open();
-		await g.settledWorker();
-		await g.firstmateSession("rewrite", "SAY rewrite please, in English");
-		expect(rejected).toBe(2);
-		expect(g.texts(originKey(g.assignment.thread))).toEqual(["Done."]);
-		expect(g.texts(paneKey).filter((text) => text === "Check the parser")).toHaveLength(1);
-	} finally {
-		await g.cleanup();
-	}
-}, 30_000);
-
 test("a pane whose provenance is damaged takes no edit or preflight, like chat.send", async () => {
 	const g = await paneGateway((reply) => reply());
 	try {

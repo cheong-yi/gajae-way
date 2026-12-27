@@ -53,16 +53,16 @@ export async function startScript(
 		}, timeoutMs);
 		try {
 			const result = await Promise.race([
-				Promise.all([new Response(spawned.stdout).text(), spawned.exited]),
+				Promise.all([readBoundedStdout(spawned.stdout, OUTPUT_LIMIT), spawned.exited]),
 				expired.promise,
 			]);
 			if (!result) return { failure: `no result after ${timeoutMs / 1000} seconds` };
-			const [output, code] = result;
+			const [captured, code] = result;
 			const exit = code === FINISHED_EXIT_CODE ? "finished" : code === REPEATED_EXIT_CODE ? "repeated" : undefined;
 			if (code !== 0 && !exit) return { failure: `exit code ${code}` };
-			return output.length > OUTPUT_LIMIT
+			return captured.truncated
 				? { failure: `output of more than ${OUTPUT_LIMIT} characters` }
-				: { output, exit };
+				: { output: captured.text, exit };
 		} finally {
 			clearTimeout(timer);
 		}
@@ -103,4 +103,40 @@ export async function startScript(
 		child?.kill("SIGKILL");
 		await child?.exited;
 	};
+}
+
+/** Reads at most `limit` characters from a stream, cancelling early so runaway scripts never OOM the gateway. */
+async function readBoundedStdout(
+	stream: ReadableStream<Uint8Array> | null | undefined,
+	limit: number,
+): Promise<{ readonly text: string; readonly truncated: boolean }> {
+	if (!stream) return { text: "", truncated: false };
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let text = "";
+	let truncated = false;
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			text += decoder.decode(value, { stream: true });
+			if (text.length > limit) {
+				text = text.slice(0, limit);
+				truncated = true;
+				await reader.cancel().catch(() => {});
+				break;
+			}
+		}
+		if (!truncated) {
+			text += decoder.decode();
+			if (text.length > limit) {
+				text = text.slice(0, limit);
+				truncated = true;
+			}
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	return { text, truncated };
 }
