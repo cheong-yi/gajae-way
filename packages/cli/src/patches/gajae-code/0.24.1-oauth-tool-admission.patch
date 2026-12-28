@@ -1,0 +1,100 @@
+diff -ruN a/agent-core/src/agent-loop.ts b/agent-core/src/agent-loop.ts
+--- a/agent-core/src/agent-loop.ts
++++ b/agent-core/src/agent-loop.ts
+@@ -4834,9 +4834,29 @@
+ 			let attemptAdmission: AttemptToolAdmission | undefined;
+ 			let submittedPayloadTools: SubmittedPayloadTools | undefined;
+ 			let submittedPayloadToolChoice: unknown;
+-			const captureSubmittedPayload = (payload: unknown): void => {
+-				submittedPayloadTools = extractSubmittedPayloadTools(payload);
+-				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(payload);
++			const captureSubmittedPayload: NonNullable<AgentLoopConfig["onPayloadObserved"]> = (
++				wirePayload,
++				_model,
++				_scope,
++				_signal,
++				admission,
++			) => {
++				if (admission) {
++					// The provider has already decoded canonical names. An unrelated custom
++					// wire alias must not claim a declaration or make it ambiguous.
++					submittedPayloadTools = {
++						names: new Set(admission.canonicalNames),
++						declarations: admission.canonicalNames.map(name => ({
++							kind: "exact",
++							canonicalName: name,
++							names: [name],
++						})),
++					};
++					submittedPayloadToolChoice = admission.toolChoice;
++					return;
++				}
++				submittedPayloadTools = extractSubmittedPayloadTools(wirePayload);
++				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(wirePayload);
+ 			};
+ 			const attemptTransaction = managedTransaction;
+ 			const recoveryAttempt = pendingRecovery;
+@@ -6051,7 +6071,7 @@
+ 	toolChoiceOverride?: { value: ToolChoice | undefined },
+ 	managedAttemptTransaction?: ManagedAttemptTransaction,
+ 	resolveIntentRepairAdmission?: () => AttemptToolAdmission,
+-	observeSubmittedPayload?: (payload: unknown) => void,
++	observeSubmittedPayload?: AgentLoopConfig["onPayloadObserved"],
+ ): Promise<AssistantMessage> {
+ 	const managedDegradedFieldDiagnostics = new Set<string>();
+ 	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;
+diff -ruN a/ai/src/providers/anthropic.ts b/ai/src/providers/anthropic.ts
+--- a/ai/src/providers/anthropic.ts
++++ b/ai/src/providers/anthropic.ts
+@@ -1180,6 +1180,17 @@
+ 	return name.slice(prefixOverride.length);
+ };
+ 
++// Decode once, just as we do for tool_use. Hooks may have removed tools or replaced the choice.
++function oauthToolAdmission(params: MessageCreateParamsStreaming) {
++	const choice = params.tool_choice;
++	return {
++		canonicalNames: (params.tools ?? []).flatMap(tool =>
++			"name" in tool && typeof tool.name === "string" ? [stripClaudeToolPrefix(tool.name)] : [],
++		),
++		toolChoice: choice?.type === "tool" ? { ...choice, name: stripClaudeToolPrefix(choice.name) } : choice,
++	};
++}
++
+ // Anthropic requires image `data` to be standard (RFC 4648) base64: the standard
+ // alphabet only, correct quartet grouping, and padding (when present) confined to
+ // a trailing `=`/`==`. A resident image whose blob went missing bakes a
+@@ -2716,7 +2727,13 @@
+ 				if (replacementPayload !== undefined) {
+ 					nextParams = replacementPayload as typeof nextParams;
+ 				}
+-				options?.onPayloadObserved?.(nextParams, model, options?.attemptScope, options?.signal);
++				options?.onPayloadObserved?.(
++					nextParams,
++					model,
++					options.attemptScope,
++					options.signal,
++					isOAuthToken ? oauthToolAdmission(nextParams) : undefined,
++				);
+ 				// The compaction request exists to summarize the thinking and persisted
+ 				// conversation it was sent. A payload hook may shape non-message fields,
+ 				// but the signed blocks and conversation content must survive unchanged.
+diff -ruN a/ai/src/types.ts b/ai/src/types.ts
+--- a/ai/src/types.ts
++++ b/ai/src/types.ts
+@@ -564,7 +564,14 @@
+ 	 * The agent loop uses it to capture the actual submitted tool list and wire
+ 	 * tool choice for dispatch admission without installing a user payload hook.
+ 	 */
+-	onPayloadObserved?: (payload: unknown, model?: Model<Api>, scope?: AttemptScopeRef, signal?: AbortSignal) => void;
++	onPayloadObserved?: (
++		payload: unknown,
++		model?: Model<Api>,
++		scope?: AttemptScopeRef,
++		signal?: AbortSignal,
++		/** Final declarations and choice in the response parser's namespace when wire names differ. */
++		admission?: { canonicalNames: readonly string[]; toolChoice?: unknown },
++	) => void;
+ 	/**
+ 	 * Optional callback for provider response metadata after headers are received.
+ 	 * The `scope` parameter carries the per-attempt identity for execution attribution.

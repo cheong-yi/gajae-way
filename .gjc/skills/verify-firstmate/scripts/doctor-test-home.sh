@@ -17,6 +17,7 @@ PATCHES=(
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-lane-switch.patch"
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-no-soul.patch"
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-maintenance-scope.patch"
+	"$checkout/packages/cli/src/patches/gajae-code/$PIN-oauth-tool-admission.patch"
 )
 POLICY=$checkout/packages/cli/src/patches/gajae-code/gajaeway-lane.ts
 BINARY=$TEST_HOME/bin/gajaeway-gateway.new

@@ -6,6 +6,9 @@
 - **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored in a durable key that a rolled-back binary cannot erase, so resumes, `--firstmate-correction`, restarts, config edits and a rollback/reinstall keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, a post-commit checklist failure is reported without claiming the switch was kept, and the hidden continue nudge is sent at most once per session.
 - **gateway**: Add opt-in, duplicate-safe automatic mirroring of a thread-root summon's finished answer to its parent channel root (`threadSummonMirror`), through the ordinary cross-post ledger
 
+### Deps
+- **gateway**: Apply `0.24.1-oauth-tool-admission.patch` to GJC 0.24.1, carrying upstream #8821 for gajae-code #8810, because 0.24.1 rejects every tool call on Anthropic OAuth logins; drop this when the pinned GJC release contains #8821.
+
 ### Fixes
 - **gateway**: Start a new `awaiting_checks` cycle only after the lane's HEAD moves past its admission head, and bind a discovered PR only when its head is that commit, so a lane on a shared checkout no longer adopts the branch's existing PR (#727)
 - **gateway**: An isolated successor replay without a prewalk flag hashes the two-element receipt shape an older binary wrote, so a replay across the upgrade returns the original op instead of `successor_request_mismatch`; the short-lived three-element unflagged receipt is accepted too.

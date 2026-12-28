@@ -21,6 +21,7 @@ import { homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 import laneSwitchPatch0241 from "./patches/gajae-code/0.24.1-lane-switch.patch" with { type: "text" };
 import maintenanceScopePatch0241 from "./patches/gajae-code/0.24.1-maintenance-scope.patch" with { type: "text" };
 import noSoulPatch0241 from "./patches/gajae-code/0.24.1-no-soul.patch" with { type: "text" };
+import oauthToolAdmissionPatch0241 from "./patches/gajae-code/0.24.1-oauth-tool-admission.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
 // file is imported directly by lane-extension.test.ts.
 import lanePolicyModule from "./patches/gajae-code/gajaeway-lane.ts" with { type: "text" };
@@ -52,6 +53,8 @@ const INSTALL_PATCHES: Readonly<Record<string, readonly InstallPatch[]>> = {
 		{ name: "no-soul", text: noSoulPatch0241 },
 		// GJC loses a prompt's end when a to-do reminder follows mid-run compaction; drop this when the pinned GJC release contains #8925.
 		{ name: "maintenance-scope", text: maintenanceScopePatch0241 },
+		// 0.24.1 rejects every tool call on Anthropic OAuth; drop this when the pinned GJC release contains #8821.
+		{ name: "oauth-tool-admission", text: oauthToolAdmissionPatch0241 },
 	],
 };
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";

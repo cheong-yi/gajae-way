@@ -20,8 +20,8 @@ files=("$patches/$version"-*.patch)
 
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-printf '{"name":"gjc-pristine","private":true,"dependencies":{"@gajae-code/coding-agent":"%s","@gajae-code/agent-core":"%s"}}\n' \
-	"$version" "$version" >"$tmp/package.json"
+printf '{"name":"gjc-pristine","private":true,"dependencies":{"@gajae-code/coding-agent":"%s","@gajae-code/agent-core":"%s","@gajae-code/ai":"%s"}}\n' \
+	"$version" "$version" "$version" >"$tmp/package.json"
 (cd "$tmp" && bun install --ignore-scripts --prefer-offline --silent) || {
 	echo "gjc-pristine: installing @gajae-code/coding-agent@$version failed" >&2
 	exit 2
