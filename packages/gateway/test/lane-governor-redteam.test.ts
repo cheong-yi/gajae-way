@@ -382,7 +382,7 @@ test("G3 ambiguous close retains identity until broker explicitly disowns sessio
 		expect(database.bindings.getSessionRecord("work/task/a")).toEqual(before);
 		expect(governor.activeLanes()).toHaveLength(1);
 		port.disowned = true;
-		expect(await governor.retire("a", "operator")).toMatchObject({ retired: true, closed: false });
+		expect(await governor.retire("a", "operator")).toMatchObject({ retired: true, closed: true });
 		expect(database.bindings.getSessionRecord("work/task/a")).toEqual({ sessionId: "", epoch: before.epoch + 1 });
 		expect(port.closes).toHaveLength(2);
 	} finally {

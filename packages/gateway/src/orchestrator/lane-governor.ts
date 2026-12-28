@@ -845,6 +845,7 @@ export class LaneGovernor {
 			}
 			// For dead/disowned sessions confirmed by fresh liveness check, proceed with rotation.
 			gone = closeFailureLiveness;
+			closed = true;
 		}
 		// The session is closed or proven gone. A job still parked for its operator ends
 		// here, in the transaction that frees the slot, as it does for the sweep and for
@@ -1104,7 +1105,7 @@ export class LaneGovernor {
 				"error",
 			);
 			return released
-				? { released: true, closed: false }
+				? { released: true, closed: true }
 				: { released: false, reason: `session.close failed and the session is not proven gone: ${detail}` };
 		}
 	}

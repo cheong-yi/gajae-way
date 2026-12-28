@@ -371,12 +371,12 @@ test("a failed close keeps the lane bound unless the broker proves the session g
 		retired: true,
 		sessionKey: "work/task/a",
 		sessionId: "sess-a",
-		closed: false,
+		closed: true,
 	});
 	expect(port.closes).toHaveLength(2);
 	expect(database.bindings.getSessionRecord("work/task/a")).toEqual({ sessionId: "", epoch: before!.epoch + 1 });
 	expect(governor.activeLanes()).toEqual([]);
-	expect(logs).toContain("lane_retired name=a session=sess-a reason=operator closed=false");
+	expect(logs).toContain("lane_retired name=a session=sess-a reason=operator closed=true");
 });
 
 test("a corrupt lane-job record fails closed: counted, never retired", async () => {
@@ -1571,10 +1571,11 @@ test("#778: forceRetire with close failure checks fresh liveness before rotating
 	// Should succeed despite close failure because fresh liveness check proves host is dead
 	expect(result.retired).toBe(true);
 	if (result.retired) {
-		expect(result.closed).toBe(false); // close failed
+		expect(result.closed).toBe(true); // host proven gone
 	}
 	// Should log the close failure and then confirm dead via liveness
 	expect(logs.some((line) => line.includes("lane_close_failed"))).toBe(true);
+	expect(logs).toContain(`lane_retired name=dead-close-fail session=${SESSION_ID} reason=operator_force closed=true`);
 
 	// Epoch should have been rotated despite close failure
 	const sessionKey = workSessionKey("dead-close-fail");
@@ -2527,7 +2528,7 @@ test("a parked job ended after a failed close records the cause the fresh livene
 		reasons.push(reason);
 		return undefined;
 	});
-	expect(await governor.forceRetire("a")).toMatchObject({ retired: true, closed: false });
+	expect(await governor.forceRetire("a")).toMatchObject({ retired: true, closed: true });
 	expect(parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("a").jobId)!).state).toBe("aborted");
 	expect(reasons).toEqual(["session_disowned"]);
 });
