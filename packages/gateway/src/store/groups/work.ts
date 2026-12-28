@@ -386,10 +386,6 @@ export class FirstmateStore {
 	#assertRelease(intent: FirstmateReleaseIntent): void {
 		const request = intent.request;
 		firstmateAssert(identityText(intent.releaseId) && identityText(intent.requestedAt), "release_identity_invalid");
-		firstmateAssert(
-			intent.body === undefined || (typeof intent.body === "string" && intent.body.trim().length > 0),
-			"release_body_invalid",
-		);
 		this.#assertDecisionBinding(request);
 		const approval = this.approval(request.approvalId);
 		firstmateAssert(
@@ -447,7 +443,6 @@ export class FirstmateStore {
 				receipt.requestedAt === intent.requestedAt &&
 				receiptJson(receipt.request) === receiptJson(intent.request) &&
 				identityText(receipt.releasedAt) &&
-				receipt.body === intent.body &&
 				receipt.preserved === true &&
 				receipt.sessionKey === `work/task/${intent.request.name}`,
 			"release_receipt_mismatch",

@@ -1384,8 +1384,6 @@ export interface FirstmateReleaseIntent {
 	readonly releaseId: string;
 	readonly request: WorkFirstmateRetireParams["firstmate"];
 	readonly requestedAt: string;
-	/** The owner's closeout message body, when an owner message closed the task out. */
-	readonly body?: string;
 }
 
 /**
