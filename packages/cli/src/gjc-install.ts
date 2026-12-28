@@ -19,6 +19,7 @@ import { basename, dirname, join, sep } from "node:path";
 import { homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
 import laneSwitchPatch0241 from "./patches/gajae-code/0.24.1-lane-switch.patch" with { type: "text" };
+import maintenanceScopePatch0241 from "./patches/gajae-code/0.24.1-maintenance-scope.patch" with { type: "text" };
 import noSoulPatch0241 from "./patches/gajae-code/0.24.1-no-soul.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
 // file is imported directly by lane-extension.test.ts.
@@ -41,15 +42,16 @@ interface InstallPatch {
 	readonly text: string;
 }
 
-// Applied in this order, which is the file name order `scripts/swap.sh` and the
-// verify-firstmate doctor hash. GJC 0.24.1 already suspends prompt deadlines during
-// a held wait and settles owned work on deadline abort, so no await-hold patch is
-// needed. The no-soul patch deletes GJC's built-in <soul> block from the top-level
-// system prompt.
+// Applied in this order, which `scripts/swap.sh` and the verify-firstmate doctor
+// hash. GJC 0.24.1 already suspends prompt deadlines during a held wait and settles
+// owned work on deadline abort, so no await-hold patch is needed. The no-soul patch
+// deletes GJC's built-in <soul> block from the top-level system prompt.
 const INSTALL_PATCHES: Readonly<Record<string, readonly InstallPatch[]>> = {
 	"0.24.1": [
 		{ name: "lane-switch", text: laneSwitchPatch0241 },
 		{ name: "no-soul", text: noSoulPatch0241 },
+		// GJC loses a prompt's end when a to-do reminder follows mid-run compaction; drop this when the pinned GJC release contains #8925.
+		{ name: "maintenance-scope", text: maintenanceScopePatch0241 },
 	],
 };
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";

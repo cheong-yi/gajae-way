@@ -54,7 +54,7 @@
 - **cli**: Authenticate GitHub release lookups with `GH_TOKEN` or `GITHUB_TOKEN` and report API rate limits (#984)
 
 ### Deps
-- **gateway**: Pin GJC 0.24.1 (a feature update within the 0.24 contract, replacing 0.23.3); the lane-switch and no-soul patches are ported to 0.24.1, and the await-hold patch is dropped because 0.24.1 already holds awaited work through the prompt deadline.
+- **gateway**: Pin GJC 0.24.1 (a feature update within the 0.24 contract, replacing 0.23.3); the lane-switch and no-soul patches are ported to 0.24.1, a maintenance-scope patch carries #8925 until a release contains it, and the await-hold patch is dropped because 0.24.1 already holds awaited work through the prompt deadline.
 
 ### Fixes
 - **gateway**: Resolve service pin candidates from the wired binaries first, serialize install/repair/restart leases, and resolve one home for CLI sockets, services, and update leases (#762)

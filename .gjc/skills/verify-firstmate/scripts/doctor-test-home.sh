@@ -13,7 +13,11 @@ source "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")/tes
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 checkout=$(git -C "$script_dir" rev-parse --show-toplevel) || exit 2
 PIN=$(jq -r '.gjc.version // empty' "$TEST_HOME/bin/package.json" 2>/dev/null)
-PATCHES=("$checkout/packages/cli/src/patches/gajae-code/$PIN"-*.patch)
+PATCHES=(
+	"$checkout/packages/cli/src/patches/gajae-code/$PIN-lane-switch.patch"
+	"$checkout/packages/cli/src/patches/gajae-code/$PIN-no-soul.patch"
+	"$checkout/packages/cli/src/patches/gajae-code/$PIN-maintenance-scope.patch"
+)
 POLICY=$checkout/packages/cli/src/patches/gajae-code/gajaeway-lane.ts
 BINARY=$TEST_HOME/bin/gajaeway-gateway.new
 CONFIG=$TEST_HOME/config.json

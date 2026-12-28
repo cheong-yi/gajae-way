@@ -181,8 +181,16 @@ health() {
 # Refuses unless the gjc folder $1 carries this release's patches and reports its pin.
 verify_gjc() {
 	local dir=$1 hint=${2:-}
-	local patches=("$GJC_PATCHES/$PIN"-*.patch) policy=$GJC_PATCHES/gajaeway-lane.ts patch expected receipt reported reported_version
-	[[ -f ${patches[0]} && -f $policy ]] || refuse "gjc-patch-missing $PIN"
+	local patches=(
+		"$GJC_PATCHES/$PIN-lane-switch.patch"
+		"$GJC_PATCHES/$PIN-no-soul.patch"
+		"$GJC_PATCHES/$PIN-maintenance-scope.patch"
+	)
+	local policy=$GJC_PATCHES/gajaeway-lane.ts patch expected receipt reported reported_version
+	for patch in "${patches[@]}"; do
+		[[ -f $patch ]] || refuse "gjc-patch-missing $PIN"
+	done
+	[[ -f $policy ]] || refuse "gjc-patch-missing $PIN"
 	expected=$({ for patch in "${patches[@]}"; do cat -- "$patch"; printf '\0'; done; cat -- "$policy"; } | sha256sum | cut -d' ' -f1)
 	receipt=$(cat -- "$dir/.lane-switch-patch.sha256" 2>/dev/null) || receipt=
 	[[ -n $receipt && $receipt == "$expected" ]] || refuse "gjc-receipt-mismatch $PIN$hint"
