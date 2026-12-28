@@ -81,9 +81,9 @@ const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhi
 type RequestObservation = <T>(work: () => Promise<T>, mode?: "dispatch") => Promise<T>;
 const observeWithoutDeadline: RequestObservation = (work) => work();
 
-class PromptSubmissionDeadlineExpiredError extends GjcCliError {
-	constructor() {
-		super("gjc sdk turn.prompt submission deadline expired", 0, "", {
+export class PromptSubmissionDeadlineExpiredError extends GjcCliError {
+	constructor(runtime = "gjc sdk") {
+		super(`${runtime} turn.prompt submission deadline expired`, 0, "", {
 			code: "submission_deadline_expired",
 			refused: true,
 		});
@@ -370,6 +370,8 @@ export interface SessionPort {
 	/** True when the pending create has outlived the session-create readiness budget. */
 	pendingSessionCreateExceededReadiness?(input: { readonly originKey: string; readonly epoch: number }): boolean;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
+	/** Current fingerprint of a host's activity/transcript progress, undefined when unreadable. */
+	busyProgress?(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined>;
 	/** Per-sweep discovery hint only. Missing/unknown entries require exact reads. */
 	observerSnapshot?(): Promise<ObserverSnapshot | undefined>;
 	/** Free tail slots available without evicting or waiting; undefined means unknown/unbounded. */
@@ -470,6 +472,12 @@ export interface SessionPort {
 		selection: GjcModelSelection;
 		relay?: TailHandle;
 	}): Promise<{ readonly changed: boolean }>;
+	/**
+	 * Removes the session's model binding so later turns omit engine model
+	 * selection and use the engine's native default. Ports that cannot restore
+	 * an unspecified default omit this method.
+	 */
+	clearModel?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<{ readonly changed: boolean }>;
 	setServiceTier(input: {
 		sessionId: string;
 		repo: string;
@@ -2571,10 +2579,14 @@ export class BrokerSessionPort implements SessionPort {
 	 * the sample is undefined, so a stall is never concluded from partial
 	 * evidence (a quiet long call may move only the part that could not be read).
 	 */
-	async #busyProgress(input: { sessionId: string; repo: string; opRef: string }): Promise<string | undefined> {
+	async busyProgress(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined> {
+		return await this.#busyProgress(input);
+	}
+
+	async #busyProgress(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined> {
 		const unavailable = (source: string, detail: string): undefined => {
 			console.warn(
-				`session_busy_probe_unavailable session=${input.sessionId} opRef=${input.opRef} source=${source} detail=${sanitizeDiagnostic(detail)}`,
+				`session_busy_probe_unavailable session=${input.sessionId} opRef=${input.opRef ?? "startup"} source=${source} detail=${sanitizeDiagnostic(detail)}`,
 			);
 			return undefined;
 		};
@@ -3917,7 +3929,7 @@ const HOST_SIGTERM_ESCALATION_GRACE_MS = 1_000;
 const HOST_SIGKILL_GRACE_MS = 1_000;
 const HOST_EXIT_POLL_MS = 100;
 
-type ProcessCommandInspection =
+export type ProcessCommandInspection =
 	| { readonly outcome: "live"; readonly command: string; readonly identity: string; readonly context: string }
 	| { readonly outcome: "gone" }
 	| { readonly outcome: "unreadable"; readonly reason: string };
@@ -3946,7 +3958,7 @@ async function waitForProcessExit(
  * no-match, or a zombie without live threads: it runs nothing, and its pid
  * cannot be reused until its parent reaps it.
  */
-async function processCommand(pid: number): Promise<ProcessCommandInspection> {
+export async function processCommand(pid: number): Promise<ProcessCommandInspection> {
 	try {
 		const proc = Bun.spawn(["ps", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command=", "-p", String(pid)], {
 			stdout: "pipe",

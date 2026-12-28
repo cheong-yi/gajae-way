@@ -159,9 +159,16 @@ export class ScriptedSessionPort implements SessionPort {
 	}> = [];
 	readonly inspections: Array<{ sessionId: string; repo: string }> = [];
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
+	readonly clearedModels: Array<{ sessionId: string; repo: string }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
 	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
 	readonly principalChecks: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
+	/** Live progress fingerprint returned to startup stalled-evidence revalidation. */
+	busyProgressSample?: (input: {
+		sessionId: string;
+		repo: string;
+		opRef?: string;
+	}) => string | undefined | Promise<string | undefined>;
 	/** Injects a principal readiness failure for the next check. */
 	principalCheckFailure?: (input: {
 		sessionId: string;
@@ -530,6 +537,19 @@ export class ScriptedSessionPort implements SessionPort {
 		return { changed: true };
 	}
 
+	async clearModel({
+		relay,
+		...input
+	}: {
+		sessionId: string;
+		repo: string;
+		relay?: TailHandle;
+	}): Promise<{ readonly changed: boolean }> {
+		if (relay) this.relayedRequests.push("clearModel");
+		this.clearedModels.push(input);
+		return { changed: true };
+	}
+
 	async setServiceTier({
 		relay,
 		...input
@@ -604,6 +624,10 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.failedTransportCauseMap.get(input.sessionId);
 	}
 
+	async busyProgress(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined> {
+		return await this.busyProgressSample?.(input);
+	}
+
 	async status(input: { sessionId: string; repo: string; opRef: string; relay?: unknown }): Promise<StatusReport> {
 		const relayUsed = input.relay !== undefined;
 		this.statusReads.push({ sessionId: input.sessionId, repo: input.repo, opRef: input.opRef, relayUsed });
@@ -630,6 +654,7 @@ export class ScriptedSessionPort implements SessionPort {
 						? {
 								status: "failed",
 								...startedAt,
+								clientRef: input.opRef,
 								commandId: operation.commandId,
 								turnId: operation.turnId,
 								terminalAt: operation.terminalAt,
@@ -1264,6 +1289,7 @@ export class ScriptedTailHandle implements TailHandle {
 	#flush: Promise<void> = Promise.resolve();
 	#opRef: string | undefined;
 	#correlation: TurnCorrelation = {};
+	#authoritativeCorrelation = false;
 	readonly #previousCommandIds = new Set<string>();
 	readonly #previousTurnIds = new Set<string>();
 	#running = false;
@@ -1310,10 +1336,12 @@ export class ScriptedTailHandle implements TailHandle {
 		}
 		this.#opRef = opRef;
 		this.#correlation = { ...correlation };
+		this.#authoritativeCorrelation = correlation.commandId !== undefined || correlation.turnId !== undefined;
 	}
 
 	correlate(opRef: string, correlation: TurnCorrelation): void {
 		if (this.#opRef !== opRef) return;
+		if (correlation.commandId !== undefined || correlation.turnId !== undefined) this.#authoritativeCorrelation = true;
 		this.#correlation = { ...this.#correlation, ...correlation };
 	}
 
@@ -1352,6 +1380,7 @@ export class ScriptedTailHandle implements TailHandle {
 				)
 			)
 				return;
+			if (!this.#authoritativeCorrelation) frame = { ...frame, correlationProvisional: true };
 		} else if (!frame.idle) return;
 		if (!frame.idle) this.#input.onTurnActivity?.(frame);
 		this.#flush = this.#flush.then(async () => {

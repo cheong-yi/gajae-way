@@ -23,6 +23,7 @@ import {
 	currentPlatform,
 	launchAgentBootstrapCommand,
 	launchAgentPlistPath,
+	readServiceEngineConfig,
 	removeStaleServices,
 	restartOrder,
 	restartStackCommands,
@@ -444,8 +445,9 @@ function newReceipt(
 	uid: number | undefined,
 	now: number,
 	trigger: "update" | "manual",
+	skipBrokerUnit = false,
 ): RestartReceipt {
-	const commands = restartStackCommands(platform, uid);
+	const commands = restartStackCommands(platform, uid, { skipBrokerUnit });
 	return {
 		id,
 		trigger,
@@ -453,14 +455,14 @@ function newReceipt(
 		drainPrepared: false,
 		platform,
 		requestedAt: new Date(now).toISOString(),
-		steps: restartOrder(platform).map((spec, index) => ({
+		steps: restartOrder(platform, { skipBrokerUnit }).map((spec, index) => ({
 			label: spec.label,
 			...(platform === "darwin"
 				? { command: commands[index] }
 				: spec.id === "broker"
 					? { command: commands[0] }
 					: spec.id === "gateway"
-						? { command: commands[1] }
+						? { command: commands[skipBrokerUnit ? 0 : 1] }
 						: {}),
 			result: "pending",
 		})),
@@ -1063,9 +1065,11 @@ async function runRestartStackWithLease(
 			? dirname(deployedExecutable)
 			: undefined);
 	const binDir = installedBinDir ?? dirname(process.execPath);
+	const engineConfig = await readServiceEngineConfig(options.home);
+	const skipBrokerUnit = engineConfig.skipBrokerUnit;
 
 	const originalPids = new Map<string, number | undefined>();
-	for (const spec of restartOrder(platform)) {
+	for (const spec of restartOrder(platform, { skipBrokerUnit })) {
 		if (SERVICE_LEASES[spec.id] === undefined && (await isInstalled(spec.label)))
 			originalPids.set(spec.label, (await probe(spec.label))?.pid);
 	}
@@ -1076,7 +1080,7 @@ async function runRestartStackWithLease(
 	const receipt =
 		existing?.id === options.id
 			? existing
-			: newReceipt(options.id, platform, options.uid, now(), options.trigger ?? "manual");
+			: newReceipt(options.id, platform, options.uid, now(), options.trigger ?? "manual", skipBrokerUnit);
 	receipt.state = "running";
 	receipt.supervisorPid = process.pid;
 	await writeReceipt(options.home, receipt);
@@ -1240,8 +1244,10 @@ async function runRestartStackWithLease(
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
 	// Any later restart-stack, including manual, must apply the pending pin if it differs from current.
 	// This must happen before broker-host verification so it accepts the new version.
-	let pinnedGjcVersion = options.gjcVersionToPinAfterBrokerRestart;
-	if (pinnedGjcVersion === undefined && binDir !== undefined) {
+	// The agy engine does not install or launch gjc, so there is no pin to validate or flip.
+	const requiresGjcBrokerProvisioning = engineConfig.engine !== "agy";
+	let pinnedGjcVersion = engineConfig.engine === "agy" ? undefined : options.gjcVersionToPinAfterBrokerRestart;
+	if (requiresGjcBrokerProvisioning && pinnedGjcVersion === undefined && binDir !== undefined) {
 		try {
 			pinnedGjcVersion = await readPinnedGjcVersion(join(binDir, "package.json"));
 		} catch {
@@ -1278,10 +1284,19 @@ async function runRestartStackWithLease(
 			continue;
 		}
 		try {
+			if (step.label === "dev.gajaeway.broker" && skipBrokerUnit) {
+				step.result = "skipped";
+				step.detail = "broker service is not used with the embedded or external agy server";
+				delete step.command;
+				await writeReceipt(options.home, receipt);
+				continue;
+			}
 			const brokerManifestPath = homeLayout(options.home).brokerProvisionManifest;
 			const brokerManifest =
-				step.label === "dev.gajaeway.broker" ? await readBrokerProvisionManifestState(brokerManifestPath) : undefined;
-			if (step.label === "dev.gajaeway.broker" && brokerManifest?.exists === false) {
+				step.label === "dev.gajaeway.broker" && requiresGjcBrokerProvisioning
+					? await readBrokerProvisionManifestState(brokerManifestPath)
+					: undefined;
+			if (step.label === "dev.gajaeway.broker" && requiresGjcBrokerProvisioning && brokerManifest?.exists === false) {
 				step.result = "skipped";
 				step.detail = "broker agent is not provisioned";
 				await writeReceipt(options.home, receipt);
@@ -1309,8 +1324,12 @@ async function runRestartStackWithLease(
 				continue;
 			}
 
-			const legacyBrokerMigration = brokerManifest?.version === 2;
-			if (step.label === "dev.gajaeway.broker" && (receipt.trigger === "update" || legacyBrokerMigration)) {
+			const legacyBrokerMigration = requiresGjcBrokerProvisioning && brokerManifest?.version === 2;
+			if (
+				step.label === "dev.gajaeway.broker" &&
+				requiresGjcBrokerProvisioning &&
+				(receipt.trigger === "update" || legacyBrokerMigration)
+			) {
 				const provisionPaths = await validateBrokerProvisionPaths(brokerManifest);
 				if ((brokerManifest?.version === 2 || brokerManifest?.version === 3) && provisionPaths === undefined) {
 					throw new Error(
@@ -1472,6 +1491,7 @@ async function runRestartStackWithLease(
 			receipt.state = step.result === "stale" ? "stale" : "failed";
 			const legacyBrokerAfterFailure =
 				step.label === "dev.gajaeway.broker" &&
+				requiresGjcBrokerProvisioning &&
 				(await readBrokerProvisionManifestState(homeLayout(options.home).brokerProvisionManifest)).version === 2;
 
 			// Restore the broker if it was successfully stopped but a drain-rejection occurred
@@ -1538,7 +1558,11 @@ async function runRestartStackWithLease(
 						receipt.detail = step.detail;
 					}
 				}
-			} else if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
+			} else if (
+				step.label === "dev.gajaeway.broker" &&
+				receipt.trigger === "update" &&
+				requiresGjcBrokerProvisioning
+			) {
 				// Broker step failed but conditions weren't met for recovery attempt
 				if (!brokerStopSucceeded) {
 					step.brokerRecoveryState = "not_attempted";
@@ -1810,7 +1834,15 @@ export async function launchRestartStack(
 		if (!options.servicesLeaseHeld) servicesLease = await acquireLease(options.home, "services");
 		if (await leaseHeld(options.home, "update"))
 			throw new LeaseHeldError("update", await readLeaseOwner(options.home, "update"));
-		const receipt = newReceipt(randomUUID(), platform, options.uid, Date.now(), options.trigger ?? "manual");
+		const engineConfig = await readServiceEngineConfig(options.home);
+		const receipt = newReceipt(
+			randomUUID(),
+			platform,
+			options.uid,
+			Date.now(),
+			options.trigger ?? "manual",
+			engineConfig.skipBrokerUnit,
+		);
 		await writeReceipt(options.home, receipt);
 		const worker = [...(options.worker ?? [...cliCommand(), "ops", "restart-stack"]), "--run", receipt.id];
 		const workerEnv = options.env ?? process.env;
