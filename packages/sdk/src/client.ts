@@ -64,6 +64,8 @@ export interface GajaewayClientOptions {
 	adapterPlatform?: string;
 	/** Directories the adapter uploads `MEDIA:` files from (Discord adapter, #731). */
 	adapterMediaDirectories?: readonly string[];
+	/** This adapter coordinates legacy Discord thread-root recovery with the gateway. */
+	adapterThreadRootReconciliation?: boolean;
 }
 
 export interface ConnectSocketWithBackoffOptions extends GajaewayClientOptions {
@@ -305,6 +307,7 @@ export class GajaewayClient {
 	#adapterPlatform?: string;
 	/** Adapter upload roots (#731); reported on the hello when set. */
 	#adapterMediaDirectories?: readonly string[];
+	#adapterThreadRootReconciliation?: boolean;
 	#id = 0;
 
 	private constructor(transport?: Transport, options?: GajaewayClientOptions) {
@@ -319,6 +322,7 @@ export class GajaewayClient {
 		this.#adapterPlatform = options?.adapterPlatform;
 		this.#adapterOwnerPlatform = options?.adapterOwnerPlatform ?? options?.adapterPlatform ?? "discord";
 		this.#adapterMediaDirectories = options?.adapterMediaDirectories;
+		this.#adapterThreadRootReconciliation = options?.adapterThreadRootReconciliation;
 	}
 
 	/**
@@ -475,7 +479,10 @@ export class GajaewayClient {
 						clientInfo: { name: this.#clientName, startedAt: processStartedAt() },
 						...(this.#sessionToken ? { sessionToken: this.#sessionToken } : {}),
 						...(this.#operatorToken ? { operatorToken: this.#operatorToken } : {}),
-						...(this.#adapterPlatform || this.#adapterOwnerIds || this.#adapterMediaDirectories
+						...(this.#adapterPlatform ||
+						this.#adapterOwnerIds ||
+						this.#adapterMediaDirectories ||
+						this.#adapterThreadRootReconciliation
 							? {
 									adapter: {
 										platform: this.#adapterOwnerPlatform,
@@ -483,6 +490,7 @@ export class GajaewayClient {
 										...(this.#adapterMediaDirectories && this.#adapterMediaDirectories.length > 0
 											? { mediaDirectories: this.#adapterMediaDirectories }
 											: {}),
+										...(this.#adapterThreadRootReconciliation ? { threadRootReconciliation: true } : {}),
 									},
 								}
 							: {}),

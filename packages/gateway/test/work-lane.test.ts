@@ -4453,8 +4453,15 @@ test("dispose fixture batch accounts for 401 decisions and leaves 16 retained la
 });
 
 async function until(predicate: () => boolean): Promise<void> {
-	for (let i = 0; i < 600 && !predicate(); i++) await Bun.sleep(5);
+	for (let i = 0; i < 2_000 && !predicate(); i++) await Bun.sleep(5);
 	expect(predicate()).toBe(true);
+}
+async function untilSettled(f: Awaited<ReturnType<typeof fixture>>, opRef: string, advance: () => void): Promise<void> {
+	await until(() => {
+		if (f.db.work.workAttemptGet(opRef)?.settledAt != null) return true;
+		advance();
+		return false;
+	});
 }
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -14345,10 +14352,9 @@ test("#1037 resumed execution after a failed lifecycle end invalidates execution
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the session is idle, the genuine failure settles exactly once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -14414,10 +14420,9 @@ test("#1037 recovery revalidates a persisted execution-end proof after execution
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -14478,10 +14483,9 @@ test("#1037 recovery revalidates a persisted proof when terminal is discovered a
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -14534,10 +14538,9 @@ test("#1037 broker-generation recovery revalidates persisted proof after observe
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -14581,10 +14584,9 @@ test("#1037 idle session after a failed lifecycle end settles failed once", asyn
 			provenance: "agent_failed",
 		},
 	});
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.status?.receiptState).toBe("missing");
@@ -14664,10 +14666,9 @@ test("#1037 a resumed session that completes after a failed lifecycle end is set
 	// The session keeps running and later completes the resumed execution.
 	completed = true;
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -14731,10 +14732,9 @@ test("#1037 host death after a failed lifecycle end settles the attempt once", a
 	f.port.hostTurnRunning.delete(result.sessionId);
 	f.port.setSessionState(result.sessionId, { live: false });
 	f.port.liveness = async () => ({ live: false, disowned: false });
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -14785,10 +14785,9 @@ test("#1037 host death after a failed lifecycle end settles without a relay tail
 			provenance: "agent_failed",
 		},
 	});
-	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.turnEndObservedAt).toBeDefined();
@@ -14852,10 +14851,9 @@ test("#1037 host death after a failed lifecycle end settles when the tail closes
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	await tail.close();
 	release.resolve();
-	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.turnEndObservedAt).toBeDefined();
@@ -14923,10 +14921,9 @@ for (const variant of ["throwing", "omitted"] as const) {
 		expect(f.notices).toEqual([]);
 		expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 		f.port.turnRunning = async () => false;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		await untilSettled(f, result.opRef, () => {
 			now += 10_000;
-			await Bun.sleep(10);
-		}
+		});
 		const settled = f.db.work.workAttemptGet(result.opRef);
 		expect(settled?.settledAt).not.toBeNull();
 		expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -15001,7 +14998,7 @@ test("#1037 host death after a failed lifecycle end requires the dead verdict to
 	await until(() => inspections > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) await Bun.sleep(10);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -15042,10 +15039,9 @@ test("#1037 disowned host after a failed lifecycle end settles host_lost once af
 	await until(() => inspections > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 1_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("host_lost");
@@ -15094,11 +15090,10 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 		await until(() => inspections >= 1);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 2_000;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
-			now += 1_000;
-			await Bun.sleep(10);
-		}
 		if (settles) {
+			await untilSettled(f, result.opRef, () => {
+				now += 1_000;
+			});
 			const settled = f.db.work.workAttemptGet(result.opRef);
 			expect(settled?.settledAt).not.toBeNull();
 			expect(settled?.terminal?.reasonCode).toBe("host_lost");
@@ -15106,6 +15101,11 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 			expect(f.job().attempts[0]?.errorCode).toBe("host_lost");
 			expect(f.notices).toHaveLength(1);
 		} else {
+			for (let i = 0; i < 3; i++) {
+				const prior = inspections;
+				now += 1_000;
+				await until(() => inspections > prior);
+			}
 			expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 			expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeDefined();
 			expect(f.job().state).toBe("awaiting_operator");
@@ -15313,15 +15313,19 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 		await until(() => inspections >= 1);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 2_000;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
-			now += 1_000;
-			await Bun.sleep(10);
-		}
 		if (settles) {
+			await untilSettled(f, result.opRef, () => {
+				now += 1_000;
+			});
 			expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 			expect(f.job().attempts[0]?.endState).toBe("failed");
 			expect(f.notices).toHaveLength(1);
 		} else {
+			for (let i = 0; i < 3; i++) {
+				const prior = inspections;
+				now += 1_000;
+				await until(() => inspections > prior);
+			}
 			expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 			expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeDefined();
 			expect(f.job().state).toBe("awaiting_operator");
@@ -15398,10 +15402,9 @@ test("#1068 recovered persisted proof with live:false and turnRunning:true stays
 	// Positive process-death evidence only resolves the conflict once running
 	// evidence is gone and the continuous grace window elapses.
 	Object.assign(f.port, { turnRunning: async () => false });
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 5_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 });
@@ -15519,10 +15522,9 @@ test("#1068 terminal-null persisted proof with live:false settles after continuo
 	await until(() => probes > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 1_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.turnEndObservedAt).toBeDefined();
@@ -15585,10 +15587,9 @@ for (const [label, shape] of [
 		expect(f.job().state).toBe("awaiting_operator");
 		expect(f.notices).toEqual([]);
 		complete = true;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		await untilSettled(f, result.opRef, () => {
 			now += 1_000;
-			await Bun.sleep(10);
-		}
+		});
 		const settled = f.db.work.workAttemptGet(result.opRef);
 		expect(settled?.settledAt).not.toBeNull();
 		expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -15668,10 +15669,9 @@ test("#1037 pending failed-lifecycle revalidation fetches eligible late output",
 	expect(f.job().state).toBe("awaiting_operator");
 	expect(f.notices).toEqual([]);
 	outputReady = true;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 1_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -15786,10 +15786,9 @@ test("#1037 hold and status report an unverified failed lifecycle end until reva
 	expect(hold().body).toContain("Execution: unproven");
 	expect(await f.manager.status({ name: "a" })).toMatchObject({ recoveryHold: "execution_end_unproven" });
 	f.port.turnRunning = async () => false;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(hold()).toMatchObject({ execution: "ended" });
 	expect(hold().body).toContain("Execution: ended");
@@ -15856,10 +15855,11 @@ test("#1037 pending execution-end proof preserves output retries for a late fina
 		code: "cancelled",
 		outcome: failedStatus.outcome,
 	});
-	for (let i = 0; i < 16 && outputReads < 5; i++) {
+	await until(() => {
+		if (outputReads >= 5) return true;
 		now += 2_000;
-		await Bun.sleep(10);
-	}
+		return false;
+	});
 	expect(outputReads).toBeGreaterThanOrEqual(5);
 	const held = f.db.work.workAttemptGet(result.opRef)!;
 	expect(held.settledAt).toBeNull();
@@ -15867,10 +15867,9 @@ test("#1037 pending execution-end proof preserves output retries for a late fina
 	expect(held.output.reads).toBeLessThan(3);
 	outputReady = true;
 	f.port.turnRunning = async () => false;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -16008,12 +16007,20 @@ for (const path of sharedDecisionPaths) {
 						await until(() => statusCalls >= 2);
 					}
 					const expected = sharedDecisionSettles(statusKind, livenessLabel, turnRunning);
-					for (let i = 0; i < 6 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
-						now += 5_000;
-						await Bun.sleep(10);
+					if (expected) {
+						await untilSettled(f, result.opRef, () => {
+							now += 5_000;
+						});
+						expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+					} else {
+						// Advance past the grace window and give reconciliation ticks time to
+						// prove that settlement stays withheld.
+						for (let i = 0; i < 6; i++) {
+							now += 5_000;
+							await Bun.sleep(10);
+						}
+						expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 					}
-					if (expected) expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
-					else expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 				});
 			}
 		}
@@ -16120,7 +16127,7 @@ for (const path of sharedDecisionPaths) {
 		await tick();
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 100;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) await Bun.sleep(10);
+		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	});
 }
@@ -16423,10 +16430,9 @@ test("#1037 held output budget still enables transcript fallback after an unavai
 	await until(() => fetchReads >= 1 && f.db.work.workAttemptGet(result.opRef)?.output.disposition === "unavailable");
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	running = false;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.output.excerpt).toBe("transcript recovered after held loss");

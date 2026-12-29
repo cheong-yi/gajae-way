@@ -15,7 +15,7 @@ const origin: OriginRef = {
 	parentId: OWNER_PARENT,
 	threadVisibility: "public",
 };
-for (const failure of ["missing", "archived"] as const) {
+for (const failure of ["missing", "archived", "fetch denied", "send denied"] as const) {
 	test(`pane noChildFallback refuses ${failure} thread without fetching parent`, async () => {
 		const fetched: string[] = [];
 		const requests: Array<{ verb: string; params: unknown }> = [];
@@ -24,6 +24,13 @@ for (const failure of ["missing", "archived"] as const) {
 				fetch: async (id) => {
 					fetched.push(id);
 					if (failure === "missing") throw Object.assign(new Error("Unknown Channel"), { code: 10003 });
+					if (failure === "fetch denied") throw Object.assign(new Error("Missing Access"), { code: 50001 });
+					if (failure === "send denied")
+						return {
+							send: async () => {
+								throw Object.assign(new Error("Missing Permissions"), { code: 50013 });
+							},
+						};
 					return {
 						archived: true,
 						setArchived: async () => {

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type OriginRef } from "@gajae-gateway/protocol";
+import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { MONITOR_AUTHORING_HEADER } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
