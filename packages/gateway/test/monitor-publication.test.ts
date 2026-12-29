@@ -197,3 +197,76 @@ test("publication:none survives reopen and remains internal-only with an owner c
 		reopen: true,
 	});
 });
+
+const firstId = "123456789012345678";
+const secondId = "234567890123456789";
+const both = `<@${firstId}> <@${secondId}>`;
+const leadingTagCases = [
+	["no tag", note, `${both} ${note}`],
+	["every tag", `${both} ${note}`, `${both} ${note}`],
+	["only the second tag", `<@${secondId}> ${note}`, `${both} ${note}`],
+	["the <@!id> form", `<@!${firstId}> ${note}`, `${both} ${note}`],
+	["a repeated tag", `<@${firstId}><@${firstId}> ${note}`, `${both} ${note}`],
+	["another user's tag first", `<@999> <@${firstId}> ${note}`, `${both} <@999> ${note}`],
+	["a tag later in the text", `<@${firstId}> ${note} cc <@${secondId}>`, `${both} ${note} cc <@${secondId}>`],
+	["a line break after the tag", `<@${firstId}>\n${note}`, `${both}\n${note}`],
+] as const;
+
+for (const path of ["fresh", "recovered"] as const) {
+	test.each(
+		leadingTagCases,
+	)(`${path} note with %s opens with each configured tag once`, async (_label, authored, text) => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-leading-tag-"));
+		const database = await Store.open(join(home, "gateway.db"));
+		const delivered: ChatMessagePayload[] = [];
+		const registry = new MonitorRegistry(database);
+		const { monitorId } = registry.add({
+			name: "leading-tag-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["publication.completed"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: external, mentionUserIds: [firstId, secondId] },
+			reportTo: null,
+		});
+		const propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "leading-tag-session" }),
+				respond: async (_sessionId, prompt) =>
+					JSON.stringify(eventsFromPrompt(prompt).map(({ eventId }) => ({ eventId, note: authored }))),
+			}),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
+		});
+		try {
+			let eventId: string = crypto.randomUUID();
+			if (path === "fresh") {
+				eventId = await propagator.submitAwaitable(monitorId, "publication.completed", { release: "r-42" });
+			} else {
+				database.transaction((tx) => {
+					database.monitors.eventCreate(tx, {
+						eventId,
+						monitorId,
+						eventType: "publication.completed",
+						payloadJson: JSON.stringify({ release: "r-42" }),
+						firedAt: new Date().toISOString(),
+					});
+					database.monitors.eventUpdate(tx, eventId, "authored");
+					database.monitors.authoredOutputCreate(tx, eventId, authored);
+				});
+				await propagator.reconcile();
+			}
+			expect(delivered.map((payload) => payload.text)).toEqual([text]);
+			expect(database.outbox.rows().map((row) => JSON.parse(row.payload_json).text)).toEqual([text]);
+			expect(database.monitors.authoredOutput(eventId)).toBe(authored);
+		} finally {
+			propagator.dispose();
+			await propagator.drain();
+			database.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+}

@@ -5881,8 +5881,16 @@ function monitorDelivery(
 	deliveryId: string,
 	text: string,
 ): ChatMessagePayload {
-	const mentions = (target.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
-	return { turnId, origin, role: "assistant", text: mentions ? `${mentions} ${text}` : text, final: true, deliveryId };
+	const ids = [...new Set(target.mentionUserIds ?? [])];
+	if (ids.length > 0) {
+		// The author may already open with a configured tag; drop it from the leading
+		// run of mentions only, so each id is tagged once and later mentions stay.
+		const lead = text.match(/^(?:\s*<@!?\w+(?:\|[^<>]*)?>)+/)?.[0] ?? "";
+		const others = lead.replace(/\s*<@!?(\w+)(?:\|[^<>]*)?>/g, (tag, id: string) => (ids.includes(id) ? "" : tag));
+		const rest = others + text.slice(lead.length);
+		text = `${ids.map((id) => `<@${id}>`).join(" ")}${/^\s/.test(rest) ? "" : " "}${rest}`;
+	}
+	return { turnId, origin, role: "assistant", text, final: true, deliveryId };
 }
 
 function monitorOriginForEvent(monitor: MonitorRecord, eventType: string): OriginRef {
