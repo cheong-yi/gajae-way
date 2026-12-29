@@ -1685,6 +1685,10 @@ export interface PersonaSessionManagerOptions {
 	readonly sweep?: SweepLimiter;
 	/** Pause before the single re-send of a turn that failed in its submission phase. */
 	readonly submissionRetryDelayMs?: number;
+	/** How long `drain` waits for open turns; default PERSONA_SHUTDOWN_DRAIN_MS. */
+	readonly shutdownDrainMs?: number;
+	/** Quiet time after an autonomous run ends before its notice; default AGENT_RUN_NOTICE_DELAY_MS. */
+	readonly agentRunNoticeDelayMs?: number;
 	/** Builds the server delivery/bootstrap lifecycle before an accepted SDK send. */
 	readonly onTurnStart?: (input: PersonaTurnStartInput) => PersonaTurnLifecycle | Promise<PersonaTurnLifecycle>;
 	/** Removes ephemeral request ownership after /new discarded not-yet-dispatched rows. */
@@ -1817,6 +1821,8 @@ export class PersonaSessionManager {
 	/** The one in-flight recovery sweep; a second caller joins it instead of fanning out again. */
 	#recovering: Promise<void> | undefined;
 	readonly #submissionRetryDelayMs: number;
+	readonly #shutdownDrainMs: number;
+	readonly agentRunNoticeDelayMs: number;
 	readonly #onTurnStart: PersonaSessionManagerOptions["onTurnStart"];
 	readonly #onInboundDiscard: PersonaSessionManagerOptions["onInboundDiscard"];
 	readonly #onAssistantText: PersonaSessionManagerOptions["onAssistantText"];
@@ -1918,6 +1924,8 @@ export class PersonaSessionManager {
 			pairedThreadOrigins.set(row.origin_key, { rootId, rootOriginKey: root.originKey });
 		}
 		this.#legacyDiscordRootThreadOrigins = pairedThreadOrigins;
+		this.#shutdownDrainMs = options.shutdownDrainMs ?? PERSONA_SHUTDOWN_DRAIN_MS;
+		this.agentRunNoticeDelayMs = options.agentRunNoticeDelayMs ?? AGENT_RUN_NOTICE_DELAY_MS;
 		this.#onTurnStart = options.onTurnStart;
 		this.#onInboundDiscard = options.onInboundDiscard;
 		this.#onAssistantText = options.onAssistantText;
@@ -2758,7 +2766,7 @@ export class PersonaSessionManager {
 	 * shutdown window. Unsettled operations stay durable rather than being
 	 * aborted or replayed with potentially duplicated side effects.
 	 */
-	async drain(timeoutMs = PERSONA_SHUTDOWN_DRAIN_MS): Promise<void> {
+	async drain(timeoutMs = this.#shutdownDrainMs): Promise<void> {
 		if (this.#stopped) return;
 		this.beginDrain();
 		const deadline = this.#now() + Math.max(0, timeoutMs);
@@ -7214,7 +7222,7 @@ class OriginActor {
 					"warn",
 				),
 			);
-		}, AGENT_RUN_NOTICE_DELAY_MS);
+		}, this.#manager.agentRunNoticeDelayMs);
 	}
 
 	/**

@@ -75,7 +75,14 @@ This proves the doctor and the disposable repository. It does not prove a lane.
 
 ## Drive
 
-The map is `features/README.md`. Drive one feature file at a time. A pass on one file does not cover the others.
+The map is `features/README.md`. Drive one feature file at a time, except for the waits below. A pass on one file does not cover the others.
+
+### Order in a full sweep
+
+1. Start the drives that wait a fixed time first, through `run-drive.sh`, and drive the other files while they wait: the operator-wait idle sweep, the done hold (`done-hold-watch.sh`) and the PR watcher.
+2. Make their `config.json` changes before the first of them starts, with one restart. Restore the file only after every drive that is running has ended, because the restore needs a restart too.
+3. Do not run the done hold while `work.idleRetireMs` is `60000`. The sweep retires a `done` lane past that limit, and the hold lasts 150 s.
+4. Run swap-rollback last and alone, after every other drive has its exit code. It restarts the gateway twice and refuses to start while a lane runs.
 
 ### Installed build
 
@@ -139,6 +146,7 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 
 - `gw.sh ARGS...` is the host-shell CLI entry point: it runs the test home's `bin/gajaeway --socket <test home>/gateway.sock ARGS...` after `test-home-guard.sh`. Use it for every host-shell CLI call in a drive. It refuses `--socket` (exit 2) because it owns the destination, and refuses any subcommand outside its allowlist (exit 2): `status`, `work start|status|jobs|inspect|directive|approve|retire|dispose`, `monitors add|inspect|list|remove`, and `--help` or `--version`.
 
+- `run-drive.sh DIR NAME CMD [ARGS...]` runs one drive in its own transient user unit, so the tool's command limit cannot cut it off. It saves the output in `DIR/NAME.log` and the exit code in `DIR/NAME.log.exit`, and refuses a used name (exit 2). Run every drive script through it, and judge the drive from the saved exit code instead of running it again.
 - `doctor-test-home.sh [test-home]` reads the deployment and writes nothing.
 - `fresh-reply-check.sh RUN_ID [--wait SECONDS]` starts one new lane on a repaired gjc copy and makes one model call. It passes when a model answers in that new session and the session host's command line names the folder that `gjc/current` resolves to. It refuses the normal folder (exit 2).
 - `disposable-repo.sh create [--local-origin] <absolute-path>` creates a repository with no remotes and one setup commit. `--local-origin` adds an empty bare `origin` at `<path>.origin/<basename>.git`, so the origin's repository name, and the pane's repo slug, is the path's basename. The correction drive and the pane-parent drive use it. `destroy` removes only a repository this helper created, and its local origin.

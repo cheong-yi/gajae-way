@@ -27,6 +27,7 @@ Steps:
 
 - Run the check:
   `.gjc/skills/verify-firstmate/scripts/swap-rollback-check.sh [--run RUN] [--out DIR]`
+  Start it once, through `scripts/run-drive.sh DIR swap-rollback ...`: it takes about 6.5 minutes, longer than a tool command may run, and it restarts the gateway twice.
   Exit 0 is the pass. Exit 2 is a guard or setup refusal. Evidence is under `/home/cheongnet/gajaeway/verify-scratch/<run>/`.
 - The script runs `test-home-guard.sh` and `doctor-test-home.sh`, then records manifests of the swapped `bin` files (`sha256` and mode) of the directory that `gjc/current` resolves to and of `gjc/<pin>` (or its absence), the `gjc/current` target, and `status` before the swap.
 - It creates a new `staging.XXXXXX` directory under the output directory and builds a scratch release there from the installed files with `gajaeway-gateway` replaced by a script that prints a marker and exits 1. It stages a hardlinked copy of the directory that `gjc/current` resolves to, with a `.vfm-stage-marker` file.

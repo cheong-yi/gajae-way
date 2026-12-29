@@ -1746,7 +1746,13 @@ for (const { output, state, unavailable } of [
 				return pending;
 			});
 			try {
-				server = await startUnixServer({ config, database, sessionPort: restartedPort });
+				// The held task's pane turn is still open when this server stops.
+				server = await startUnixServer({
+					config,
+					database,
+					sessionPort: restartedPort,
+					personaShutdownDrainMs: 100,
+				});
 				await connectAdapter();
 				await Promise.all(startupRecoveries);
 			} finally {
@@ -4582,7 +4588,13 @@ test("graceful server restart recovers an accepted turn on its original live ses
 	const startGateway = async () => {
 		const database = await Store.open(config.dbPath);
 		attachTestBrokerOwnership(database, port, join(directory, "agent"));
-		server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database.close() });
+		server = await startUnixServer({
+			config,
+			database,
+			sessionPort: port,
+			personaShutdownDrainMs: 100,
+			onStop: () => database.close(),
+		});
 		return database;
 	};
 	let database = await startGateway();
@@ -4650,6 +4662,69 @@ test("graceful server restart recovers an accepted turn on its original live ses
 	expect(port.sends).toHaveLength(1);
 	secondClient.close();
 }, 30_000);
+
+test("a stop with an open turn waits the default 15s and leaves the turn durable", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-drain-default-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.epoch + 1}` });
+	attachTestBrokerOwnership(database, port, join(directory, "agent"));
+	let now = Date.now();
+	let turnAtStop: unknown;
+	let opRef = "";
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort: port,
+		personaNow: () => now,
+		onStop: () => {
+			turnAtStop = database.inbox.turnRow(opRef);
+			database.close();
+		},
+	});
+	const client = await connect(config.socketPath);
+	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await waitFor(client.frames, 1);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "open-turn",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "dm", conversationId: "drain-default", peerId: "p1" },
+			messageId: "drain-default-message",
+			text: "never finishes",
+			engagement: { mentioned: false, group: false, authorId: "p1" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && port.sends.length === 0; attempt++) await Bun.sleep(5);
+	opRef = port.sends[0]!.opRef;
+	client.close();
+	const readsBeforeStop = port.statusReads.length;
+	let stopped = false;
+	const stop = server.stop().then(() => {
+		stopped = true;
+	});
+	server = undefined;
+	// The drain has read the clock for its deadline once it reads the turn's status.
+	for (let attempt = 0; attempt < 400 && port.statusReads.length === readsBeforeStop; attempt++) await Bun.sleep(5);
+	expect(port.statusReads.length).toBeGreaterThan(readsBeforeStop);
+	now += 14_999;
+	await Bun.sleep(200);
+	expect(stopped).toBe(false);
+	now += 1;
+	await stop;
+	expect(turnAtStop).toMatchObject({ state: "pending", turn_state: "accepted" });
+});
 
 test("restart prepare waits for delivered turns and holds new persona dispatches until cancellation", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-drain-"));
