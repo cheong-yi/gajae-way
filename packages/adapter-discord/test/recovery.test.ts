@@ -3608,6 +3608,110 @@ test("a gateway-discovered pending root in an unconfigured channel holds its bar
 	}
 });
 
+test("an unreadable cursor store lets a live thread message through once and replays nothing", async () => {
+	// A directory where the cursor file belongs: readFile fails with EISDIR, not ENOENT.
+	const cursorPath = join(home, "unreadable-live-thread", "recovery-cursor.json");
+	await mkdir(cursorPath, { recursive: true });
+	const now = Date.now();
+	const threadChannel = { id: "thread-1", type: 11, parentId: "channel-1", isThread: () => true, name: "work" };
+	const missed = message(snowflakeFromTimestamp(now - 60_000), { channel: threadChannel as never });
+	const live = message(snowflakeFromTimestamp(now), { channel: threadChannel as never });
+	const thread = Object.assign(fakeChannel([missed, live]), { id: "thread-1", parentId: "channel-1" });
+	const parent = Object.assign(fakeChannel([]), {
+		threads: {
+			fetchActive: async () => ({ threads: [thread] }),
+			fetchArchived: async () => ({ threads: [], hasMore: false }),
+		},
+	});
+	const sends: string[] = [];
+	const turns: string[] = [];
+	const client = {
+		negotiatedCapabilities: ["chat.thread-root-reconcile"],
+		request: async (verb: string, params?: unknown) => {
+			if (verb !== "chat.send") return { recorded: true };
+			const id = (params as ChatSendParamsLite).messageId as string;
+			sends.push(id);
+			// The gateway runs one turn per message id, across adapter restarts.
+			if (!turns.includes(id)) turns.push(id);
+			return { engaged: true, turnId: `turn-${id}` };
+		},
+	};
+	const discord = { channels: { fetch: async (id: string) => (id === "thread-1" ? thread : parent) } };
+	const gateway = gatewayWithDiscord(discord, client, cursorPath);
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await gateway.recoverMissedMessages();
+		expect(gateway.cursorFault).toContain("EISDIR");
+		expect(gateway.recoveryRetryPending).toBe(true);
+		createDiscordMessageCreateHandler(gateway, {
+			getBotUser: () => bot,
+			channels: { "channel-1": {} },
+			voice: undefined,
+			prepareImages: async () => ({ images: [] }),
+		})(live);
+		for (let attempt = 0; attempt < 100 && sends.length < 1; attempt++) await Bun.sleep(5);
+		expect(sends).toEqual([live.id]);
+		await gateway.recoverMissedMessages();
+		expect(sends).toEqual([live.id]);
+		expect(thread.fetches).toHaveLength(0);
+
+		// The file is readable again: only the missed message is sent.
+		await rm(cursorPath, { recursive: true });
+		await saveRecoveryCursors(cursorPath, cursorState({}));
+		await gateway.recoverMissedMessages();
+		expect(gateway.cursorFault).toBeUndefined();
+		expect(sends).toEqual([live.id, missed.id]);
+
+		// A restarted adapter has no memory of the live send, so the gateway decides.
+		await gatewayWithDiscord(discord, client, cursorPath).recoverMissedMessages();
+		expect(turns).toEqual([live.id, missed.id]);
+	} finally {
+		gateway.cancelRecoveryRetry();
+		console.error = originalError;
+	}
+});
+
+test("an unreadable cursor store still holds the children of a gateway-discovered root", async () => {
+	const cursorPath = join(home, "unreadable-pending-root", "recovery-cursor.json");
+	await mkdir(cursorPath, { recursive: true });
+	const now = Date.now();
+	const rootId = snowflakeFromTimestamp(now - 60_000);
+	const childId = snowflakeFromTimestamp(now - 30_000);
+	const otherId = snowflakeFromTimestamp(now - 20_000);
+	const parentMessages: DiscordInboundMessage[] = [];
+	const delivered: string[] = [];
+	const fixture = gatewayDiscoveredRootFixture({
+		cursorPath,
+		channelId: "channel-2",
+		rootId,
+		childId,
+		now,
+		parentMessages,
+		delivered,
+		pendingRoots: () => (delivered.includes(rootId) ? [] : [{ messageId: rootId, channelId: "channel-2" }]),
+	});
+	parentMessages.push(fixture.root);
+	const originalError = console.error;
+	console.error = () => {};
+	try {
+		await fixture.gateway.recoverMissedMessages();
+		fixture.handler(fixture.child);
+		fixture.handler(message(otherId, { channel: { id: "thread-other", type: 11, parentId: "channel-1" } as never }));
+		for (let attempt = 0; attempt < 100 && delivered.length < 1; attempt++) await Bun.sleep(5);
+		await settle(30);
+		expect(delivered).toEqual([otherId]);
+
+		await rm(cursorPath, { recursive: true });
+		await fixture.gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 100 && delivered.length < 3; attempt++) await Bun.sleep(5);
+		expect(delivered).toEqual([otherId, rootId, childId]);
+	} finally {
+		fixture.gateway.cancelRecoveryRetry();
+		console.error = originalError;
+	}
+});
+
 test("a gateway-discovered root absent from the next complete query releases its barrier", async () => {
 	const cursorPath = join(home, "gateway-root-unconfigured-absent", "recovery-cursor.json");
 	const now = Date.now();

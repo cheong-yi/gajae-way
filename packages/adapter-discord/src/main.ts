@@ -2899,14 +2899,8 @@ export class ReconnectingGateway {
 				discoveryUnanswered = true;
 				return;
 			}
-			if (!this.#cursors) {
-				console.error(
-					`Discord recovery refused: cursor store ${this.recoveryCursorPath} is unusable (${this.#cursorFault ?? "unknown error"}); retrying with backoff.`,
-				);
-				return;
-			}
-			const pruned = pruneKnownDms(this.#cursors, Date.now());
-			if (pruned !== this.#cursors) this.persist(pruned);
+			// Discovery needs no cursor, so it runs before the refusal below: an unusable
+			// store must not keep live thread messages waiting on an unasked query.
 			const pendingRootQuery = await this.#pendingLegacyRoots(passClient);
 			if (this.#client !== passClient) {
 				discoveryUnanswered = true;
@@ -2921,6 +2915,14 @@ export class ReconnectingGateway {
 				// the hold outlives the pass until a retry is answered or the link drops.
 				discoveryUnanswered = true;
 			}
+			if (!this.#cursors) {
+				console.error(
+					`Discord recovery refused: cursor store ${this.recoveryCursorPath} is unusable (${this.#cursorFault ?? "unknown error"}); retrying with backoff.`,
+				);
+				return;
+			}
+			const pruned = pruneKnownDms(this.#cursors, Date.now());
+			if (pruned !== this.#cursors) this.persist(pruned);
 			// An unanswered query proves nothing about held roots: the pass still
 			// recovers every channel but must not report completion, which would
 			// release the gateway's hold without reconciling them.
