@@ -52,7 +52,7 @@ The guard prints the path only when it accepts the test home and exits 2 otherwi
 .gjc/skills/verify-firstmate/scripts/doctor-test-home.sh
 ```
 
-Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, the installed system prompt has no `<soul>` block, the OpenSnitch rule `100-app-gajaeway-gjc.json` (when this host has it) accepts the session-host command of the gjc folder in use, the daemon binary, that the daemon started after `config.json`, and that `config.json` and `broker/agent/config.yml` match the saved copy from `config-guard.sh save`. On a test home without a saved copy, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` once first.
+Exit 0 and a final line `doctor: ok` are the only pass. It checks `work.prewalk`, the patch receipt, that the live await tests passed on this gjc copy, the installed system prompt has no `<soul>` block, the OpenSnitch rule `100-app-gajaeway-gjc.json` (when this host has it) accepts the session-host command of the gjc folder in use, the daemon binary, that the daemon started after `config.json`, and that `config.json` and `broker/agent/config.yml` match the saved copy from `config-guard.sh save`. On a test home without a saved copy, run `.gjc/skills/verify-firstmate/scripts/config-guard.sh save` once first.
 
 ## Network
 
@@ -66,12 +66,15 @@ A release is not verified until `.gjc/skills/verify-firstmate/scripts/fresh-repl
 
 ```sh
 RUN=det-$(date -u +%Y%m%dT%H%M%SZ)
+.gjc/skills/verify-firstmate/scripts/await-hold-check.sh &&
 .gjc/skills/verify-firstmate/scripts/doctor-test-home.sh &&
 .gjc/skills/verify-firstmate/scripts/disposable-repo.sh create /home/cheongnet/gajaeway/verify-scratch/$RUN/repo &&
 .gjc/skills/verify-firstmate/scripts/disposable-repo.sh destroy /home/cheongnet/gajaeway/verify-scratch/$RUN/repo
 ```
 
-This proves the doctor and the disposable repository. It does not prove a lane.
+This proves that a turn stays open for its awaited helpers on the installed gjc, the doctor, and the disposable repository. It does not prove a lane.
+
+`await-hold-check.sh` takes about 11 minutes. It is needed once for each gjc version, patch set and version of its test file, and the doctor fails until it has passed.
 
 ## Drive
 
@@ -148,6 +151,7 @@ All are executable and live in `.gjc/skills/verify-firstmate/scripts/`.
 
 - `run-drive.sh DIR NAME CMD [ARGS...]` runs one drive in its own transient user unit, so the tool's command limit cannot cut it off. It saves the output in `DIR/NAME.log` and the exit code in `DIR/NAME.log.exit`, and refuses a used name (exit 2). Run every drive script through it, and judge the drive from the saved exit code instead of running it again.
 - `doctor-test-home.sh [test-home]` reads the deployment and writes nothing.
+- `await-hold-check.sh` runs `packages/gateway/test/work-lane-await-live.e2e.test.ts` on the gjc copy that the test home uses, with a scripted model and its own broker. It makes no model call and does not touch the test gateway. A pass is recorded under the test home's `await-hold-checks/`. A skipped test is a failure.
 - `fresh-reply-check.sh RUN_ID [--wait SECONDS]` starts one new lane on a repaired gjc copy and makes one model call. It passes when a model answers in that new session and the session host's command line names the folder that `gjc/current` resolves to. It refuses the normal folder (exit 2).
 - `disposable-repo.sh create [--local-origin] <absolute-path>` creates a repository with no remotes and one setup commit. `--local-origin` adds an empty bare `origin` at `<path>.origin/<basename>.git`, so the origin's repository name, and the pane's repo slug, is the path's basename. The correction drive and the pane-parent drive use it. `destroy` removes only a repository this helper created, and its local origin.
 - `correction-evidence.sh --lane NAME --session ID --prior OP_REF --since <UTC ISO>` checks that a correction kept the session id, appended a new attempt to the same JSONL, and created no replacement session. Exit codes are in the script header.
