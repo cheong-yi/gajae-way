@@ -8393,7 +8393,7 @@ test("socket work.reports authenticates hosted session principal from the connec
 	f.client.close();
 });
 
-test("monitor.add and monitor.update require owner operator authority for hosted sessions", async () => {
+test("monitor.add and monitor.update keep repo-followup and canonical scope from hosted sessions other than the owner", async () => {
 	const f = await workSocketFixture();
 	const operatorToken = "ab".repeat(32);
 	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
@@ -8519,6 +8519,54 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 				canonicalRepository: "acme/other",
 			});
 			expect(ownerCanonicalUpdate).toMatchObject({ error: { code: "invalid_params" } });
+
+			// Any current hosted session adds and changes ordinary monitors.
+			const ordinary = {
+				name: "disk-usage",
+				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+				eventTypes: ["disk.checked"],
+			};
+			const ordinaryAdd = await request(other, "monitor.add", ordinary);
+			expect(ordinaryAdd?.error).toBeUndefined();
+			const ordinaryId = ordinaryAdd?.result?.monitorId as string;
+			const ordinaryUpdate = await request(other, "monitor.update", { monitorId: ordinaryId, enabled: false });
+			expect(ordinaryUpdate?.error).toBeUndefined();
+			expect(f.database.monitors.row(ordinaryId)?.enabled).toBe(0);
+			for (const params of [
+				{ ...ordinary, name: "repo-followup-disk" },
+				{ ...ordinary, eventTypes: ["disk.checked", "repo-followup.disk.hourly"] },
+				{ ...ordinary, canonicalRepository: "acme/disk" },
+			])
+				expect(await request(other, "monitor.add", params)).toMatchObject({ error: { code: "unauthorized" } });
+			for (const patch of [
+				{ name: "repo-followup-disk" },
+				{ eventTypes: ["repo-followup.disk.hourly"] },
+				{ canonicalRepository: "acme/disk" },
+			])
+				expect(await request(other, "monitor.update", { monitorId: ordinaryId, ...patch })).toMatchObject({
+					error: { code: expect.stringMatching(/^(unauthorized|invalid_params)$/) },
+				});
+			// An existing repo-followup monitor cannot be renamed into an ordinary one either.
+			expect(
+				await request(other, "monitor.update", { monitorId, name: "ordinary", eventTypes: ["disk.checked"] }),
+			).toMatchObject({ error: { code: "unauthorized" } });
+			expect(f.database.monitors.row(ordinaryId)).toMatchObject({
+				name: "disk-usage",
+				event_types_json: JSON.stringify(["disk.checked"]),
+				canonical_repository: null,
+			});
+			expect(f.database.monitors.row(monitorId)?.name).toBe(spec.name);
+			// A declared token must be valid and current, whatever the monitor's kind.
+			expect(await request(invalid, "monitor.add", ordinary)).toMatchObject({ error: { code: "unauthorized" } });
+			expect(await request(invalid, "monitor.update", { monitorId: ordinaryId, enabled: true })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			f.database.transaction((tx) => f.database.bindings.rotateEpoch(tx, otherKey));
+			expect(await request(other, "monitor.add", ordinary)).toMatchObject({ error: { code: "unauthorized" } });
+			expect(await request(other, "monitor.update", { monitorId: ordinaryId, enabled: true })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(f.database.monitors.row(ordinaryId)?.enabled).toBe(0);
 		} finally {
 			owner.close();
 		}

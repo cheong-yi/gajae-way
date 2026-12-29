@@ -324,6 +324,8 @@ The command uses the same owner gate as `/model` and the same `MonitorRegistry.u
 
 ## CLI
 
+Any current hosted session, such as a server thread or a work lane, may add and update ordinary monitors. A repo-followup monitor, by name or event type, can be added or changed only by the owner's session or the local operator, and only the local operator sets `canonicalRepository`. A session token that is invalid or no longer current is refused.
+
 ### Continuous coverage accounting
 
 Webhook, cron, script and watcher monitors may opt into `continuousCoverage: true`

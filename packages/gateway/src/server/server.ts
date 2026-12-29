@@ -2343,18 +2343,18 @@ function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): M
 	return redacted;
 }
 
-function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
+/** False when hello declared a session token that is invalid, or whose session is no longer the bound one. */
+function declaredSessionCurrent(connection: Connection, database: Store): boolean {
 	const principal = connection.sessionPrincipal;
-	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
+	if (principal === undefined) return connection.sessionTokenDeclared !== true;
+	const current = database.bindings.getSessionRecord(principal.originKey);
+	return Boolean(current?.sessionId && current.sessionId === principal.sessionId && current.epoch === principal.epoch);
+}
+
+function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
+	if (!declaredSessionCurrent(connection, database)) return false;
+	const principal = connection.sessionPrincipal;
 	if (principal !== undefined) {
-		const current = database.bindings.getSessionRecord(principal.originKey);
-		if (
-			!current ||
-			!current.sessionId ||
-			current.sessionId !== principal.sessionId ||
-			current.epoch !== principal.epoch
-		)
-			return false;
 		const owner = runtime.config.ownerTarget?.origin;
 		return owner !== undefined && principal.originKey === originKey(owner);
 	}
@@ -2372,12 +2372,9 @@ function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean 
 	return monitorRepoFollowupTokens(specName, types).length > 0;
 }
 
-function assertMonitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime, verb: string): void {
-	if (
-		(connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) &&
-		!monitorOperatorAuthority(connection, database, runtime)
-	)
-		throw new ProtocolError("unauthorized", `${verb} requires the owner operator`);
+function assertDeclaredSessionCurrent(connection: Connection, database: Store, verb: string): void {
+	if (!declaredSessionCurrent(connection, database))
+		throw new ProtocolError("unauthorized", `${verb} requires a current session token`);
 }
 
 async function handleRequest(
@@ -3463,7 +3460,7 @@ async function handleRequest(
 		}
 		case "monitor.add": {
 			await runtime.monitorStartup;
-			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.add");
+			assertDeclaredSessionCurrent(connection, options.database, "monitor.add");
 			const params = request.params as
 				| {
 						name?: unknown;
@@ -3511,7 +3508,7 @@ async function handleRequest(
 		}
 		case "monitor.update": {
 			await runtime.monitorStartup;
-			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.update");
+			assertDeclaredSessionCurrent(connection, options.database, "monitor.update");
 			const params = request.params as
 				| {
 						monitorId?: unknown;
