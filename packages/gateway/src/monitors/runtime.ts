@@ -10,7 +10,7 @@ import {
 	normalizedWatcherCheckpointSource,
 	watcherCheckpointIdentity,
 } from "./registry";
-import { type CronCatchUpPolicy, startCron } from "./triggers/cron";
+import { type CronCatchUpPolicy, DEFAULT_CRON_CATCH_UP, startCron } from "./triggers/cron";
 import { startScript } from "./triggers/script";
 import type { WatcherCheckpointEligibility, WatcherFireResult } from "./triggers/watcher";
 import * as watcherTrigger from "./triggers/watcher";
@@ -247,7 +247,12 @@ export class MonitorRuntime {
 		if (signal.aborted) return;
 		const eventType = monitor.eventTypes[0];
 		if (eventType === undefined) throw new MonitorRuntimeError("monitor must declare at least one event type");
-		if (monitor.trigger.kind === "cron")
+		if (monitor.trigger.kind === "cron") {
+			// Dedupe monitors inspect state rather than count ticks, so replaying every missed
+			// slot after downtime repeats the same check. Coalesce catch-up to the newest slot
+			// and account the rest through the normal monitor_slots_skipped summary/cursor path.
+			const catchUpPolicy =
+				monitor.burstPolicy === "dedupe" ? { ...(this.#catchUp ?? DEFAULT_CRON_CATCH_UP), maxSlots: 1 } : this.#catchUp;
 			await this.#registerStop(
 				monitor,
 				startCron(
@@ -297,10 +302,11 @@ export class MonitorRuntime {
 							);
 						},
 					},
-					{ now: this.#clock, policy: this.#catchUp, timezone: monitor.trigger.timezone },
+					{ now: this.#clock, policy: catchUpPolicy, timezone: monitor.trigger.timezone },
 				),
 				signal,
 			);
+		}
 		if (monitor.trigger.kind === "watcher") {
 			if (!this.#config.watcherRoots?.length) throw new MonitorRuntimeError("watcherRoots must be configured");
 			const watcherStates = monitor.continuousCoverage

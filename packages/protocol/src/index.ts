@@ -204,6 +204,7 @@ export {
 	type WorkSteerParams,
 	type WorkSteerResult,
 } from "./catalog";
+export * from "./config-schema";
 export {
 	type ChannelEngagementDecision,
 	type ChannelEngagementInput,
