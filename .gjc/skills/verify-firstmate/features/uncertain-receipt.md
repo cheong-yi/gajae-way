@@ -1,6 +1,6 @@
 # Uncertain receipt
 
-A FirstMate attempt whose receipt is uncertain stays open until the receipt settles. Uncertain means the reply record is still missing or the `turn.result` read timed out. The gateway reads it three times in about 6 seconds, then once every 60 seconds, across restarts. It never resends the prompt. While the attempt is open, the first mate cannot approve or acknowledge an outcome nobody saw. A late receipt settles the attempt with its original result, and only then can the first mate approve it. Force retirement of a still-pending attempt settles it as `output_unavailable`.
+A FirstMate attempt whose receipt is uncertain stays open until the receipt settles, for at most 10 minutes after the recorded end of its turn. Uncertain means the reply record is still missing or the `turn.result` read timed out. The gateway reads it three times in about 6 seconds, then once every 60 seconds, across restarts. It never resends the prompt. While the attempt is open, the first mate cannot approve or acknowledge an outcome nobody saw. A late receipt settles the attempt with its original result, and only then can the first mate approve it. When the 10 minutes run out, the attempt settles without being completed, normally as `terminal_missing_receipt`. The lane goes to `awaiting_operator` and is reported once, and nothing is approved. Force retirement of a still-pending attempt settles it as `output_unavailable`.
 
 ## Sub-features
 
@@ -8,6 +8,7 @@ A FirstMate attempt whose receipt is uncertain stays open until the receipt sett
 - `receipt-slow-recheck` re-reads once every 60 seconds, on a durable clock that survives a restart.
 - `receipt-no-resend` sends the prompt once.
 - `receipt-late-settles` settles on the late receipt with its original result.
+- `receipt-hold-limit` ends the hold after 10 minutes, counted from recorded time across a restart. A turn that waits for a live helper has not ended and is not cut.
 - `receipt-force-retire` settles a pending receipt as `output_unavailable` when force retirement closes it.
 
 ## How to get to it (user POV)
@@ -22,11 +23,11 @@ Preconditions:
 - The local check makes no model call, does not post to Discord, and does not restart a service.
 
 - **Local check.** Run `.gjc/skills/verify-firstmate/scripts/uncertain-receipt-check.sh`. Exit 0 is the explicit check of every sub-feature above, for both a missing reply record (`output_pending`) and a read timeout (`transport_error`). Exit 1 means one of those tests failed.
-- **Live.** If a live drive ever shows a FirstMate attempt with a recorded `terminal`, `settledAt: null` and `retained_output_pending`, save `work inspect` every minute until it settles. The proof is one attempt, one prompt send in the worker JSONL, no outcome report before the settle, and one after it.
+- **Live.** If a live drive ever shows a FirstMate attempt with a recorded `terminal`, `settledAt: null` and `retained_output_pending`, save `work inspect` every minute until it settles. The proof is one attempt, one prompt send in the worker JSONL, no outcome report before the settle, and one after it. It must settle within about 10 minutes.
 
 ## Gotchas
 
-- An open attempt holds its lane slot. With `work.maxLanes` 4 on the test home, an attempt stuck on an uncertain receipt counts against capacity until it settles or is force-retired.
+- An open attempt holds its lane slot. With `work.maxLanes` 4 on the test home, an attempt stuck on an uncertain receipt counts against capacity until it settles, for at most about 10 minutes, or is force-retired.
 - Ordinary lanes keep the three-read limit and settle `completed: output_unavailable`. This file covers FirstMate attempts only.
 - A host the gateway saw die, or an identity-checked unavailable answer, still settles the attempt. Those are definitive, not uncertain.
 

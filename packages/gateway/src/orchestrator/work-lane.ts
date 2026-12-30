@@ -248,6 +248,8 @@ const HOST_LOST_GRACE_MS = 30_000;
  * fast read budget. The attempt stays open and the prompt is never resent (#827's rule).
  */
 const FIRSTMATE_RECEIPT_RECHECK_MS = 60_000;
+/** How long that attempt stays open, from the recorded end of its turn, before it goes to the operator. */
+const FIRSTMATE_RECEIPT_HOLD_MS = 600_000;
 const HELD_ABORT_ESCALATE_AFTER = 3;
 /** Conversation platforms a lane report can be admitted into as an internal turn. */
 const PERSONA_PARENT_PLATFORMS: readonly string[] = ["discord", "slack", "telegram", "loopback"];
@@ -7041,6 +7043,7 @@ export class WorkLaneManager {
 			if (!silent) return;
 			runtime = silent;
 		}
+		let receiptExpired = false;
 		if (runtime.output.disposition === "pending") {
 			if (!proofPending && observer.heldOutputBudget) {
 				observer.heldOutputBudget = false;
@@ -7053,11 +7056,16 @@ export class WorkLaneManager {
 			// FirstMate policy seam, upstream #827's rule for an unaccounted receipt: an uncertain
 			// read (reply record missing, read timeout) is not output loss. The attempt stays open
 			// and is re-read at a slow bounded rate, so nobody approves an outcome nobody
-			// saw and a late receipt still settles it. Only a definitive answer ends the reads.
+			// saw and a late receipt still settles it. A definitive answer ends the reads, and so does
+			// the first read at or after the hold limit. Both recorded times survive a restart.
 			// A turn gjc stopped at its deadline is a known failure, so it gets the ordinary budget.
 			const holdUncertain =
 				runtime.terminal?.reasonCode !== "prompt_deadline_exceeded" &&
 				this.#db.work.firstmate.attempt(runtime.opRef) !== undefined;
+			const holdRemainingMs =
+				Math.max(Date.parse(runtime.terminal!.observedAt), Date.parse(runtime.turnEndObservedAt ?? "") || 0) +
+				FIRSTMATE_RECEIPT_HOLD_MS -
+				this.#now();
 			// Keep refreshing eligible output while execution-end proof is pending
 			// without consuming the post-execution retry budget; a later idle/host-gone
 			// proof must still get its full retrieval window for the final body.
@@ -7078,7 +7086,9 @@ export class WorkLaneManager {
 							? 1000
 							: 5000
 						: holdUncertain
-							? FIRSTMATE_RECEIPT_RECHECK_MS
+							? holdRemainingMs > 0
+								? Math.min(FIRSTMATE_RECEIPT_RECHECK_MS, holdRemainingMs)
+								: FIRSTMATE_RECEIPT_RECHECK_MS
 							: undefined;
 				const claimed = this.#updateAttempt(runtime.opRef, runtime.version, {
 					output: {
@@ -7156,8 +7166,11 @@ export class WorkLaneManager {
 								nextReadAt: null,
 							},
 						}) ?? runtime;
-				} else if (holdOutputBudget || reads < 3 || holdUncertain) return;
-				else {
+				} else if (holdOutputBudget || reads < 3 || (holdUncertain && holdRemainingMs > 0)) return;
+				else if (holdUncertain) {
+					receiptExpired = true;
+					console.error(`work_receipt_hold_expired opRef=${runtime.opRef} reason=${runtime.terminal?.reasonCode}`);
+				} else {
 					runtime =
 						this.#updateAttempt(runtime.opRef, runtime.version, {
 							output: { ...runtime.output, disposition: "unavailable", nextReadAt: null },
@@ -7170,7 +7183,8 @@ export class WorkLaneManager {
 			observer.turnEndLifecycleUnverified = false;
 			proofPending = false;
 		}
-		if (!proofPending && runtime.output.disposition !== "pending") await this.#settle(observer, runtime);
+		if (!proofPending && (receiptExpired || runtime.output.disposition !== "pending"))
+			await this.#settle(observer, runtime, receiptExpired);
 	}
 	/**
 	 * Runs the configured completion check for a completed `work.start` attempt.
@@ -7318,8 +7332,12 @@ export class WorkLaneManager {
 			return undefined;
 		}
 	}
-	async #settle(observer: Observer, runtime: WorkAttemptRuntime): Promise<void> {
-		const check = await this.#completionCheck(observer, runtime);
+	/**
+	 * `receiptExpired` settles a FirstMate attempt whose hold ran out with its output still pending.
+	 * The output and the end state are written together, so a crash cannot leave a completed attempt.
+	 */
+	async #settle(observer: Observer, runtime: WorkAttemptRuntime, receiptExpired: boolean): Promise<void> {
+		const check = receiptExpired ? undefined : await this.#completionCheck(observer, runtime);
 		const resteer = check?.kind === "resteer" ? check : undefined;
 		// A status the check produced must reach the parent even when the worker stayed silent.
 		const status = check?.kind === "settle" ? check.token : undefined;
@@ -7341,7 +7359,7 @@ export class WorkLaneManager {
 			// limit violation, and an unproven or stale abort must never end this
 			// attempt as a continuable attempt_ended, even if a broker terminal was
 			// already persisted before the abort settled.
-			const reason = observer.heldAbortUnresolved
+			const provenReason = observer.heldAbortUnresolved
 				? rawReason === "end_turn"
 					? rawReason
 					: "terminal_uncertain"
@@ -7350,8 +7368,12 @@ export class WorkLaneManager {
 					: (observer.heldAbortOwnedUnproven || observer.heldAbortStale) && rawReason !== "end_turn"
 						? "terminal_uncertain"
 						: rawReason;
+			// Nobody saw this reply, so the attempt is not completed work.
+			const reason = receiptExpired && provenReason === "end_turn" ? "terminal_missing_receipt" : provenReason;
 			// Preserve bounded transport diagnostics independently of the classified cause.
-			let output = runtime.output;
+			let output = receiptExpired
+				? { ...runtime.output, disposition: "unavailable" as const, nextReadAt: null }
+				: runtime.output;
 			if (
 				(["sdk_failed", "provider_transport", "prompt_deadline_exceeded"].includes(reason) ||
 					unresolvedTerminalReceipt(runtime.terminal)) &&

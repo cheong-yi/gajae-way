@@ -6104,6 +6104,114 @@ for (const code of ["output_pending", "transport_error"] as const) {
 	});
 }
 
+for (const receipt of ["missing", "present"] as const) {
+	test(`FirstMate attempt with an uncertain receipt (${receipt}) goes to the operator once, 10 minutes after its recorded end, across a restart`, async () => {
+		let clock = Date.now();
+		const f = await firstmateFixture({ now: () => clock });
+		const start = await startWorker(f);
+		f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+		if (receipt === "present") f.port.complete(start.opRef, "unseen");
+		else {
+			Object.assign(f.port, { turnRunning: async () => false });
+			const startedAt = clock;
+			f.port.status = async (input) => ({
+				operationRef: input.opRef,
+				status: {
+					status: "terminal_ok",
+					commandId: "command-1",
+					turnId: "turn-1",
+					clientRef: input.opRef,
+					startedAt,
+					terminalAt: startedAt + 1,
+					receiptState: "missing",
+				},
+				summaryCompleted: true,
+			});
+		}
+		const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+		await until(() => {
+			clock += 1_000;
+			return runtime().output.reads === 3;
+		});
+		const { terminal, turnEndObservedAt } = runtime();
+		const limit = Math.max(Date.parse(terminal!.observedAt), Date.parse(turnEndObservedAt ?? "") || 0) + 600_000;
+		clock = limit - 300_000;
+		await f.restart();
+		await f.manager.recover();
+		clock = limit - 1;
+		await Bun.sleep(100);
+		expect(runtime()).toMatchObject({ settledAt: null, output: { disposition: "pending" } });
+		clock = limit;
+		await until(() => runtime().settledAt !== null);
+		expect(runtime()).toMatchObject({ terminal, output: { disposition: "unavailable", nextReadAt: null } });
+		expect(f.job()).toMatchObject({ state: "awaiting_operator" });
+		expect(f.job().attempts).toHaveLength(1);
+		expect(f.job().attempts[0]).toMatchObject({ endState: "terminal_missing_receipt" });
+		// It approves nothing, and nothing may continue from it.
+		const approval = await f.manager.approveFirstmate(await approvalInput(f, start.opRef)).catch((error) => error);
+		expect(approval).not.toMatchObject({ recorded: true });
+		expect(f.db.core.groupDb("work").prepare("SELECT * FROM firstmate_approvals").all()).toEqual([]);
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, start.opRef))).rejects.toMatchObject({
+			detail: { reason: "correction_predecessor_not_settled" },
+		});
+		await f.restart();
+		await f.manager.recover();
+		const reports = f.db.core
+			.groupDb("work")
+			.prepare("SELECT body FROM inbound_messages WHERE origin_key = ? AND source = 'lane_report'")
+			.all(workerParentKey(f.assignment)) as { body: string }[];
+		expect(reports).toHaveLength(1);
+		expect(reports[0]!.body).toContain("state=awaiting_operator attempt=terminal_missing_receipt");
+		expect(f.port.sends).toHaveLength(1);
+	});
+}
+
+test("FirstMate attempt with an uncertain receipt settles on a receipt that arrived while the gateway was down past the limit", async () => {
+	let clock = Date.now();
+	const f = await firstmateFixture({ now: () => clock });
+	const start = await startWorker(f);
+	const nativeOutput = f.port.fetchWorkerOutput.bind(f.port);
+	let late = false;
+	f.port.fetchWorkerOutput = async (input) =>
+		late ? await nativeOutput(input) : { status: "absent", code: "output_pending" };
+	f.port.complete(start.opRef, "late original");
+	const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+	await until(() => {
+		clock += 1_000;
+		return runtime().output.reads === 3;
+	});
+	await f.manager.stop();
+	late = true;
+	clock += 3_600_000;
+	await f.restart();
+	await f.manager.recover();
+	await until(() => runtime().settledAt !== null);
+	expect(runtime()).toMatchObject({ output: { disposition: "available", excerpt: "late original" } });
+	expect(f.job().attempts[0]).toMatchObject({ endState: "completed" });
+});
+
+test("FirstMate attempt that waits for a live helper is not cut by the uncertain receipt limit", async () => {
+	let clock = Date.now();
+	const f = await firstmateFixture({ now: () => clock });
+	const start = await startWorker(f);
+	const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+	f.port.emitNotice(start.sessionId, "awaited-jobs-wait", start.opRef);
+	for (let minutes = 0; minutes < 350; minutes += 50) {
+		clock += 50 * 60_000;
+		await Bun.sleep(50);
+		expect(runtime()).toMatchObject({ settledAt: null, terminal: null });
+		expect(f.job()).toMatchObject({ state: "running" });
+	}
+	f.port.emitNotice(start.sessionId, "awaited-jobs-resume", start.opRef);
+	f.port.complete(start.opRef, "helper finished");
+	await until(() => runtime().settledAt !== null);
+	expect(runtime()).toMatchObject({
+		terminal: { reasonCode: "end_turn" },
+		output: { disposition: "available", excerpt: "helper finished" },
+	});
+	expect(f.job().attempts[0]).toMatchObject({ endState: "completed" });
+});
+
 test("FirstMate attempt that gjc stopped at its deadline settles after the ordinary reads and admits no correction", async () => {
 	let clock = Date.now();
 	const f = await firstmateFixture({ now: () => clock });
