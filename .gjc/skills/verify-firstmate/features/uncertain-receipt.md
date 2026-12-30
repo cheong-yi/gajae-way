@@ -1,6 +1,6 @@
 # Uncertain receipt
 
-A FirstMate attempt whose receipt is uncertain stays open until the receipt settles, for at most 10 minutes after the recorded end of its turn. Uncertain means the reply record is still missing or the `turn.result` read timed out. The gateway reads it three times in about 6 seconds, then once every 60 seconds, across restarts. It never resends the prompt. While the attempt is open, the first mate cannot approve or acknowledge an outcome nobody saw. A late receipt settles the attempt with its original result, and only then can the first mate approve it. When the 10 minutes run out, the attempt settles without being completed, normally as `terminal_missing_receipt`. The lane goes to `awaiting_operator` and is reported once, and nothing is approved. Force retirement of a still-pending attempt settles it as `output_unavailable`.
+A FirstMate attempt whose receipt is uncertain stays open until the receipt settles, for at most 10 minutes after the recorded end of its turn. A provider error recorded for that same turn can end the wait after the fast reads, see `receipt-provider-error`. Uncertain means the reply record is still missing or the `turn.result` read timed out. The gateway reads it three times in about 6 seconds, then once every 60 seconds, across restarts. It never resends the prompt. While the attempt is open, the first mate cannot approve or acknowledge an outcome nobody saw. A late receipt settles the attempt with its original result, and only then can the first mate approve it. When the 10 minutes run out, the attempt settles without being completed, normally as `terminal_missing_receipt`. The lane goes to `awaiting_operator` and is reported once, and nothing is approved. Force retirement of a still-pending attempt settles it as `output_unavailable`.
 
 ## Sub-features
 
@@ -9,6 +9,7 @@ A FirstMate attempt whose receipt is uncertain stays open until the receipt sett
 - `receipt-no-resend` sends the prompt once.
 - `receipt-late-settles` settles on the late receipt with its original result.
 - `receipt-hold-limit` ends the hold after 10 minutes, counted from recorded time across a restart. A turn that waits for a live helper has not ended and is not cut.
+- `receipt-provider-error` ends the hold after the fast reads when the transcript ends that same turn on a provider error no helper is running, and the last read answers that this operation failed with a missing receipt. Any other answer, or a timeout, keeps the hold. The attempt settles as failed, normally `sdk_failed`, and nothing is approved.
 - `receipt-force-retire` settles a pending receipt as `output_unavailable` when force retirement closes it.
 
 ## How to get to it (user POV)

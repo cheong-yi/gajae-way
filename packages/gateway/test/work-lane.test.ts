@@ -6166,6 +6166,115 @@ for (const receipt of ["missing", "present"] as const) {
 	});
 }
 
+for (const [name, early] of [
+	["with a recorded provider error", true],
+	["without a recorded provider error", false],
+	["with a provider error while a helper is live", false],
+	["with a provider error while its helpers are unknown", false],
+	["with a provider error while the receipt cannot be read", false],
+	["with a provider error while the broker does not know the operation", false],
+] as const)
+	test(`FirstMate attempt with an uncertain receipt that failed ${name} ${early ? "settles after the ordinary reads and approves nothing" : "stays held until the limit"}`, async () => {
+		let clock = Date.now();
+		const f = await firstmateFixture({ now: () => clock });
+		const start = await startWorker(f);
+		if (name !== "without a recorded provider error") f.port.providerErrors.add(start.sessionId);
+		if (name.endsWith("helper is live"))
+			f.port.hostJobs.set(start.sessionId, [{ id: "0-Helper", type: "task", label: "helper" }] as never);
+		if (name.endsWith("unknown"))
+			f.port.beforeRunningJobs = async () => {
+				throw new Error("jobs unavailable");
+			};
+		f.port.fetchWorkerOutput = async () =>
+			name.endsWith("cannot be read")
+				? { status: "absent", code: "transport_error" }
+				: name.endsWith("know the operation")
+					? { status: "absent", code: "output_pending" }
+					: { status: "absent", code: "output_pending", failedWithoutReceipt: true };
+		Object.assign(f.port, { turnRunning: async () => false });
+		const startedAt = clock;
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: {
+				status: "failed",
+				commandId: "command-1",
+				turnId: "turn-1",
+				clientRef: input.opRef,
+				startedAt,
+				terminalAt: startedAt + 1,
+				receiptState: "missing",
+				error: { code: "agent_error" },
+			},
+			summaryCompleted: true,
+		});
+		const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+		await until(() => {
+			if (runtime().output.reads < 3) clock += 1_000;
+			return runtime().output.reads === 3;
+		});
+		if (!early) {
+			const { terminal, turnEndObservedAt } = runtime();
+			const limit = Math.max(Date.parse(terminal!.observedAt), Date.parse(turnEndObservedAt ?? "") || 0) + 600_000;
+			clock = limit - 1;
+			await Bun.sleep(100);
+			expect(runtime()).toMatchObject({ settledAt: null, output: { disposition: "pending" } });
+			clock = limit;
+		}
+		await until(() => runtime().settledAt !== null);
+		if (early)
+			expect(f.port.providerErrorProbes).toEqual([
+				expect.objectContaining({
+					sessionId: start.sessionId,
+					startedAtMs: startedAt,
+					terminalAtMs: startedAt + 1,
+				}),
+			]);
+		expect(runtime()).toMatchObject({
+			terminal: { reasonCode: "sdk_failed" },
+			output: { disposition: "unavailable", nextReadAt: null },
+		});
+		expect(f.job()).toMatchObject({ state: "awaiting_operator" });
+		expect(f.db.core.groupDb("work").prepare("SELECT * FROM firstmate_approvals").all()).toEqual([]);
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, start.opRef))).rejects.toMatchObject({
+			detail: { reason: "correction_predecessor_not_settled" },
+		});
+		expect(f.port.sends).toHaveLength(1);
+	});
+
+test("FirstMate attempt with an uncertain receipt accepts a receipt that arrives while the provider error is looked up", async () => {
+	let clock = Date.now();
+	const f = await firstmateFixture({ now: () => clock });
+	const start = await startWorker(f);
+	const nativeOutput = f.port.fetchWorkerOutput.bind(f.port);
+	let arrived = false;
+	f.port.fetchWorkerOutput = async (input) =>
+		arrived ? await nativeOutput(input) : { status: "absent", code: "output_pending" };
+	f.port.providerErrorRecorded = async () => {
+		arrived = true;
+		return true;
+	};
+	Object.assign(f.port, { turnRunning: async () => false });
+	f.port.complete(start.opRef, "late original");
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		const report = await status(input);
+		return {
+			...report,
+			status: { ...report.status, status: "failed", receiptState: "missing", error: { code: "agent_error" } },
+		} as typeof report;
+	};
+	const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+	await until(() => {
+		clock += 1_000;
+		return runtime().settledAt !== null;
+	});
+	expect(arrived).toBe(true);
+	expect(runtime()).toMatchObject({
+		terminal: { status: { status: "terminal_ok" } },
+		output: { disposition: "available", excerpt: "late original" },
+	});
+});
+
 test("FirstMate attempt with an uncertain receipt settles on a receipt that arrived while the gateway was down past the limit", async () => {
 	let clock = Date.now();
 	const f = await firstmateFixture({ now: () => clock });
