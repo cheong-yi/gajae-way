@@ -904,6 +904,8 @@ export class WorkLaneManager {
 	readonly #port: SessionPort;
 	readonly #sweep: SweepLimiter;
 	readonly #observers = new Map<string, Observer>();
+	/** Directives added since this gateway started: no restart can have come between the add and its delivery. */
+	readonly #directivesAddedHere = new Set<string>();
 	/** Includes dropped observers no longer reachable through #observers. */
 	readonly #observerDisposals = new Set<Promise<void>>();
 	/** Consecutive reconciliation failures per open attempt; cleared by a successful tick or settlement. */
@@ -5500,6 +5502,7 @@ export class WorkLaneManager {
 			if (!target || (scope !== OWNER_DIRECTIVE_SCOPE && target.scope !== scope))
 				throw new ProtocolError("invalid_params", "unknown work directive", { reasonCode: "unknown_directive", id });
 			this.#db.core.metaDelete(`${DIRECTIVE_KEY_PREFIX}${id}`);
+			this.#directivesAddedHere.delete(id);
 			return { directives: visible() };
 		}
 		if (action !== "add") invalid("action");
@@ -5530,6 +5533,7 @@ export class WorkLaneManager {
 			}
 			return { directive: inserted, attempts: targets };
 		});
+		this.#directivesAddedHere.add(directive.id);
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
 		for (const [name, opRef] of attempts) {
 			try {
@@ -5698,8 +5702,11 @@ export class WorkLaneManager {
 		for (const [clientRef, group] of groups) {
 			const delivery: DirectiveDeliveryRecord = { state: "pending", provenance: "steer", clientRef };
 			this.#writeDelivery(opRef, group, delivery);
+			// The observer can deliver a directive before its add does. Both must send the same text:
+			// gjc replays a repeated clientRef only when its text is unchanged.
+			const kind = group.every(({ id }) => this.#directivesAddedHere.has(id)) ? "new" : mode;
 			try {
-				const result = await this.#steerAttempt(name, opRef, directiveText(group, mode), clientRef);
+				const result = await this.#steerAttempt(name, opRef, directiveText(group, kind), clientRef);
 				if (result.steered) this.#writeDelivery(opRef, group, { ...delivery, state: "confirmed" });
 				else reason ??= result.reason;
 				last = result;

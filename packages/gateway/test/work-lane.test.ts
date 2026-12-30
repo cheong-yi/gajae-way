@@ -24430,6 +24430,74 @@ test("#712 Finding 2: restart reconciles only unconfirmed directives and complet
 	expect(f.job("active").attempts[0]).toMatchObject({ opRef: result.opRef, endState: "completed" });
 });
 
+/** Like gjc: a repeated clientRef with the same text is a replay, with another text it is refused. */
+function nativeSteerLedger(f: Awaited<ReturnType<typeof fixture>>) {
+	const steer = f.port.steer.bind(f.port);
+	const texts = new Map<string, string>();
+	return async (input: Parameters<typeof steer>[0]) => {
+		const known = texts.get(input.clientRef);
+		if (known === input.text) return;
+		if (known !== undefined) throw new Error("client_ref_conflict");
+		texts.set(input.clientRef, input.text);
+		await steer(input);
+	};
+}
+
+test("a directive that a lane's observer delivers before the add reaches it is a new directive, delivered once", async () => {
+	const f = await fixture();
+	await started(f, "a");
+	const b = await started(f, "b");
+	const ledger = nativeSteerLedger(f);
+	const entered = deferred<string>();
+	const release = deferred<void>();
+	f.port.steer = async (input) => {
+		// The add steers one lane after the other; the first one is slow.
+		entered.resolve(input.sessionId);
+		if (input.sessionId !== b.sessionId) await release.promise;
+		await ledger(input);
+	};
+	const adding = f.manager.directive({ action: "add", text: "Do not push." });
+	try {
+		expect(await entered.promise).not.toBe(b.sessionId);
+		await until(() => f.port.steers.some((entry) => entry.sessionId === b.sessionId));
+	} finally {
+		release.resolve();
+	}
+	const added = await adding;
+	expect(added.propagated?.map(({ steered }) => steered)).toEqual([true, true]);
+	expect(f.port.steers).toHaveLength(2);
+	for (const { text } of f.port.steers) expect(text).toStartWith("[New standing directive from your operator.");
+	// Confirmed for both lanes, so a real restart has nothing left to deliver.
+	await f.restart();
+	expect(f.port.steers).toHaveLength(2);
+});
+
+for (const restart of [false, true])
+	test(`a directive whose first steer never landed is retried ${restart ? "after a restart as re-delivered" : "without a restart as new"}, delivered once`, async () => {
+		const f = await fixture();
+		await started(f, "active");
+		const ledger = nativeSteerLedger(f);
+		let reachable = false;
+		f.port.steer = async (input) => {
+			if (!reachable) throw new Error("relay unavailable");
+			await ledger(input);
+		};
+		const added = await f.manager.directive({ action: "add", text: "Do not push." });
+		expect(added.propagated).toEqual([{ name: "active", steered: false, reason: "steer_acceptance_uncertain" }]);
+		if (restart) await f.manager.stop();
+		reachable = true;
+		if (restart) await f.restart();
+		await until(() => f.port.steers.length > 0);
+		expect(f.port.steers[0]!.text).toStartWith(
+			restart
+				? "[Standing directives from your operator (re-delivered after gateway restart)."
+				: "[New standing directive from your operator.",
+		);
+		await Bun.sleep(300);
+		await f.restart();
+		expect(f.port.steers).toHaveLength(1);
+	});
+
 test("#712 review: accepted-then-lost steer replays the same persisted clientRef", async () => {
 	const f = await fixture();
 	const result = await started(f, "active");
