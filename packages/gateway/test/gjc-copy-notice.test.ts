@@ -20,6 +20,7 @@ const DIGEST = createHash("sha256")
 	.update(`${await readFile(join(PATCH_DIR, "0.24.1-maintenance-scope.patch"), "utf8")}\0`)
 	.update(`${await readFile(join(PATCH_DIR, "0.24.1-oauth-tool-admission.patch"), "utf8")}\0`)
 	.update(`${await readFile(join(PATCH_DIR, "0.24.1-await-hold.patch"), "utf8")}\0`)
+	.update(`${await readFile(join(PATCH_DIR, "0.24.1-switched-turn-error.patch"), "utf8")}\0`)
 	.update(await readFile(join(PATCH_DIR, "gajaeway-lane.ts"), "utf8"))
 	.digest("hex");
 
@@ -104,7 +105,7 @@ async function statusOf(socketPath: string): Promise<GatewayStatusResult> {
 test("the owner hears once about each change of the gjc copy, and status carries the same line", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-gjc-copy-"));
 	await copy("0.24.1", DIGEST);
-	const normal = `gjc/current in ${home} names the normal folder gjc/0.24.1: official version 0.24.1 with our patches lane-switch, no-soul, maintenance-scope, oauth-tool-admission, await-hold (set ${DIGEST.slice(0, 8)}).`;
+	const normal = `gjc/current in ${home} names the normal folder gjc/0.24.1: official version 0.24.1 with our patches lane-switch, no-soul, maintenance-scope, oauth-tool-admission, await-hold, switched-turn-error (set ${DIGEST.slice(0, 8)}).`;
 	const first = await boot();
 	expect(first.status.gjcCopy).toBe(normal);
 	expect(first.notices).toEqual([`[operator notice] ${normal}`]);

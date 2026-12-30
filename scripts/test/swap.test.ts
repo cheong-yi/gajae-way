@@ -33,6 +33,8 @@ function laneSwitchReceipt(version = "0.24.1"): string {
 		.update("\0")
 		.update(readFileSync(join(PATCH_DIR, `${version}-await-hold.patch`)))
 		.update("\0")
+		.update(readFileSync(join(PATCH_DIR, `${version}-switched-turn-error.patch`)))
+		.update("\0")
 		.update(readFileSync(join(PATCH_DIR, "gajaeway-lane.ts")))
 		.digest("hex");
 }

@@ -10,6 +10,7 @@
 - **gateway**: Apply `0.24.1-oauth-tool-admission.patch` to GJC 0.24.1, carrying upstream #8821 for gajae-code #8810, because 0.24.1 rejects every tool call on Anthropic OAuth logins; drop this when the pinned GJC release contains #8821.
 
 ### Fixes
+- **gateway**: A retryable provider error (429, 500 or 503) in the same turn as a lane's model switch now fails the attempt with the provider's error, instead of ending it as a success with no message. `0.24.1-switched-turn-error.patch` carries the fix to GJC 0.24.1; drop it when the pinned GJC release passes the "provider error after the model switch" live cases without it.
 - **gateway**: A FirstMate attempt whose receipt stays missing settles 10 minutes after the recorded end of its turn, so the lane goes to `awaiting_operator` and is reported once instead of staying `running` without limit. It approves nothing, and a turn that waits for a live helper is not cut.
 - **gateway**: A lane that launches a helper with `await: true` keeps its turn open until the helper finishes, so the lane is reported instead of parked as "execution end unproven". GJC 0.24.1 drops `holdAwaitedJobs` in `sdk/bus/index.ts`; `0.24.1-await-hold.patch` carries it. The live await test now sends the hold as the gateway does, and the verify-firstmate doctor fails until that test has passed on the installed GJC.
 - **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)

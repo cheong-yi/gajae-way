@@ -23,6 +23,7 @@ import laneSwitchPatch0241 from "./patches/gajae-code/0.24.1-lane-switch.patch" 
 import maintenanceScopePatch0241 from "./patches/gajae-code/0.24.1-maintenance-scope.patch" with { type: "text" };
 import noSoulPatch0241 from "./patches/gajae-code/0.24.1-no-soul.patch" with { type: "text" };
 import oauthToolAdmissionPatch0241 from "./patches/gajae-code/0.24.1-oauth-tool-admission.patch" with { type: "text" };
+import switchedTurnErrorPatch0241 from "./patches/gajae-code/0.24.1-switched-turn-error.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
 // file is imported directly by lane-extension.test.ts.
 import lanePolicyModule from "./patches/gajae-code/gajaeway-lane.ts" with { type: "text" };
@@ -58,6 +59,10 @@ const INSTALL_PATCHES: Readonly<Record<string, readonly InstallPatch[]>> = {
 		// through sdk/bus/index.ts, which drops `holdAwaitedJobs`. Drop this when the pinned GJC release passes
 		// packages/gateway/test/work-lane-await-live.e2e.test.ts without it.
 		{ name: "await-hold", text: awaitHoldPatch0241 },
+		// 0.24.1 ends a turn as a success, without a message, when a retryable provider error follows the lane's model
+		// switch in that turn. Drop this when the pinned GJC release passes the "provider error after the model switch"
+		// cases of the same test file without it.
+		{ name: "switched-turn-error", text: switchedTurnErrorPatch0241 },
 	],
 };
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";

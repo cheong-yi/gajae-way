@@ -187,6 +187,7 @@ verify_gjc() {
 		"$GJC_PATCHES/$PIN-maintenance-scope.patch"
 		"$GJC_PATCHES/$PIN-oauth-tool-admission.patch"
 		"$GJC_PATCHES/$PIN-await-hold.patch"
+		"$GJC_PATCHES/$PIN-switched-turn-error.patch"
 	)
 	local policy=$GJC_PATCHES/gajaeway-lane.ts patch expected receipt reported reported_version
 	for patch in "${patches[@]}"; do

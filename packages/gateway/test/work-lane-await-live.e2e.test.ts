@@ -13,7 +13,7 @@ import { WorkLaneManager } from "../src/orchestrator/work-lane";
 import { type FirstmateAssignment, Store } from "../src/store";
 
 /**
- * Lanes that launch a helper with `await: true`, on a real gjc broker and session host with a
+ * Lanes that launch a helper with `await: true`, and lanes that switch models, on a real gjc broker and session host with a
  * scripted model on 127.0.0.1. Point GAJAEWAY_E2E_GJC at the gjc executable to test, as an absolute
  * path: the other live tests read `1` and `ci-local.sh` sets `0` to skip them. TMPDIR must be
  * a folder of yours with mode 0700, or every session create times out. `docs/deployment.md` has the
@@ -32,7 +32,8 @@ type Helper = "ok" | "fail" | "never";
 type Compact = "mid-run" | "overflow" | "after launch";
 const SUMMARY = "SUMMARY_OF_EARLIER_WORK";
 
-function scriptedModel(helper: Helper, compact?: Compact) {
+/** With `failure`, the lane plans on one model, switches, and the next model answers with that status. */
+function scriptedModel(helper: Helper, compact?: Compact, failure?: number) {
 	const calls: string[] = [];
 	let release: () => void = () => {};
 	const released = new Promise<void>((resolve) => (release = resolve));
@@ -77,6 +78,7 @@ function scriptedModel(helper: Helper, compact?: Compact) {
 		idleTimeout: 0,
 		async fetch(request) {
 			const body = (await request.json()) as {
+				model: string;
 				messages: Array<{ role: string; content: unknown }>;
 				tools?: Array<{ function: { name: string } }>;
 			};
@@ -102,6 +104,19 @@ function scriptedModel(helper: Helper, compact?: Compact) {
 			if (!text.includes("PARENT_TASK")) {
 				calls.push("other");
 				return reply("ready");
+			}
+			if (failure !== undefined) {
+				if (body.model === "fake") {
+					calls.push("worker-error");
+					return Response.json({ error: { message: "scripted outage", type: "server_error" } }, { status: failure });
+				}
+				if (!calls.includes("plan")) {
+					calls.push("plan");
+					const list = [{ phase: "Work", items: ["Write a.txt"] }];
+					return reply("", { name: "todo_write", args: { ops: [{ op: "init", list }] } });
+				}
+				calls.push("first-edit");
+				return reply("", { name: "write", args: { path: "a.txt", content: "a" } });
 			}
 			if (compact && tools.length === 0) {
 				calls.push("summary");
@@ -156,7 +171,7 @@ function scriptedModel(helper: Helper, compact?: Compact) {
 	return { calls, release, port: server.port };
 }
 
-async function liveLane(helper: Helper, compact?: Compact) {
+async function liveLane(helper: Helper, compact?: Compact, failure?: number) {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "aw-")));
 	cleanups.push(() => rm(root, { recursive: true, force: true }));
 	const agentDir = join(root, "agent");
@@ -174,16 +189,16 @@ async function liveLane(helper: Helper, compact?: Compact) {
 	git("init", "-q", "--bare", join(root, "origin.git"));
 	git("remote", "add", "origin", join(root, "origin.git"));
 	git("push", "-q", "-u", "origin", "main");
-	const model = scriptedModel(helper, compact);
+	const model = scriptedModel(helper, compact, failure);
 	await writeFile(
 		join(agentDir, "models.yml"),
-		`providers:\n  fake:\n    baseUrl: http://127.0.0.1:${model.port}/v1\n    apiKeyEnv: FAKE_KEY\n    api: openai-completions\n    auth: apiKey\n    models:\n      - id: fake\n        input: [text]\n        contextWindow: 100000\n        maxTokens: 4096\n`,
+		`providers:\n  fake:\n    baseUrl: http://127.0.0.1:${model.port}/v1\n    apiKeyEnv: FAKE_KEY\n    api: openai-completions\n    auth: apiKey\n    models:\n${["fake", "planner-a", "planner-b"].map((id) => `      - id: ${id}\n        input: [text]\n        contextWindow: 100000\n        maxTokens: 4096\n`).join("")}`,
 		{ mode: 0o600 },
 	);
 	await writeFile(
 		join(agentDir, "config.yml"),
 		// The shortest limits gjc accepts. The hard cap must outlast the idle limit to be told apart from it.
-		"modelRoles:\n  default: fake/fake\nsdk:\n  promptDeadlineMs: 60000\n  promptMaxRuntimeMs: 100000\ncompaction:\n  keepRecentTokens: 1\n",
+		`modelRoles:\n  default: ${failure === undefined ? "fake/fake" : "[fake/planner-a, fake/planner-b]\ntask:\n  agentModelOverrides:\n    executor: [fake/fake]"}\nsdk:\n  promptDeadlineMs: 60000\n  promptMaxRuntimeMs: 100000\ncompaction:\n  keepRecentTokens: 1\n`,
 	);
 	// Nothing else is inherited: a lane's shell carries the GJC_* paths of the live broker.
 	const env = {
@@ -439,6 +454,31 @@ for (const firstmate of [false, true]) {
 		240_000,
 	);
 }
+
+for (const failure of [429, 500, 503])
+	liveTest(
+		`ordinary lane: a provider error after the model switch (${failure}) fails the attempt with that error`,
+		async () => {
+			const live = await liveLane("ok", undefined, failure);
+			const started = await live.manager.start({ name: "a", text: "PARENT_TASK", cwd: live.repo, prewalk: true });
+			if (!started.started) throw new Error(`lane held: ${JSON.stringify(started)}`);
+			await until(
+				() => live.db.work.workAttemptGet(started.opRef)?.settledAt !== null,
+				() => describeAttempt(live, started.opRef),
+			);
+			expect(live.model.calls).toContain("first-edit");
+			expect(live.model.calls).toContain("worker-error");
+			const runtime = live.db.work.workAttemptGet(started.opRef)!;
+			expect(runtime.terminal?.status?.status).toBe("failed");
+			expect(JSON.parse(live.db.work.laneJobJson(runtime.jobId)!)).toMatchObject({ state: "awaiting_operator" });
+			const sessions = join(live.root, "agent", "sessions");
+			const file = (await readdir(sessions, { recursive: true })).find((name) =>
+				name.endsWith(`_${runtime.sessionId}.jsonl`),
+			);
+			expect(await readFile(join(sessions, file!), "utf8")).toContain("scripted outage");
+		},
+		180_000,
+	);
 
 liveTest(
 	"a turn stopped at its deadline stops its own paused helper, not a helper of an earlier turn",
