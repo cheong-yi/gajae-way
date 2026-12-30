@@ -210,6 +210,34 @@ const leadingTagCases = [
 	["another user's tag first", `<@999> <@${firstId}> ${note}`, `${both} <@999> ${note}`],
 	["a tag later in the text", `<@${firstId}> ${note} cc <@${secondId}>`, `${both} ${note} cc <@${secondId}>`],
 	["a line break after the tag", `<@${firstId}>\n${note}`, `${both}\n${note}`],
+	["a role tag first", `<@&5> ${both} ${note}`, `<@&5> ${both} ${note}`],
+	["a role tag before one tag", `<@&5> <@${firstId}> ${note}`, `<@${secondId}> <@&5> <@${firstId}> ${note}`],
+	["a role tag alone", `<@&5> ${note}`, `${both} <@&5> ${note}`],
+	["a bold tag", `**<@${firstId}>** ${note}`, `<@${secondId}> **<@${firstId}>** ${note}`],
+	[
+		"bold text that starts with the tags",
+		`**<@!${firstId}> <@${secondId}> ${note}**`,
+		`**<@!${firstId}> <@${secondId}> ${note}**`,
+	],
+	[
+		"a plain tag and then a bold one",
+		`<@${firstId}> **<@${firstId}>** ${note}`,
+		`<@${secondId}> **<@${firstId}>** ${note}`,
+	],
+	[
+		"an emoji and a quote mark first",
+		`> \u26a0\ufe0f <:warn:12> ${both}: ${note}`,
+		`> \u26a0\ufe0f <:warn:12> ${both}: ${note}`,
+	],
+	["a role tag and the same tag twice", `<@&5> ${both} **<@${firstId}>** ${note}`, `<@&5> ${both} ${note}`],
+	["an escaped mark first", `\\* ${both} ${note}`, `\\* ${both} ${note}`],
+	[
+		"a link first, whose text is a word",
+		`<https://example.com|Incident> ${both} ${note}`,
+		`${both} <https://example.com|Incident> ${both} ${note}`,
+	],
+	["a tag in code, which tags nobody", `\`<@${firstId}>\` ${note}`, `${both} \`<@${firstId}>\` ${note}`],
+	["an escaped tag, which tags nobody", `\\<@${firstId}> ${note}`, `${both} \\<@${firstId}> ${note}`],
 ] as const;
 
 for (const path of ["fresh", "recovered"] as const) {
@@ -270,3 +298,45 @@ for (const path of ["fresh", "recovered"] as const) {
 		}
 	});
 }
+
+test("a Slack note is not taken as tagged by the Discord-only <@!id> form", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-slack-tag-"));
+	const database = await Store.open(join(home, "gateway.db"));
+	const delivered: ChatMessagePayload[] = [];
+	const registry = new MonitorRegistry(database);
+	const { monitorId } = registry.add({
+		name: "slack-tag-watch",
+		trigger: { kind: "cron", schedule: "*/5 * * * *" },
+		eventTypes: ["publication.completed"],
+		burstPolicy: "serialize",
+		channelTarget: {
+			origin: { platform: "slack", kind: "channel", conversationId: "C1" },
+			mentionUserIds: ["U123456789"],
+		},
+		reportTo: null,
+	});
+	const propagator = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort: sessionPortFromScript({
+			bind: async () => ({ sessionId: "slack-tag-session" }),
+			respond: async (_sessionId, prompt) =>
+				JSON.stringify(
+					eventsFromPrompt(prompt).map(({ eventId }) => ({ eventId, note: `**<@!U123456789>** ${note}` })),
+				),
+		}),
+		memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+		deliver: (payload) => delivered.push(payload),
+	});
+	try {
+		await propagator.submitAwaitable(monitorId, "publication.completed", { release: "r-42" });
+		expect(delivered.map((payload) => payload.text)).toEqual([`<@U123456789> **<@!U123456789>** ${note}`]);
+	} finally {
+		propagator.dispose();
+		await propagator.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
