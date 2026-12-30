@@ -63,6 +63,17 @@ vfm_active_gjc() {
 		printf '%s\n' "$dir"
 }
 
+VFM_AWAIT_HOLD_TEST=packages/gateway/test/work-lane-await-live.e2e.test.ts
+# Prints the file that records a pass of await-hold-check.sh for the gjc folder $1 and the live test in checkout $2.
+vfm_await_hold_record() {
+	local version receipt test
+	version=$("$1/bin/gjc" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[-+0-9A-Za-z.]*' | head -n 1)
+	receipt=$(tr -d '[:space:]' <"$1/.lane-switch-patch.sha256" 2>/dev/null)
+	test=$(sha256sum <"$2/$VFM_AWAIT_HOLD_TEST" 2>/dev/null | cut -c1-16)
+	[[ -n $version && -n $receipt && -n $test ]] &&
+		printf '%s\n' "$TEST_HOME/await-hold-checks/$version-$receipt-$test"
+}
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 	set -uo pipefail
 	if [[ ${1-} == --path ]]; then

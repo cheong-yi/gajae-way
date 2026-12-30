@@ -18,6 +18,7 @@ PATCHES=(
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-no-soul.patch"
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-maintenance-scope.patch"
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-oauth-tool-admission.patch"
+	"$checkout/packages/cli/src/patches/gajae-code/$PIN-await-hold.patch"
 )
 POLICY=$checkout/packages/cli/src/patches/gajae-code/gajaeway-lane.ts
 BINARY=$TEST_HOME/bin/gajaeway-gateway.new
@@ -69,6 +70,14 @@ if [[ -n $PIN && -f ${PATCHES[0]} && -f $POLICY && -n $expected && $recorded == 
 	pass "pin $PIN patch+policy sha256 $expected matches $STAMP"
 else
 	fail "pin=${PIN:-missing} current=$(readlink "$TEST_HOME/gjc/current" 2>/dev/null || echo missing) version=${reported:-unknown} stamp=${recorded:-missing} patch+policy=${expected:-missing} (${PATCHES[*]}, $POLICY)"
+fi
+
+# 2b. The live await tests passed on this gjc version and patch set. The full suite skips them, and a
+#     lane whose turn ends while its helper runs is never reported.
+if await_record=$(vfm_await_hold_record "$GJC_LIVE" "$checkout") && [[ -s $await_record ]]; then
+	pass "await-hold: the live await tests passed on this gjc copy at $(<"$await_record")"
+else
+	fail "await-hold: the live await tests have not passed on this gjc copy; run $script_dir/await-hold-check.sh"
 fi
 
 # 3. The installed policy module carries no baked prefix path; the patched host

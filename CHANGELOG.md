@@ -6,10 +6,11 @@
 - **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored in a durable key that a rolled-back binary cannot erase, so resumes, `--firstmate-correction`, restarts, config edits and a rollback/reinstall keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, a post-commit checklist failure is reported without claiming the switch was kept, and the hidden continue nudge is sent at most once per session.
 
 ### Deps
-- **gateway**: Pin GJC 0.24.1 (a feature update within the 0.24 contract, replacing 0.23.3); the lane-switch and no-soul patches are ported to 0.24.1, a maintenance-scope patch carries #8925 until a release contains it, and the await-hold patch is dropped because 0.24.1 already holds awaited work through the prompt deadline.
+- **gateway**: Pin GJC 0.24.1 (a feature update within the 0.24 contract, replacing 0.23.3); the lane-switch and no-soul patches are ported to 0.24.1, a maintenance-scope patch carries #8925 until a release contains it, and the await-hold patch is ported because 0.24.1 holds awaited work only in a session host that a broker does not use.
 - **gateway**: Apply `0.24.1-oauth-tool-admission.patch` to GJC 0.24.1, carrying upstream #8821 for gajae-code #8810, because 0.24.1 rejects every tool call on Anthropic OAuth logins; drop this when the pinned GJC release contains #8821.
 
 ### Fixes
+- **gateway**: A lane that launches a helper with `await: true` keeps its turn open until the helper finishes, so the lane is reported instead of parked as "execution end unproven". GJC 0.24.1 drops `holdAwaitedJobs` in `sdk/bus/index.ts`; `0.24.1-await-hold.patch` carries it. The live await test now sends the hold as the gateway does, and the verify-firstmate doctor fails until that test has passed on the installed GJC.
 - **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)
 - **relay**: Correct the pairing-session retention comment to state that a failed credential write ends the run instead of being retryable (#1099)
 - **gateway**: Start a new `awaiting_checks` cycle only after the lane's HEAD moves past its admission head, and bind a discovered PR only when its head is that commit, so a lane on a shared checkout no longer adopts the branch's existing PR (#727)

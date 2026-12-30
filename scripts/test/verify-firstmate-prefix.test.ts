@@ -78,6 +78,8 @@ function scratch() {
 			.update("\0")
 			.update(readFileSync(join(patches, `${PIN}-oauth-tool-admission.patch`)))
 			.update("\0")
+			.update(readFileSync(join(patches, `${PIN}-await-hold.patch`)))
+			.update("\0")
 			.update(readFileSync(join(patches, "gajaeway-lane.ts")))
 			.digest("hex");
 		file(join(path, "bin", "gjc"), `#!/bin/sh\necho gjc/${version}\n`, 0o755);
@@ -348,4 +350,33 @@ test("run-drive leaves the name free when systemd does not start the drive", () 
 	file(join(s.root, "fakes", "systemd-run"), "#!/bin/sh\nexit 1\n", 0o755);
 	expect(s.run("run-drive.sh", [s.root, "drive", "true"]).exitCode).toBe(1);
 	expect(existsSync(join(s.root, "drive.log"))).toBe(false);
+});
+
+test("the doctor fails until the live await tests have passed on this gjc version, patch set and test file", () => {
+	const s = scratch();
+	const liveTest = join(s.checkout, "packages/gateway/test/work-lane-await-live.e2e.test.ts");
+	file(liveTest, "one");
+	s.prefix(join(s.gjc, PIN));
+	s.current(PIN);
+	const verdict = () => s.run("doctor-test-home.sh").text.match(/^(PASS|FAIL) await-hold/m)?.[1];
+	expect(verdict()).toBe("FAIL");
+	const named = Bun.spawnSync(
+		[
+			"bash",
+			"-c",
+			'source "$1" "" >/dev/null && vfm_await_hold_record "$2" "$3"',
+			"_",
+			join(s.checkout, SKILL, "test-home-guard.sh"),
+			join(s.gjc, PIN),
+			s.checkout,
+		],
+		{ env: { PATH: `${join(s.root, "fakes")}:/usr/bin:/bin`, HOME: s.root } },
+	);
+	file(named.stdout.toString().trim(), "2026-12-29T00:00:00Z\n");
+	expect(verdict()).toBe("PASS");
+	file(liveTest, "two");
+	expect(verdict()).toBe("FAIL");
+	file(liveTest, "one");
+	file(join(s.gjc, PIN, ".lane-switch-patch.sha256"), "another patch set");
+	expect(verdict()).toBe("FAIL");
 });

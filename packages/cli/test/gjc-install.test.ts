@@ -42,9 +42,10 @@ async function combinedDigest(): Promise<string> {
 		join(import.meta.dir, "../src/patches/gajae-code/0.24.1-oauth-tool-admission.patch"),
 		"utf8",
 	);
+	const awaitHold = await readFile(join(import.meta.dir, "../src/patches/gajae-code/0.24.1-await-hold.patch"), "utf8");
 	const policy = await readFile(join(import.meta.dir, "../src/patches/gajae-code/gajaeway-lane.ts"), "utf8");
 	return createHash("sha256")
-		.update(`${laneSwitch}\0${noSoul}\0${maintenanceScope}\0${oauthToolAdmission}\0${policy}`)
+		.update(`${laneSwitch}\0${noSoul}\0${maintenanceScope}\0${oauthToolAdmission}\0${awaitHold}\0${policy}`)
 		.digest("hex");
 }
 
@@ -108,13 +109,20 @@ test("installPinnedGjc applies the 0.24.1 patches after bun install and before v
 		const patchIndexes = commands.flatMap((command, index) => (command[0] === "patch" ? [index] : []));
 		const verifyIndex = commands.findIndex((command) => command[1] === "--version");
 		expect(installIndex).toBe(0);
-		expect(patchIndexes).toHaveLength(4);
+		expect(patchIndexes).toHaveLength(5);
 		expect(patchIndexes[0]).toBeGreaterThan(installIndex);
 		expect(patchIndexes[1]).toBeGreaterThan(patchIndexes[0]);
 		expect(patchIndexes[2]).toBeGreaterThan(patchIndexes[1]);
 		expect(patchIndexes[3]).toBeGreaterThan(patchIndexes[2]);
-		expect(verifyIndex).toBeGreaterThan(patchIndexes[3]);
-		for (const [position, name] of ["lane-switch", "no-soul", "maintenance-scope", "oauth-tool-admission"].entries()) {
+		expect(patchIndexes[4]).toBeGreaterThan(patchIndexes[3]);
+		expect(verifyIndex).toBeGreaterThan(patchIndexes[4]);
+		for (const [position, name] of [
+			"lane-switch",
+			"no-soul",
+			"maintenance-scope",
+			"oauth-tool-admission",
+			"await-hold",
+		].entries()) {
 			const patchIndex = patchIndexes[position];
 			expect(commands[patchIndex]).toEqual([
 				"patch",
@@ -134,6 +142,7 @@ test("installPinnedGjc applies the 0.24.1 patches after bun install and before v
 		expect(installedRoot).not.toContain(".gjc-no-soul.patch");
 		expect(installedRoot).not.toContain(".gjc-maintenance-scope.patch");
 		expect(installedRoot).not.toContain(".gjc-oauth-tool-admission.patch");
+		expect(installedRoot).not.toContain(".gjc-await-hold.patch");
 		// The policy module the patched host loads sits beside the session host it was
 		// installed for, and the receipt covers every patch and the module together.
 		const policyPath = join(
@@ -157,7 +166,7 @@ test("installPinnedGjc applies the 0.24.1 patches after bun install and before v
 		const receipt = await readFile(join(layout.gjcPrefix, "0.24.1", ".lane-switch-patch.sha256"), "utf8");
 		expect(receipt).toBe(await combinedDigest());
 		expect(describeGjcCopy(directory)).toBe(
-			`gjc/current in ${directory} names the normal folder gjc/0.24.1: official version 0.24.1 with our patches lane-switch, no-soul, maintenance-scope, oauth-tool-admission (set ${receipt.slice(0, 8)}).`,
+			`gjc/current in ${directory} names the normal folder gjc/0.24.1: official version 0.24.1 with our patches lane-switch, no-soul, maintenance-scope, oauth-tool-admission, await-hold (set ${receipt.slice(0, 8)}).`,
 		);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -315,6 +324,7 @@ test("the embedded 0.24.1 patches apply to pristine sources with GNU patch --fuz
 			"ai/src/types.ts",
 			"coding-agent/src/extensibility/extensions/types.ts",
 			"coding-agent/src/session/agent-session.ts",
+			"coding-agent/src/sdk/bus/index.ts",
 			"coding-agent/src/sdk/session.ts",
 			"coding-agent/src/prompts/system/system-prompt.md",
 		];
@@ -328,7 +338,7 @@ test("the embedded 0.24.1 patches apply to pristine sources with GNU patch --fuz
 			await mkdir(dirname(destination), { recursive: true });
 			await writeFile(destination, await readFile(join(source, relative)));
 		}
-		for (const name of ["lane-switch", "no-soul", "maintenance-scope", "oauth-tool-admission"]) {
+		for (const name of ["lane-switch", "no-soul", "maintenance-scope", "oauth-tool-admission", "await-hold"]) {
 			const patchPath = join(directory, `0.24.1-${name}.patch`);
 			await writeFile(
 				patchPath,
@@ -513,6 +523,7 @@ test("an existing pin with a stale receipt is not reused", async () => {
 		// The prefix is rebuilt from the current patch and policy bytes.
 		expect(commands.map((command) => command[0])).toEqual([
 			"bun",
+			"patch",
 			"patch",
 			"patch",
 			"patch",
@@ -946,6 +957,7 @@ test("the gateway's GJC pin carries the install patches, and installing the pin 
 	};
 	const pin = manifest.gjc.version;
 	expect((await readdir(join(import.meta.dir, "../src/patches/gajae-code"))).sort()).toEqual([
+		`${pin}-await-hold.patch`,
 		`${pin}-lane-switch.patch`,
 		`${pin}-maintenance-scope.patch`,
 		`${pin}-no-soul.patch`,

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { originKey } from "@gajae-gateway/protocol";
 import { GlobalGjcClient, waitForBroker } from "../src/orchestrator/broker";
 import { readLanePane, saveChildPane } from "../src/orchestrator/firstmate-pane";
+import { gjcSupportsConditionalTerminalAbort } from "../src/orchestrator/gjc-contract";
 import { LaneGovernor } from "../src/orchestrator/lane-governor";
 import { BrokerSessionPort } from "../src/orchestrator/session-port";
 import { TailRunner } from "../src/orchestrator/tail-runner";
@@ -231,6 +232,8 @@ async function liveLane(helper: Helper, compact?: Compact) {
 			gatewayHome: home,
 			brokerGeneration: () => broker.generation,
 			gjcVersion: () => broker.gjcVersion,
+			// As boot.ts wires it. Without it the port withholds the hold these tests are about.
+			conditionalAbortSupported: () => gjcSupportsConditionalTerminalAbort(broker.gjcVersion),
 			database: db,
 			cli: (args, cliOptions) => broker.cli(args, cliOptions),
 			authority,

@@ -39,7 +39,7 @@ while IFS= read -r relative; do
 	mkdir -p -- "$dest/$(dirname -- "$relative")"
 	cp -- "$source" "$dest/$relative"
 	count=$((count + 1))
-done < <(grep -h '^+++ b/' "${files[@]}" | sed 's|^+++ b/||' | sort -u)
+done < <(grep -h '^+++ b/' "${files[@]}" | sed 's|^+++ b/||; s|\t.*||' | sort -u)
 
 ((count > 0)) || {
 	echo "gjc-pristine: no patched files found in $patches for $version" >&2
