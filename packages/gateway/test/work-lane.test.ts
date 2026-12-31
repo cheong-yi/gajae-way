@@ -9930,6 +9930,23 @@ test("FirstMate check-driven corrections stop at the hard bound", async () => {
 	});
 	expect(f.job().attempts).toHaveLength(3);
 	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(2);
+	// The first two reports offer one correction each; the third offers none and names no ids to use.
+	const reports = redReports(f);
+	expect(reports).toHaveLength(3);
+	for (const [index, prior] of [original.opRef, first.opRef].entries()) {
+		expect(reports[index]).toContain("decide whether one correction is worth it");
+		expect(reports[index]).toContain(`priorOpRef=${prior}`);
+	}
+	expect(reports[2]).toContain("has used all its check-driven corrections");
+	expect(reports[2]).not.toMatch(/messageId|priorOpRef|worth it/);
+	expect(reports[2]).toEndWith(
+		`inspect: work inspect ${f.assignment.name} --task ${f.assignment.taskId} --op ${second.opRef}`,
+	);
+	const copies = f.db.core
+		.groupDb("work")
+		.prepare("SELECT body FROM inbound_messages WHERE origin_key = ? AND body LIKE '%checks=red%' ORDER BY rowid")
+		.all(originKey(f.assignment.thread)) as { body: string }[];
+	expect(copies.at(-1)?.body).not.toContain("worth it");
 });
 
 /** The failed-checks reports the pane received, oldest first. */

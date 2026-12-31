@@ -278,7 +278,7 @@ const AWAITING_CHECKS_RETRY_LIMIT = 2;
 const MONITOR_CORRECTION_LIMIT = 5;
 const FIRSTMATE_RED_LEAD_BYTES = 1_100;
 const FIRSTMATE_RED_LOG_BYTES = 900;
-const CORRECTION_LIMITS: Record<FirstmateCorrectionBudget, number> = {
+export const CORRECTION_LIMITS: Record<FirstmateCorrectionBudget, number> = {
 	checks: AWAITING_CHECKS_RETRY_LIMIT,
 	monitor: MONITOR_CORRECTION_LIMIT,
 };
@@ -8002,6 +8002,10 @@ export class WorkLaneManager {
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
 		const outcomeKind = redChecks ? "failed" : outcome.kind;
 		// Only the pane's inbox copy of a red report admits a correction, so only it names one.
+		// Once the bound is spent, no copy offers a correction that admission would refuse.
+		const boundSpent =
+			assignment !== undefined &&
+			this.#db.work.firstmate.corrections("checks", assignment.taskId) >= CORRECTION_LIMITS.checks;
 		const reportText = (correction: { reportId: string; priorOpRef: string | undefined } | undefined) => {
 			const header = assignment
 				? `[FirstMate ${name}] task=${assignment.taskId} op=${last?.opRef} state=${settled.state} checks=${outcomeKind}\n`
@@ -8015,7 +8019,7 @@ export class WorkLaneManager {
 						cycle,
 						redChecks,
 						facts,
-						correction,
+						boundSpent ? "bound_spent" : correction,
 						2048 - Buffer.byteLength(header + inspect, "utf8"),
 					)
 				: checksReportText(name, cycle, outcome, facts);
@@ -10524,7 +10528,7 @@ function firstmateRedChecksText(
 	cycle: AwaitingChecks,
 	red: Extract<ChecksOutcome, { kind: "red" }>,
 	facts: Awaited<ReturnType<typeof collectRepoFacts>>,
-	correction: { reportId: string; priorOpRef: string | undefined } | undefined,
+	correction: { reportId: string; priorOpRef: string | undefined } | "bound_spent" | undefined,
 	maxBytes: number,
 ): string {
 	const bytes = (text: string) => Buffer.byteLength(text, "utf8");
@@ -10532,10 +10536,14 @@ function firstmateRedChecksText(
 		facts?.remoteHeadSha ? ` remoteHead=${facts.remoteHeadSha}` : ""
 	}`;
 	// The pane's inbox copy authorizes one check-driven correction under this message id.
-	const send = correction
-		? ` To send it, use messageId=${correction.reportId} and priorOpRef=${correction.priorOpRef ?? "unknown"}.`
-		: "";
-	const next = `No automatic re-steer; decide whether one correction is worth it.${send}`;
+	const next =
+		correction === "bound_spent"
+			? "No automatic re-steer, and this task has used all its check-driven corrections. Only a new FirstMate wake can authorize another correction."
+			: `No automatic re-steer; decide whether one correction is worth it.${
+					correction
+						? ` To send it, use messageId=${correction.reportId} and priorOpRef=${correction.priorOpRef ?? "unknown"}.`
+						: ""
+				}`;
 	const lead = `[lane ${name}] checks=red. ${next} Failing: `;
 	const names = wholeNames(
 		red.failingChecks,

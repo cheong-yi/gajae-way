@@ -17,7 +17,7 @@ import { paneClosed, readChildPane, readLanePane } from "../src/orchestrator/fir
 import * as ghChecks from "../src/orchestrator/gh-checks";
 import type { SessionSendInput } from "../src/orchestrator/session-port";
 import { sessionPrincipalToken } from "../src/orchestrator/session-principal";
-import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { firstmateChildNotice, type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
 
@@ -278,13 +278,24 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		// A wake back into the chain that started this turn is refused, so a refusal is reported in the pane.
 		expect(preamble).toContain("A refused or held correction is a result. Report it here with its reason");
 		expect(preamble).toContain("Then run `gajaeway work start --firstmate-correction <file>`.");
-		expect(preamble).toContain("When the latest attempt has settled completed, write this JSON to a file");
+		expect(preamble).toContain(
+			"When the latest attempt has settled completed, write this JSON to a file",
+		);
 		expect(preamble).toContain(
 			`the gateway admits your correction only for a wake it recorded from ${originKey(assignment.thread)} into this thread`,
 		);
 		expect(preamble).toContain(
 			"A red-checks report here also admits one correction: use the messageId and priorOpRef that report names.",
 		);
+		// Once both check-driven corrections are used, the notice stops promising one.
+		const corrections = spyOn(db.work.firstmate, "corrections").mockReturnValue(2);
+		try {
+			const spent = firstmateChildNotice(db, child);
+			expect(spent).not.toContain("also admits one correction");
+			expect(spent).toContain("has used all its check-driven corrections");
+		} finally {
+			corrections.mockRestore();
+		}
 		expect(preamble).toContain("While an attempt is open, you may steer it with `gajaeway work steer pane");
 		// The correction identity admission compares against the assignment, ready to fill in.
 		expect(preamble).toContain(
