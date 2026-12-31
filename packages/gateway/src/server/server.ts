@@ -6430,6 +6430,7 @@ async function createInboundTurnLifecycle(
 	const heldPostsMetaKey = `held-posts:${input.turn.opRef}`;
 	const heldLocalMetaKey = `held-local:${input.turn.opRef}`;
 	const heldHandoffsMetaKey = `held-handoffs:${input.turn.opRef}`;
+	const heldWakesMetaKey = `held-wakes:${input.turn.opRef}`;
 	const readMetaList = (metaKey: string): string[] => {
 		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return [];
@@ -6521,6 +6522,30 @@ async function createInboundTurnLifecycle(
 		}
 	};
 	const heldHandoffs = readHeldHandoffs();
+	const readHeldWakes = (): WakeLine[] => {
+		const raw = options.database.core.metaGet(heldWakesMetaKey);
+		if (!raw) return [];
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return [];
+			return parsed.flatMap((entry) => {
+				const { target, summary } = (entry ?? {}) as { target?: unknown; summary?: unknown };
+				return typeof target === "string" && typeof summary === "string" ? [{ target, summary }] : [];
+			});
+		} catch {
+			return [];
+		}
+	};
+	/** Wake lines written mid-turn, sent once at the turn's end. */
+	const heldWakes = readHeldWakes();
+	const isHeldWake = (line: WakeLine) =>
+		heldWakes.some((held) => held.target === line.target && held.summary === line.summary);
+	const holdWakes = (lines: readonly WakeLine[]) => {
+		const added = lines.filter((line) => !isHeldWake(line));
+		if (added.length === 0) return;
+		heldWakes.push(...added);
+		options.database.core.metaSet(heldWakesMetaKey, JSON.stringify(heldWakes));
+	};
 	/** Records are durable until their carrying turn delivers them; filtering is pure. */
 	const withoutHeldHandoffs = (removed: readonly HandoffReply[]): HandoffReply[] =>
 		heldHandoffs.filter(
@@ -7016,14 +7041,23 @@ async function createInboundTurnLifecycle(
 		source: "interim" | "terminal" | "held",
 		priorTerminalPlanSealed = false,
 	): Promise<boolean | "held"> => {
-		// Cross-session directives never reach this conversation; only final replies
-		// register watches or enqueue wakes.
+		// Cross-session directives never reach this conversation. Only final replies
+		// register watches. A wake written mid-turn is held and sent at the turn's end,
+		// also when the final reply is silent or does not repeat it.
 		const wakeOutput = extractWakeLines(rawMessage);
 		const watchOutput = extractWatchLines(wakeOutput.text);
 		const delivered = await deliverTurnText(watchOutput.text, source, priorTerminalPlanSealed);
-		if (source !== "terminal" || !nonLoopback) return delivered;
+		if (!nonLoopback) return delivered;
+		if (source !== "terminal") {
+			holdWakes(wakeOutput.wakes);
+			return delivered;
+		}
 		for (const line of watchOutput.watches) watch(line);
-		for (const line of wakeOutput.wakes) wake(line);
+		for (const line of [...heldWakes, ...wakeOutput.wakes.filter((line) => !isHeldWake(line))]) wake(line);
+		if (heldWakes.length > 0) {
+			heldWakes.length = 0;
+			options.database.core.metaDelete(heldWakesMetaKey);
+		}
 		for (const [postKey, held] of heldPosts) {
 			if (terminalPosts.has(postKey)) continue;
 			// The pane closed while this turn held the post: like any refused target, the words stay here.
@@ -7308,6 +7342,7 @@ async function createInboundTurnLifecycle(
 				heldLocal.size === 0 &&
 				heldNativeMedia.size === 0 &&
 				heldHandoffs.length === 0 &&
+				heldWakes.length === 0 &&
 				isSilentOutput(text)
 			) {
 				commitFinishedTurn(replyText);

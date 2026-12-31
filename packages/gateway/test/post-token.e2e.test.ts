@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { OriginRef } from "@gajae-gateway/protocol";
+import { type OriginRef, originKey } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
+import { saveChildPane } from "../src/orchestrator/firstmate-pane";
 import { deterministicPostDeliveryId } from "../src/orchestrator/tail-runner";
 import { type GatewayServer, replyTargetConversation, resolvePostTarget, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -166,8 +167,8 @@ function messages(client: { frames: any[] }): any[] {
 	return client.frames.filter((frame: any) => frame.type === "event" && frame.event === "chat.message");
 }
 
-function rows(originKey: string) {
-	return database!.outbox.rows().filter((row) => row.origin_key === originKey);
+function rows(key: string) {
+	return database!.outbox.rows().filter((row) => row.origin_key === key);
 }
 
 async function eventually(predicate: () => boolean, message: string, attempts = 400): Promise<void> {
@@ -548,4 +549,126 @@ test("a unique held mid-work POST omitted by the recovered terminal is posted on
 	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["고유 재시작 보고"]);
 	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toContain("최종 답만");
 	expect(database!.core.metaGet(`held-posts:${send.opRef}`)).toBeUndefined();
+}, 20_000);
+
+/** The wakes this conversation's turns put into `target`. */
+const wakesIn = (target: string) =>
+	(
+		database!.core
+			.groupDb("inbox")
+			.prepare("SELECT body FROM inbound_messages WHERE origin_key = ? AND message_id LIKE 'wake:%' ORDER BY rowid")
+			.all(target) as { body: string }[]
+	).map((row) => row.body.split("[Wake summary from the source session]\n")[1]);
+
+test.each([
+	["[SILENT]", ["소유자 추가 요청"]],
+	["전달했습니다.\n[WAKE:lane:pane] 소유자 추가 요청", ["소유자 추가 요청"]],
+	["전달했습니다.\n[WAKE:lane:pane] 다른 내용", ["소유자 추가 요청", "다른 내용"]],
+])("a lane wake written mid-turn reaches the worker's thread once when the turn ends in %p", async (final, expected) => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const pane = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "pane-thread",
+		parentId: "report-room",
+		threadVisibility: "public",
+	} as const;
+	const git = (cwd: string, ...args: string[]) => {
+		const run = Bun.spawnSync(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.test", ...args]);
+		if (run.exitCode !== 0) throw new Error(run.stderr.toString());
+		return run.stdout.toString().trim();
+	};
+	const root = await realpath(directory);
+	const path = join(root, "assigned");
+	git(root, "init", "-q", "repo");
+	git(join(root, "repo"), "commit", "-q", "--allow-empty", "-m", "start");
+	git(join(root, "repo"), "worktree", "add", "-q", "-b", "firstmate/pane", path);
+	const here = { platform: "discord", kind: "thread", conversationId: "task-thread", parentId: "chan-1" } as const;
+	database!.transaction((tx) =>
+		database!.work.firstmate.recordAssignment(tx, {
+			taskId: "task",
+			name: "pane",
+			ownerId: "human-1",
+			messageId: "assignment",
+			thread: here,
+			mandate: { id: "mandate", text: "Do the task", commit: false, push: false },
+			worktree: {
+				path,
+				commonDir: git(path, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+				gitDir: git(path, "rev-parse", "--absolute-git-dir"),
+				branch: "firstmate/pane",
+			},
+		}),
+	);
+	saveChildPane(database!, {
+		parentOrigin: here,
+		childOrigin: pane,
+		taskId: "task",
+		laneName: "pane",
+		personaOriginKey: originKey(here),
+		createdByGateway: database!.instanceId,
+	});
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "w1",
+		verb: "chat.send",
+		params: {
+			origin: here,
+			text: "끝나면 작업자에게 전달해",
+			messageId: testIdToSnowflake("w1"),
+			engagement: { mentioned: true, group: true, authorId: "human-1" },
+		},
+	});
+	await eventually(() => port.sends.length > 0, "thread turn was not sent");
+	const send = port.sends.at(-1)!;
+	const line = "[WAKE:lane:pane] 소유자 추가 요청";
+	port.emitAssistant(send.sessionId, line, "wake-mid", send.opRef);
+	port.emitAssistant(send.sessionId, line, "wake-mid-again", send.opRef);
+	await eventually(() => database!.core.metaGet(`held-wakes:${send.opRef}`) !== undefined, "wake was not held");
+	// Nothing leaves before the turn ends.
+	expect(wakesIn(originKey(pane))).toEqual([]);
+	port.complete(send.opRef, final);
+	await eventually(() => database!.inbox.nonterminalTurns(originKey(here)).length === 0, "turn never settled");
+	expect(wakesIn(originKey(pane))).toEqual(expected);
+	expect(rows(originKey(here)).map((row) => JSON.parse(row.payload_json).text)).toEqual(
+		final === "[SILENT]" ? [] : ["전달했습니다."],
+	);
+	expect(database!.core.metaGet(`held-wakes:${send.opRef}`)).toBeUndefined();
+	client.close();
+});
+
+test("a mid-turn wake to a lane this persona does not own is refused at the turn's end", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "w2");
+	port.emitAssistant(send.sessionId, "[WAKE:lane:other] 몰래 전달", "wake-refused", send.opRef);
+	await eventually(() => database!.core.metaGet(`held-wakes:${send.opRef}`) !== undefined, "wake was not held");
+	port.complete(send.opRef, "[SILENT]");
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	const texts = rows(HERE).map((row) => JSON.parse(row.payload_json).text);
+	expect(texts).toHaveLength(1);
+	expect(texts[0]).toContain("lane:other");
+	expect(texts[0]).toContain("unknown_lane");
+	client.close();
+});
+
+test("a wake held before a gateway restart is sent once by the recovered silent ending", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "w3");
+	port.emitTool(send.sessionId);
+	port.emitAssistant(send.sessionId, `[WAKE:${REPORT}] 재시작 전 알림`, "wake-restart", send.opRef);
+	await eventually(() => database!.core.metaGet(`held-wakes:${send.opRef}`) !== undefined, "wake was not held");
+	await server!.stop();
+	server = undefined;
+	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", "[SILENT]");
+	port.bind = bind;
+	port.resume = resume;
+	await startGateway(port);
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "recovered turn never completed", 2_000);
+	expect(wakesIn(REPORT)).toEqual(["재시작 전 알림"]);
 }, 20_000);
