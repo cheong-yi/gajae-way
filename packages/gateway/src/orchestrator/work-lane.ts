@@ -3283,8 +3283,9 @@ export class WorkLaneManager {
 	}
 	/**
 	 * Whether the attempt a correction answers stopped without completing and its execution end is
-	 * proven. A failed attempt settled only after that proof, which its record keeps. A no-progress
-	 * stop settles while the run is still aborting, so its end is read from the broker now.
+	 * proven. Some failed attempts keep that proof in their record. A no-progress stop settles while
+	 * the run is still aborting, and a refused provider ends the turn without a receipt, so for those
+	 * two the end is read from the broker and the host now.
 	 */
 	async #stoppedPredecessorEnded(name: string, priorOpRef: string): Promise<boolean> {
 		const job = this.#job(name);
@@ -3293,9 +3294,10 @@ export class WorkLaneManager {
 		if (!job || !attempt || !runtime || runtime.settledAt === null || !workAttemptStopCorrectable(attempt, runtime))
 			return false;
 		if (await this.#provenExecutionEnd(job, attempt)) return true;
-		// gjc aborts a no-progress run before a final message, so its terminal carries no receipt. The
-		// end is proven when the broker names this turn terminal and the host runs no turn and no job.
-		if (runtime.terminal?.reasonCode !== "no_progress") return false;
+		// Neither terminal carries a receipt: gjc aborts a no-progress run before a final message, and a
+		// provider error replaces that message. The end is proven when the broker names this turn
+		// terminal and the host runs no turn and no job.
+		if (runtime.terminal?.reasonCode !== "no_progress" && !(await this.#endedOnProviderError(runtime))) return false;
 		const host = { sessionId: attempt.sessionId, repo: job.lane.worktreePath };
 		try {
 			const { operationRef, status } = await this.#port.status({ ...host, opRef: priorOpRef });

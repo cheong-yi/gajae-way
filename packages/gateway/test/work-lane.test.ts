@@ -6461,10 +6461,26 @@ for (const [name, early] of [
 		});
 		expect(f.job()).toMatchObject({ state: "awaiting_operator" });
 		expect(f.db.core.groupDb("work").prepare("SELECT * FROM firstmate_approvals").all()).toEqual([]);
-		await expect(f.manager.startFirstmateCorrection(correctionInput(f, start.opRef))).rejects.toMatchObject({
-			detail: { reason: "correction_predecessor_not_settled" },
-		});
-		expect(f.port.sends).toHaveLength(1);
+		if (early) {
+			Object.assign(f.port, { turnRunning: async () => true });
+			await expect(f.manager.startFirstmateCorrection(correctionInput(f, start.opRef))).rejects.toMatchObject({
+				detail: { reason: "correction_predecessor_not_settled" },
+			});
+			Object.assign(f.port, { turnRunning: async () => false });
+		}
+		const correction = f.manager.startFirstmateCorrection(correctionInput(f, start.opRef));
+		// The end is proven only by a recorded provider error on a host known to run no helper.
+		if (
+			name === "without a recorded provider error" ||
+			name.endsWith("helper is live") ||
+			name.endsWith("helpers are unknown")
+		) {
+			await expect(correction).rejects.toMatchObject({ detail: { reason: "correction_predecessor_not_settled" } });
+			expect(f.port.sends).toHaveLength(1);
+			return;
+		}
+		expect(await correction).toMatchObject({ started: true, sessionId: start.sessionId });
+		expect(f.port.sends).toHaveLength(2);
 	});
 
 test("FirstMate attempt with an uncertain receipt accepts a receipt that arrives while the provider error is looked up", async () => {
