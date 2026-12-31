@@ -118,6 +118,7 @@ import {
 	workAttemptDeliveryId,
 	workAttemptEndState,
 	workAttemptReportId,
+	workAttemptStopCorrectable,
 } from "../store/groups/work";
 import type { WriteTx } from "../store/tx";
 import { type BrokerWaitOptions, GjcCliUnavailableError, isBrokerUnavailable, waitForBroker } from "./broker";
@@ -3123,7 +3124,7 @@ export class WorkLaneManager {
 			this.#firstmateCaller(caller),
 			() => owner.correction(assignment.taskId, cause, input.text) !== undefined,
 		);
-		const evidence: FirstmatePrepare = { assignment, cause, text: input.text };
+		const requested: FirstmatePrepare = { assignment, cause, text: input.text };
 		this.#assertFollowUpOpen(assignment.name);
 		const sessionKey = workSessionKey(assignment.name);
 		const held = new Set(this.#heldSessionKeys.getStore());
@@ -3183,6 +3184,13 @@ export class WorkLaneManager {
 						}
 						this.#assertFollowUpOpen(assignment.name);
 						this.#options.lanes.assertAdmission(assignment.name);
+						const evidence: FirstmatePrepare = {
+							...requested,
+							...((await this.#stoppedPredecessorEnded(assignment.name, cause.priorOpRef))
+								? { provenEndOpRef: cause.priorOpRef }
+								: {}),
+						};
+						this.#live();
 						this.#assertCorrectionPredecessor(evidence);
 						const checkDriven = this.#isChecksCorrection(assignment, cause);
 						this.#assertCorrectionBound(assignment, "checks", checkDriven);
@@ -3274,6 +3282,38 @@ export class WorkLaneManager {
 		owner.chargeCorrection(budget, taskId, opRef);
 	}
 	/**
+	 * Whether the attempt a correction answers stopped without completing and its execution end is
+	 * proven. A failed attempt settled only after that proof, which its record keeps. A no-progress
+	 * stop settles while the run is still aborting, so its end is read from the broker now.
+	 */
+	async #stoppedPredecessorEnded(name: string, priorOpRef: string): Promise<boolean> {
+		const job = this.#job(name);
+		const attempt = job?.attempts.find((item) => item.opRef === priorOpRef);
+		const runtime = this.#db.work.workAttemptGet(priorOpRef);
+		if (!job || !attempt || !runtime || runtime.settledAt === null || !workAttemptStopCorrectable(attempt, runtime))
+			return false;
+		if (await this.#provenExecutionEnd(job, attempt)) return true;
+		// gjc aborts a no-progress run before a final message, so its terminal carries no receipt. The
+		// end is proven when the broker names this turn terminal and the host runs no turn and no job.
+		if (runtime.terminal?.reasonCode !== "no_progress") return false;
+		const host = { sessionId: attempt.sessionId, repo: job.lane.worktreePath };
+		try {
+			const { operationRef, status } = await this.#port.status({ ...host, opRef: priorOpRef });
+			if (
+				operationRef !== priorOpRef ||
+				status.clientRef !== priorOpRef ||
+				(status.status !== "failed" && status.status !== "terminal_ok") ||
+				status.terminalAt === undefined ||
+				(await this.#port.turnRunning?.(host)) !== false
+			)
+				return false;
+			return (await this.#port.runningJobs?.(host))?.length === 0;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return false;
+		}
+	}
+	/**
 	 * Every correction admission fact that does not need the broker, checked before any bind.
 	 * Returns the bound prior session the correction continues, or undefined when a close or
 	 * retirement cleared the binding (empty session, later epoch) and a fresh session may bind.
@@ -3301,22 +3341,28 @@ export class WorkLaneManager {
 		const tail = anchor < 0 ? undefined : job!.attempts[anchor];
 		const prior = this.#db.work.firstmate.attempt(cause.priorOpRef);
 		const runtime = this.#db.work.workAttemptGet(cause.priorOpRef);
+		const stopped =
+			tail !== undefined &&
+			runtime !== undefined &&
+			evidence.provenEndOpRef === cause.priorOpRef &&
+			workAttemptStopCorrectable(tail, runtime);
 		firstmateAssert(
 			job &&
 				(job.state === "done" ||
 					job.state === "attempt_ended" ||
+					(job.state === "awaiting_operator" && stopped) ||
 					((job.state === "awaiting_operator" || job.state === "stalled") && refused.length > 0)) &&
 				job.awaitingChecks === undefined &&
 				job.attempts.every((attempt) => attempt.endedAt !== undefined) &&
 				tail?.opRef === cause.priorOpRef &&
-				tail.endState === "completed" &&
+				(tail.endState === "completed" || stopped) &&
 				prior?.taskId === assignment.taskId &&
 				prior.jobId === job.jobId &&
 				prior.ordinal === anchor &&
 				runtime &&
 				runtime.jobId === job.jobId &&
 				hasAcceptanceEvidence(runtime) &&
-				runtime.terminal?.reasonCode === "end_turn" &&
+				(runtime.terminal?.reasonCode === "end_turn" || stopped) &&
 				runtime.settledAt !== null &&
 				runtime.settledAt === tail.endedAt &&
 				runtime.startedAt === tail.startedAt &&
@@ -4029,12 +4075,14 @@ export class WorkLaneManager {
 			}
 		}
 		if (job && (job.state === "awaiting_operator" || job.state === "stalled")) {
-			// A correction held only by sends the session refused has nothing to reconcile: the
-			// predecessor it continues is settled, so the retry needs no operator resume.
+			// A correction held only by sends the session refused, or by a stopped attempt whose end
+			// is proven, has nothing to reconcile: the predecessor it continues is settled, so it
+			// needs no operator resume. The predecessor check above has already passed.
 			const refused =
 				correction !== undefined &&
 				job.state === "awaiting_operator" &&
-				this.#db.work.firstmate.refusedTail(job.attempts).length > 0;
+				(correction.provenEndOpRef === correction.cause.priorOpRef ||
+					this.#db.work.firstmate.refusedTail(job.attempts).length > 0);
 			// A queue entry retries its own failed-bind hold; it never acknowledges an unrelated operator hold.
 			const queueRetry =
 				job.state === "awaiting_operator" &&
@@ -4903,8 +4951,7 @@ export class WorkLaneManager {
 		});
 		return result;
 	}
-	async #provenExecutionEnd(job: LaneJobRecord): Promise<boolean> {
-		const attempt = job.attempts.at(-1);
+	async #provenExecutionEnd(job: LaneJobRecord, attempt = job.attempts.at(-1)): Promise<boolean> {
 		if (!attempt) return false;
 		const runtime = this.#db.work.workAttemptGet(attempt.opRef);
 		// A correlated broker terminal receipt persisted with the attempt is proof.

@@ -9997,6 +9997,72 @@ test("an owner wake's correction of a red attempt spends no check-driven slot, w
 	expect(f.owner.corrections("checks", taskId)).toBe(2);
 });
 
+for (const reason of ["no_progress", "sdk_failed"] as const)
+	test(`a FirstMate correction continues an attempt that ended ${reason}`, async () => {
+		const f = await firstmateFixture();
+		const original = await startWorker(f);
+		if (!original.started) throw new Error("unexpected hold");
+		const input = correctionInput(f, original.opRef);
+		if (reason === "no_progress") {
+			f.port.emitLaneNotice(original.sessionId, "no_progress bash repeated 8 times");
+			await until(() => f.db.work.workAttemptGet(original.opRef)?.settledAt != null);
+			await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
+			// The stop is settled, but the broker still runs the turn: its end is not proven.
+			await expect(f.manager.startFirstmateCorrection(input)).rejects.toMatchObject({
+				detail: { reason: "correction_predecessor_not_settled" },
+			});
+			expect(f.job().attempts).toHaveLength(1);
+		}
+		if (reason === "sdk_failed") {
+			// The broker reports a receipt with the failure, which ends the output reads at once.
+			const status = f.port.status.bind(f.port);
+			f.port.status = async (query) => {
+				const report = await status(query);
+				return report.status.status === "failed"
+					? { ...report, status: { ...report.status, receiptState: "present" } }
+					: report;
+			};
+			f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "invalid_evidence" });
+		}
+		f.port.fail(original.opRef, "stopped");
+		await until(() => f.db.work.workAttemptGet(original.opRef)?.settledAt != null);
+		await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
+		const stopped = f.db.work.workAttemptGet(original.opRef)!;
+		expect(stopped.terminal?.reasonCode).toBe(reason);
+		expect(f.job().state).toBe(reason === "sdk_failed" ? "awaiting_operator" : "attempt_ended");
+		// A refused send keeps the stopped attempt as the predecessor.
+		await refuseCorrectionBusy(f, { ...input, messageId: "refused-first" });
+		const correction = await f.manager.startFirstmateCorrection(input);
+		if (!correction.started) throw new Error("unexpected correction hold");
+		expect(correction.sessionId).toBe(original.sessionId);
+		expect(f.owner.attempt(correction.opRef)).toMatchObject({
+			ordinal: 2,
+			cause: { kind: "correction", priorOpRef: original.opRef },
+		});
+		expect(f.db.work.workAttemptGet(original.opRef)).toEqual(stopped);
+		expect(await f.manager.startFirstmateCorrection(input)).toMatchObject({ started: true, opRef: correction.opRef });
+		f.port.complete(correction.opRef, "done");
+		await until(() => f.job().state === "attempt_ended");
+	});
+
+test("a FirstMate correction still refuses an attempt that ended terminal_uncertain", async () => {
+	const f = await firstmateFixture({ heldWaitLimitMs: 30, pollMs: 5 });
+	f.port.abortTurn = async (input) => {
+		f.port.fail(input.opRef, "cancelled", { code: "cancelled" });
+		return { aborted: true, ownedWork: "uncertain" };
+	};
+	const original = await startWorker(f);
+	if (!original.started) throw new Error("unexpected hold");
+	f.port.emitNotice(original.sessionId, "awaited-jobs-wait", original.opRef);
+	await until(() => f.db.work.workAttemptGet(original.opRef)?.settledAt != null);
+	expect(f.job().attempts[0]?.endState).toBe("terminal_uncertain");
+	await withoutFirstmateEffects(f, async () => {
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, original.opRef))).rejects.toMatchObject({
+			detail: { reason: "correction_predecessor_not_settled" },
+		});
+	});
+});
+
 /** The failed-checks reports the pane received, oldest first. */
 function redReports(f: Awaited<ReturnType<typeof firstmateFixture>>): string[] {
 	const rows = f.db.core

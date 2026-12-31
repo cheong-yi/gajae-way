@@ -279,7 +279,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 		expect(preamble).toContain("A refused or held correction is a result. Report it here with its reason");
 		expect(preamble).toContain("Then run `gajaeway work start --firstmate-correction <file>`.");
 		expect(preamble).toContain(
-			"When the latest attempt has settled completed, write this JSON to a file",
+			"When the latest attempt has settled completed, or stopped as no_progress or sdk_failed, write this JSON to a file",
 		);
 		expect(preamble).toContain(
 			`the gateway admits your correction only for a wake it recorded from ${originKey(assignment.thread)} into this thread`,
@@ -306,7 +306,7 @@ test("pane wire records gateway creation, kicks off the child persona once, and 
 				messageId: "<wake source message id>",
 				thread: assignment.thread,
 				mandateId: assignment.mandate.id,
-				priorOpRef: "<latest completed opRef>",
+				priorOpRef: "<latest settled opRef>",
 				text: "<correction>",
 			}),
 		);

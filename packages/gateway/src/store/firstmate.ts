@@ -36,6 +36,8 @@ export interface FirstmatePrepare {
 	readonly assignment: FirstmateAssignment;
 	readonly cause: FirstmateCause;
 	readonly text: string;
+	/** The stopped predecessor whose execution end this admission proved; never persisted. */
+	readonly provenEndOpRef?: string;
 }
 
 export interface FirstmateAttempt extends FirstmateResultIdentity {

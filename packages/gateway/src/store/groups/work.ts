@@ -865,13 +865,17 @@ export class FirstmateStore {
 			const native = nativeJson === undefined ? undefined : parseLaneJobRecord(nativeJson);
 			const refused = refusedTail.length;
 			const priorRuntime = this.#work.workAttemptGet(cause.priorOpRef);
+			const stopped =
+				priorRuntime !== undefined &&
+				evidence.provenEndOpRef === cause.priorOpRef &&
+				workAttemptStopCorrectable(prior, priorRuntime);
 			firstmateAssert(
 				(native?.state === "done" ||
 					native?.state === "attempt_ended" ||
-					(native?.state === "awaiting_operator" && refused > 0)) &&
+					(native?.state === "awaiting_operator" && (refused > 0 || stopped))) &&
 					native.awaitingChecks === undefined &&
 					native.attempts.every((attempt) => attempt.endedAt !== undefined) &&
-					prior.endState === "completed" &&
+					(prior.endState === "completed" || stopped) &&
 					JSON.stringify(native.attempts) === JSON.stringify(record.attempts.slice(0, -1)) &&
 					record.state === "running" &&
 					record.awaitingChecks === undefined,
@@ -910,7 +914,7 @@ export class FirstmateStore {
 					previous.preparedAt === prior.startedAt &&
 					priorRuntime.settledAt === prior.endedAt &&
 					workAccepted(priorRuntime) &&
-					priorRuntime.terminal?.reasonCode === "end_turn" &&
+					(priorRuntime.terminal?.reasonCode === "end_turn" || stopped) &&
 					(continuedAfterClose || (runtime.sessionId === previous.sessionId && runtime.epoch === previous.epoch)),
 				"correction_predecessor_mismatch",
 			);
@@ -963,6 +967,23 @@ export function workAttemptEndState(
 				: ["sdk_failed", "send_rejected", "provider_transport"].includes(reason)
 					? "failed"
 					: "attempt_ended";
+}
+
+/**
+ * An accepted attempt that stopped for a known reason, so a correction may continue it once its
+ * execution end is proven. The job and the runtime must name the same reason: a held-wait or
+ * receipt fence can settle the job under another one.
+ */
+export function workAttemptStopCorrectable(
+	attempt: { readonly endState?: string; readonly errorCode?: string },
+	runtime: Pick<WorkAttemptRuntime, "terminal">,
+): boolean {
+	const reason = runtime.terminal?.reasonCode;
+	return (
+		(reason === "no_progress" || reason === "sdk_failed") &&
+		attempt.errorCode === reason &&
+		attempt.endState === workAttemptEndState(reason)
+	);
 }
 
 export interface WorkReportRoot {
