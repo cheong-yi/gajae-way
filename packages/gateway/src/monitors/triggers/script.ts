@@ -8,10 +8,19 @@ const FINISHED_EXIT_CODE = 79;
 /** A successful run exits with this code when it may be printing a line again: the gateway keeps each line once. */
 const REPEATED_EXIT_CODE = 78;
 
+/** How a run ended. `exit` names a successful run that ended with one of the two codes above. */
+export interface ScriptRunDetail {
+	readonly exitCode: number | null;
+	readonly expired: boolean;
+	readonly truncated: boolean;
+	readonly exit?: "finished" | "repeated";
+}
+
 /**
  * Runs a script on an interval. `fire` gets the output of a successful run (`complete`), or one line that
- * says how a run failed, never that run's output. A quiet success fires nothing. A failure fires again only
- * after a success or when the reason changes, so a broken script is visible without an event on every tick.
+ * says how a run failed, never that run's output. A quiet success fires nothing unless `fireBlank` is set.
+ * A failure fires again only after a success or when the reason changes, so a broken script is visible without
+ * an event on every tick.
  * A finished run fires even when quiet, on every tick until its monitor is stopped. `fire` returns false when
  * the line was not stored.
  * The returned stop waits for a running script. It delivers that run's result unless told to discard it.
@@ -20,8 +29,9 @@ export async function startScript(
 	command: readonly string[],
 	intervalMs: number,
 	scriptRoot: string,
-	fire: (output: string, complete: boolean, exit?: "finished" | "repeated") => unknown,
+	fire: (output: string, complete: boolean, detail: ScriptRunDetail) => unknown,
 	timeoutMs = 30_000,
+	fireBlank = false,
 ): Promise<(discard?: boolean) => Promise<void>> {
 	if (!command.length) throw new Error("script command is required");
 	const root = await realpath(scriptRoot);
@@ -37,7 +47,7 @@ export async function startScript(
 	let child: Bun.Subprocess<"ignore", "pipe", "ignore"> | undefined;
 	let current = Promise.resolve();
 	let lastFailure: string | undefined;
-	const poll = async (): Promise<{ output: string; exit?: "finished" | "repeated" } | { failure: string }> => {
+	const poll = async (): Promise<({ output: string } | { failure: string }) & { detail: ScriptRunDetail }> => {
 		const spawned = Bun.spawn({
 			cmd,
 			stdout: "pipe",
@@ -56,13 +66,23 @@ export async function startScript(
 				Promise.all([readBoundedStdout(spawned.stdout, OUTPUT_LIMIT), spawned.exited]),
 				expired.promise,
 			]);
-			if (!result) return { failure: `no result after ${timeoutMs / 1000} seconds` };
+			if (!result)
+				return {
+					failure: `no result after ${timeoutMs / 1000} seconds`,
+					detail: { exitCode: null, expired: true, truncated: false },
+				};
 			const [captured, code] = result;
 			const exit = code === FINISHED_EXIT_CODE ? "finished" : code === REPEATED_EXIT_CODE ? "repeated" : undefined;
-			if (code !== 0 && !exit) return { failure: `exit code ${code}` };
+			const detail: ScriptRunDetail = {
+				exitCode: code,
+				expired: false,
+				truncated: captured.truncated,
+				...(exit ? { exit } : {}),
+			};
+			if (code !== 0 && !exit) return { failure: `exit code ${code}`, detail };
 			return captured.truncated
-				? { failure: `output of more than ${OUTPUT_LIMIT} characters` }
-				: { output: captured.text, exit };
+				? { failure: `output of more than ${OUTPUT_LIMIT} characters`, detail }
+				: { output: captured.text, detail };
 		} finally {
 			clearTimeout(timer);
 		}
@@ -70,15 +90,20 @@ export async function startScript(
 	const run = async () => {
 		running = true;
 		try {
-			const result = await poll().catch((error: unknown) => ({ failure: `could not run (${String(error)})` }));
+			const result = await poll().catch((error: unknown) => ({
+				failure: `could not run (${String(error)})`,
+				detail: { exitCode: null, expired: false, truncated: false },
+			}));
 			if (discarded) return;
 			if ("output" in result) {
 				lastFailure = undefined;
-				if (result.exit === "finished" || result.output.trim()) fire(result.output, true, result.exit);
+				if (fireBlank || result.detail.exit === "finished" || result.output.trim())
+					fire(result.output, true, result.detail);
 			} else if (result.failure !== lastFailure) {
 				const stored = fire(
 					`The monitor script failed: ${result.failure}. Its output was dropped. This failure is not repeated until a run succeeds.`,
 					false,
+					result.detail,
 				);
 				// Known only once stored: a throw above or a skipped event leaves it news for the next run.
 				if (stored !== false) lastFailure = result.failure;

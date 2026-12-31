@@ -93,6 +93,12 @@ import {
 	type SessionRollReason,
 	unavailableCompactionPort,
 } from "./compaction";
+import {
+	type PreAuthorEventProof,
+	readPreAuthorState,
+	recordPreAuthorDispatchProvenance,
+	savePreAuthorEventProof,
+} from "./pre-author-check";
 import { readMonitorProcedure } from "./procedure";
 import { MONITOR_PENDING_SESSION_RESET_PREFIX, type MonitorRegistry, monitorPendingSessionResetKey } from "./registry";
 import { cronMatches, nextCronFire } from "./triggers/cron";
@@ -937,6 +943,17 @@ export class MonitorPropagator {
 		);
 	}
 
+	/** Submits a pre-author result and returns whether the gateway now holds it, that is, an event that was not skipped. */
+	submitPreAuthor(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		preAuthorProof?: PreAuthorEventProof,
+	): boolean {
+		const eventId = this.#submit(monitorId, eventType, payload, undefined, false, preAuthorProof);
+		return this.#database.monitors.eventGet(eventId)?.stage !== "skipped";
+	}
+
 	/**
 	 * Submits a line of a script and returns whether the gateway now holds it, that is, an event that was not
 	 * skipped. A `once` line is known by its text and stored once. A `last` line disables its monitor in the
@@ -986,6 +1003,7 @@ export class MonitorPropagator {
 			  }
 			| undefined,
 		last = false,
+		preAuthorProof?: PreAuthorEventProof,
 	): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
@@ -1012,6 +1030,20 @@ export class MonitorPropagator {
 							? this.#database.monitors.scriptAdmit(tx, idempotency.key, row)
 							: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
 				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			if (admitted.created && !admitted.skippedBy && preAuthorProof) {
+				const state = readPreAuthorState(this.#database.core, monitorId);
+				const binding = this.#database.monitors.preAuthorMonitorBinding(monitorId);
+				if (
+					preAuthorProof.monitorId === monitorId &&
+					preAuthorProof.eventType === eventType &&
+					binding !== undefined &&
+					binding.eventType === eventType &&
+					preAuthorProof.epoch === state.epoch &&
+					preAuthorProof.configFingerprint === binding.configFingerprint
+				) {
+					savePreAuthorEventProof(this.#database.core, admitted.eventId, preAuthorProof);
+				}
+			}
 			idempotency?.recordContext?.(tx);
 			if (last && !admitted.skippedBy) this.#database.monitors.disable(tx, monitorId);
 			return admitted;
@@ -2972,6 +3004,7 @@ export class MonitorPropagator {
 						: undefined;
 					const sampledLanguage = languageTarget ? this.#localization.resolveLocale(languageSample) : undefined;
 					const languageInstruction = sampledLanguage ? conversationLanguageInstruction(sampledLanguage) : undefined;
+					const dispatchConfigFingerprint = this.#database.monitors.preAuthorConfigFingerprint(monitor.monitorId);
 					const prompt = buildMonitorAuthoringPrompt({
 						guidance,
 						languageInstruction,
@@ -3183,6 +3216,14 @@ export class MonitorPropagator {
 								(prior && prior.sessionId === sessionId && prior.opRef !== opRef)
 							) {
 								this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw);
+							}
+							if (reusedOpRef === undefined && !resumeTurn) {
+								recordPreAuthorDispatchProvenance(
+									this.#database.core,
+									monitor.monitorId,
+									row.event_id,
+									dispatchConfigFingerprint,
+								);
 							}
 							this.#database.core.metaSet(authoringTurnKey(row.event_id), pendingTurn);
 						}
@@ -3443,6 +3484,7 @@ export class MonitorPropagator {
 									entry.deliver as boolean,
 									Date.now(),
 									fact,
+									reusedOpRef === undefined && !resumeTurn ? dispatchConfigFingerprint : undefined,
 								);
 								if (!authored) return false;
 								if (!this.#database.memory.get(intentId))

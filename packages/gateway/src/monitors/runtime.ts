@@ -107,6 +107,7 @@ export class MonitorRuntime {
 	#webhookRecords: readonly WebhookMonitor[] = [];
 	readonly #clock?: () => Date;
 	readonly #catchUp?: CronCatchUpPolicy;
+	readonly #scriptTimeoutMs?: number;
 	#restartTail: Promise<void> = Promise.resolve();
 	#queuedRestart: Promise<void> | null = null;
 	#activeAbort: AbortController | null = null;
@@ -115,13 +116,14 @@ export class MonitorRuntime {
 		config: GatewayConfig,
 		registry: MonitorRegistry,
 		propagator: MonitorPropagator,
-		options: { now?: () => Date; catchUp?: CronCatchUpPolicy } = {},
+		options: { now?: () => Date; catchUp?: CronCatchUpPolicy; scriptTimeoutMs?: number } = {},
 	) {
 		this.#config = config;
 		this.#registry = registry;
 		this.#propagator = propagator;
 		this.#clock = options.now;
 		this.#catchUp = options.catchUp;
+		this.#scriptTimeoutMs = options.scriptTimeoutMs;
 	}
 	/**
 	 * Bring the running triggers in line with the current registry: start the new monitors, restart the
@@ -148,6 +150,7 @@ export class MonitorRuntime {
 		return this.start();
 	}
 	async #restart(): Promise<void> {
+		this.#registry.reconcilePreAuthorStates();
 		const controller = new AbortController();
 		this.#activeAbort = controller;
 		const { signal } = controller;
@@ -362,25 +365,51 @@ export class MonitorRuntime {
 		}
 		if (monitor.trigger.kind === "script") {
 			if (!this.#config.scriptRoot) throw new MonitorRuntimeError("scriptRoot must be configured");
-			const { command } = monitor.trigger;
+			const scriptTrigger = monitor.trigger;
 			const stop = await startScript(
-				command,
-				monitor.trigger.intervalMs,
+				scriptTrigger.command,
+				scriptTrigger.intervalMs,
 				this.#config.scriptRoot,
-				(stdout, complete, exit) => {
+				(stdout, complete, detail) => {
 					// A poll can finish after its monitor was removed or disabled.
 					const current = this.#registry.get(monitor.monitorId);
 					if (!current?.enabled) return;
-					// A continuous-coverage monitor does not end itself: 78 and 79 are failures like any other code.
+					const { exit } = detail;
+					// Continuous-coverage and pre-author monitors do not end themselves: 78 and 79 are failures like any other code.
 					if (monitor.continuousCoverage) {
 						if (complete && !exit) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
 						return;
+					}
+					if (scriptTrigger.preAuthorCheck === "json-v1") {
+						if (
+							current.continuousCoverage ||
+							current.eventTypes[0] !== eventType ||
+							current.trigger.kind !== "script" ||
+							JSON.stringify(current.trigger) !== JSON.stringify(scriptTrigger)
+						)
+							return;
+						const nowIso = (this.#clock?.() ?? new Date()).toISOString();
+						const evaluation = this.#registry.evaluateScriptPreAuthor(
+							monitor.monitorId,
+							stdout,
+							complete && !exit,
+							detail,
+							nowIso,
+							eventType,
+						);
+						if (evaluation.kind === "unchanged") return;
+						return this.#propagator.submitPreAuthor(
+							monitor.monitorId,
+							eventType,
+							evaluation.payload,
+							evaluation.outcome === "changed" ? evaluation.proof : undefined,
+						);
 					}
 					// A monitor whose command changed during the poll watches something else now.
 					const last =
 						exit === "finished" &&
 						current.trigger.kind === "script" &&
-						JSON.stringify(current.trigger.command) === JSON.stringify(command);
+						JSON.stringify(current.trigger.command) === JSON.stringify(scriptTrigger.command);
 					const line = stdout.trim() !== "";
 					const how = { once: exit === "repeated", last };
 					if (line && !this.#propagator.submitLine(monitor.monitorId, eventType, stdout, how)) return false;
@@ -389,6 +418,9 @@ export class MonitorRuntime {
 					if (!line) this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
 					void this.refresh();
 				},
+				this.#scriptTimeoutMs,
+				// Blank output is no valid observation, so the pre-author check has to see it.
+				scriptTrigger.preAuthorCheck !== undefined,
 			);
 			await this.#registerStop(monitor, stop, signal);
 		}
