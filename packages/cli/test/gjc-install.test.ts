@@ -528,6 +528,7 @@ test("an existing pin with a stale receipt is not reused", async () => {
 			"patch",
 			"patch",
 			"patch",
+			"patch",
 			expect.stringMatching(/gjc$/),
 		]);
 		expect(await readlink(layout.gjcCurrent)).toMatch(/^0\.24\.3\+[0-9a-f]{8}$/);
