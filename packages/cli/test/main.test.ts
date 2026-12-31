@@ -26,6 +26,7 @@ import {
 } from "../src/main";
 import { restartReceiptPath } from "../src/restart-stack";
 import { installServices, resolvePath, serviceSpecs } from "../src/services";
+import { UP_USAGE } from "../src/up";
 
 async function runOpsCli(
 	command: "slo" | "cycle",
@@ -1835,6 +1836,15 @@ describe("usage guard", () => {
 		for (const command of ["bogus", "--help", "-h", "status-ish", ""]) expect(usageFor(command)).toBe(CLI_USAGE);
 	});
 
+	test("global usage lists the exact accepted up flags", () => {
+		const upStart = CLI_USAGE.indexOf("|up ");
+		const downStart = CLI_USAGE.indexOf("|down");
+		expect(upStart).toBeGreaterThanOrEqual(0);
+		expect(downStart).toBeGreaterThan(upStart);
+		const upSegment = CLI_USAGE.slice(upStart + 1, downStart);
+		expect(`usage: gajaeway ${upSegment}`).toBe(UP_USAGE);
+	});
+
 	test("every dispatchable command passes the guard", () => {
 		for (const command of COMMANDS) expect(usageFor(command)).toBeUndefined();
 	});
@@ -3169,6 +3179,41 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("work dispose accepts --accept-unproven-exit for local operator disposition", async () => {
+		const output = await run(
+			[
+				"dispose",
+				"fix",
+				"--op-ref",
+				"op-exact",
+				"--reason",
+				"session gone",
+				"--evidence",
+				"review:1022",
+				"--key",
+				"decision-1",
+				"--dry-run",
+				"--accept-unproven-exit",
+			],
+			{ eligible: true, dryRun: true },
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.dispose",
+				params: {
+					name: "fix",
+					opRef: "op-exact",
+					reason: "session gone",
+					evidence: "review:1022",
+					key: "decision-1",
+					dryRun: true,
+					acceptUnprovenExit: true,
+				},
+			},
+		]);
+		expect(output.closed).toBe(true);
+	});
+
 	test("work dispose missing reason never connects", async () => {
 		const output = await run(
 			["dispose", "fix", "--op-ref", "op-exact", "--evidence", "review", "--key", "decision-1"],
@@ -3819,6 +3864,60 @@ describe("memory async operations (#473)", () => {
 			console.log = originalLog;
 			listener.stop(true);
 			await rm(home, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("spawn dispatch", () => {
+	test("main dispatches spawn with isolated home, writes persona files, and reports valid monitor specs", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-cli-spawn-repo-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-cli-spawn-home-"));
+		const userHome = await mkdtemp(join(tmpdir(), "gajaeway-cli-spawn-user-"));
+		const previousHome = process.env.GAJAEWAY_HOME;
+		const previousUserHome = process.env.HOME;
+		try {
+			process.env.GAJAEWAY_HOME = home;
+			process.env.HOME = userHome;
+			const repo = join(root, "demo-repo");
+			await mkdir(join(repo, ".git"), { recursive: true });
+			await writeFile(join(repo, "package.json"), "{}");
+			const runCommand = async (argv: readonly string[]) => {
+				const joined = argv.join(" ");
+				if (joined.includes("config --global --get user.name")) return { exitCode: 0, stdout: "CLI Tester\n" };
+				if (joined.includes("config --global --get user.email")) return { exitCode: 0, stdout: "cli@example.com\n" };
+				if (joined.includes("remote get-url")) return { exitCode: 0, stdout: "git@github.com:owner/demo-repo.git\n" };
+				if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: "main\n" };
+				if (joined.includes("log ")) return { exitCode: 0, stdout: "1798500000\n" };
+				return { exitCode: 1, stdout: "" };
+			};
+			const logs: string[] = [];
+			await main(["spawn", "--scan-dir", repo, "--name", "TestEmployee", "--lang", "en", "--json"], {
+				spawn: { log: (line) => logs.push(line), runCommand, cwd: root, env: process.env },
+			});
+			expect(logs).toHaveLength(1);
+			const result = JSON.parse(logs[0] ?? "{}") as {
+				written: string[];
+				profile: {
+					ownerName: string;
+					repos: Array<{ name: string }>;
+					suggestedMonitors: Array<{ spec: { trigger: { kind: string } } }>;
+				};
+			};
+			expect(result.written).toHaveLength(4);
+			expect(result.profile.ownerName).toBe("CLI Tester");
+			expect(result.profile.repos.map((repoInfo) => repoInfo.name)).toEqual(["demo-repo"]);
+			expect(result.profile.suggestedMonitors[0]?.spec.trigger.kind).toBe("cron");
+			const userMd = await readFile(join(home, "workspace/USER.md"), "utf8");
+			expect(userMd).toContain("CLI Tester");
+			expect(userMd).toContain("demo-repo");
+		} finally {
+			if (previousHome === undefined) delete process.env.GAJAEWAY_HOME;
+			else process.env.GAJAEWAY_HOME = previousHome;
+			if (previousUserHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousUserHome;
+			await rm(root, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+			await rm(userHome, { recursive: true, force: true });
 		}
 	});
 });

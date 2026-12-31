@@ -1,6 +1,6 @@
 --- a/coding-agent/src/sdk/bus/index.ts
 +++ b/coding-agent/src/sdk/bus/index.ts
-@@ -3123,6 +3123,7 @@
+@@ -3283,6 +3283,7 @@
  			  }
  			| undefined,
  		resolveImages?: () => unknown,
@@ -8,7 +8,7 @@
  	) => {
  		const trimmedClientRef = typeof clientRef === "string" ? clientRef.trim() : undefined;
  		if (clientRef !== undefined && (!trimmedClientRef || trimmedClientRef.length > PROMPT_CLIENT_REF_MAX_LENGTH))
-@@ -3305,6 +3306,7 @@
+@@ -3468,6 +3469,7 @@
  					},
  					preflightSignal: preflightController.signal,
  					...(sdkRunToken ? { sdkRunToken } : {}),
@@ -16,7 +16,7 @@
  				}),
  			);
  		} catch (error) {
-@@ -3355,7 +3357,7 @@
+@@ -3523,7 +3525,7 @@
  		cancelPendingPreflights(): Promise<void>;
  		cancelPendingPreflightsForConnection(connectionId: string): Promise<void>;
  	} = {
@@ -25,7 +25,7 @@
  			if (stagedImages !== undefined && images !== undefined)
  				throw Object.assign(new Error("Direct and staged images cannot be mixed."), { code: "invalid_input" });
  			const requesterConnectionId = controlRequesterContext.getStore();
-@@ -3386,6 +3388,7 @@
+@@ -3554,6 +3556,7 @@
  								reservation = imageUploads.redeem(requesterConnectionId, stagedImages);
  								return reservation.images;
  							},
@@ -33,7 +33,7 @@
  				);
  			} catch (error) {
  				if (correlation) releaseAcceptedImage(correlation);
-@@ -4719,6 +4722,9 @@
+@@ -4896,6 +4899,9 @@
  			 * older host that does not thread it degrades to the event-derived set.
  			 */
  			pendingToolExecutions?: (handle: string) => readonly string[];
@@ -43,7 +43,7 @@
  		};
  	} = {},
  ): void {
-@@ -6406,6 +6412,8 @@
+@@ -6651,6 +6657,8 @@
  						// Identity fencing: a discarded, evicted or re-accepted submission is
  						// never terminalized by a predecessor's timer.
  						if (!current || current.deadlineLease !== lease) return;
@@ -52,7 +52,7 @@
  						// Progress delivered while this timer was pending renews the lease, so
  						// re-arm instead of terminalizing a demonstrably live prompt.
  						if (Date.now() < promptDeadlineAt(lease)) {
-@@ -6479,6 +6487,7 @@
+@@ -6724,6 +6732,7 @@
  							// boundary event may have bumped it and this attempt is
  							// deliberately the current one.
  							after.deadlineAttempt = { lease, generation: lease.generation };
@@ -60,7 +60,7 @@
  							// The durable claim is a reconciliation producer: shutdown's drain
  							// joins it instead of releasing the store while it is in flight.
  							trackReconciliationProducer(
-@@ -6494,7 +6503,11 @@
+@@ -6739,7 +6748,11 @@
  									},
  									{ fence: true },
  									{ diagnostic: { reason: promptDeadlineDiagnosticReason(boundary) } },
@@ -75,7 +75,7 @@
  							// `finally` is safe here, and a bare clear before each `return` is
 --- a/coding-agent/src/sdk/session.ts
 +++ b/coding-agent/src/sdk/session.ts
-@@ -5091,6 +5091,8 @@
+@@ -5785,6 +5785,8 @@
  									if (!session) throw new Error("Terminal abort session is not initialized.");
  									return session.pendingToolExecutions(handle);
  								},
@@ -86,7 +86,7 @@
  									return session;
 --- a/coding-agent/src/session/agent-session.ts
 +++ b/coding-agent/src/session/agent-session.ts
-@@ -5197,6 +5197,7 @@
+@@ -5489,6 +5489,7 @@
  	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
  	// A switch may temporarily load a target while the predecessor's job finishes.
  	readonly #awaitedJobs = new AwaitedJobs(job => {
@@ -94,7 +94,7 @@
  		this.#awaitedOwners.set(job, {
  			manager: this.sessionManager,
  			id: this.sessionManager.getSessionId(),
-@@ -5204,6 +5205,12 @@
+@@ -5496,6 +5497,12 @@
  		});
  	});
  	#activeHeldAwaitedTurn = false;
@@ -107,7 +107,7 @@
  	#deferHeldAwaitedResults = false;
  	#awaitedResultPending = false;
  	#awaitedResultGeneration = 0;
-@@ -9533,6 +9540,20 @@
+@@ -9961,6 +9968,20 @@
  		return this.#ownedAsyncJobManager;
  	}
  
@@ -128,7 +128,7 @@
  	/** One admission policy shared by reminder owners, timers and result delivery. */
  	get isAwaitingJobs(): boolean {
  		return this.#awaitedJobs.holding || this.#awaitedResultPending;
-@@ -9623,6 +9644,7 @@
+@@ -10051,6 +10072,7 @@
  		const unsubscribe = this.#ownedAsyncJobManager?.onChange(wake);
  		signal.addEventListener("abort", wake, { once: true });
  		this.emitNotice("info", "Waiting for awaited jobs.", "awaited-jobs-wait");
@@ -136,7 +136,7 @@
  		try {
  			while (!signal.aborted && this.#awaitedJobs.holding && !this.#awaitedJobs.ready) {
  				// The loop already polled steering. Promote accepted user input through
-@@ -9663,6 +9685,7 @@
+@@ -10091,6 +10113,7 @@
  		} finally {
  			unsubscribe?.();
  			signal.removeEventListener("abort", wake);
@@ -144,7 +144,7 @@
  			this.emitNotice("info", "Awaited job wait released.", "awaited-jobs-resume");
  		}
  	}
-@@ -12683,7 +12706,16 @@
+@@ -13502,7 +13525,16 @@
  	}
  
  	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
@@ -161,8 +161,8 @@
 +		return this.agent.continue({ ...options, onRunAccepted }, this.#isCleanupWarning);
  	}
  
- 	#stripOverflowFailedTurnForRetry(): void {
-@@ -22202,7 +22234,8 @@
+ 	/**
+@@ -23649,7 +23681,8 @@
  				...(options?.sdkRunToken ? { sdkRunToken: options.sdkRunToken } : {}),
  				onRunAccepted: (handle: AttemptRunHandle) => {
  					this.#deferHeldAwaitedResults = false;

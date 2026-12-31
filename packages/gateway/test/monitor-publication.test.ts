@@ -78,7 +78,13 @@ async function exercisePublication(options: {
 		const sessionPort = sessionPortFromScript({
 			bind: async () => ({ sessionId: "publication-session" }),
 			respond: async (_sessionId, text) =>
-				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: silent ? "[SILENT]" : note }))),
+				JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({
+						eventId,
+						note: silent ? "Checked; nothing to deliver." : note,
+						deliver: !silent,
+					})),
+				),
 		});
 		propagator = new MonitorPropagator({
 			database,
@@ -234,7 +240,7 @@ for (const path of ["fresh", "recovered"] as const) {
 			sessionPort: sessionPortFromScript({
 				bind: async () => ({ sessionId: "leading-tag-session" }),
 				respond: async (_sessionId, prompt) =>
-					JSON.stringify(eventsFromPrompt(prompt).map(({ eventId }) => ({ eventId, note: authored }))),
+					JSON.stringify(eventsFromPrompt(prompt).map(({ eventId }) => ({ eventId, note: authored, deliver: true }))),
 			}),
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(database),
@@ -255,7 +261,7 @@ for (const path of ["fresh", "recovered"] as const) {
 						firedAt: new Date().toISOString(),
 					});
 					database.monitors.eventUpdate(tx, eventId, "authored");
-					database.monitors.authoredOutputCreate(tx, eventId, authored);
+					database.monitors.authoredOutputCreate(tx, eventId, authored, true);
 				});
 				await propagator.reconcile();
 			}

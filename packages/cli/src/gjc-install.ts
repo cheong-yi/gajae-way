@@ -18,12 +18,10 @@ import {
 import { basename, dirname, join, sep } from "node:path";
 import { homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
-import awaitHoldPatch0241 from "./patches/gajae-code/0.24.1-await-hold.patch" with { type: "text" };
-import laneSwitchPatch0241 from "./patches/gajae-code/0.24.1-lane-switch.patch" with { type: "text" };
-import maintenanceScopePatch0241 from "./patches/gajae-code/0.24.1-maintenance-scope.patch" with { type: "text" };
-import noSoulPatch0241 from "./patches/gajae-code/0.24.1-no-soul.patch" with { type: "text" };
-import oauthToolAdmissionPatch0241 from "./patches/gajae-code/0.24.1-oauth-tool-admission.patch" with { type: "text" };
-import switchedTurnErrorPatch0241 from "./patches/gajae-code/0.24.1-switched-turn-error.patch" with { type: "text" };
+import awaitHoldPatch0243 from "./patches/gajae-code/0.24.3-await-hold.patch" with { type: "text" };
+import laneSwitchPatch0243 from "./patches/gajae-code/0.24.3-lane-switch.patch" with { type: "text" };
+import noSoulPatch0243 from "./patches/gajae-code/0.24.3-no-soul.patch" with { type: "text" };
+import switchedTurnErrorPatch0243 from "./patches/gajae-code/0.24.3-switched-turn-error.patch" with { type: "text" };
 // The lane policy is shipped as the text of a real, typechecked module; the same
 // file is imported directly by lane-extension.test.ts.
 import lanePolicyModule from "./patches/gajae-code/gajaeway-lane.ts" with { type: "text" };
@@ -48,21 +46,17 @@ interface InstallPatch {
 // Applied in this order, which `scripts/swap.sh` and the verify-firstmate doctor
 // hash. The no-soul patch deletes GJC's built-in <soul> block from the top-level system prompt.
 const INSTALL_PATCHES: Readonly<Record<string, readonly InstallPatch[]>> = {
-	"0.24.1": [
-		{ name: "lane-switch", text: laneSwitchPatch0241 },
-		{ name: "no-soul", text: noSoulPatch0241 },
-		// GJC loses a prompt's end when a to-do reminder follows mid-run compaction; drop this when the pinned GJC release contains #8925.
-		{ name: "maintenance-scope", text: maintenanceScopePatch0241 },
-		// 0.24.1 rejects every tool call on Anthropic OAuth; drop this when the pinned GJC release contains #8821.
-		{ name: "oauth-tool-admission", text: oauthToolAdmissionPatch0241 },
-		// 0.24.1 holds a turn for awaited jobs only in sdk/host/session-runtime.ts. A broker's session host takes prompts
+	"0.24.3": [
+		{ name: "lane-switch", text: laneSwitchPatch0243 },
+		{ name: "no-soul", text: noSoulPatch0243 },
+		// 0.24.3 holds a turn for awaited jobs only in sdk/host/session-runtime.ts. A broker's session host takes prompts
 		// through sdk/bus/index.ts, which drops `holdAwaitedJobs`. Drop this when the pinned GJC release passes
 		// packages/gateway/test/work-lane-await-live.e2e.test.ts without it.
-		{ name: "await-hold", text: awaitHoldPatch0241 },
-		// 0.24.1 ends a turn as a success, without a message, when a retryable provider error follows the lane's model
+		{ name: "await-hold", text: awaitHoldPatch0243 },
+		// 0.24.3 ends a turn as a success, without a message, when a retryable provider error follows the lane's model
 		// switch in that turn. Drop this when the pinned GJC release passes the "provider error after the model switch"
 		// cases of the same test file without it.
-		{ name: "switched-turn-error", text: switchedTurnErrorPatch0241 },
+		{ name: "switched-turn-error", text: switchedTurnErrorPatch0243 },
 	],
 };
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";

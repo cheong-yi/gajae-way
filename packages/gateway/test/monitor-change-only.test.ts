@@ -72,7 +72,7 @@ async function setupTestGateway(
 			const requestsFacts = contract.includes("factKey") && contract.includes("revision");
 			return JSON.stringify(
 				events.map(({ eventId, payload }) =>
-					requestsFacts ? { eventId, ...payload } : { eventId, note: payload.note },
+					requestsFacts ? { eventId, ...payload, deliver: true } : { eventId, note: payload.note, deliver: true },
 				),
 			);
 		},
@@ -371,7 +371,7 @@ test("startup recovery reserves a persisted fact, then confirmation suppresses a
 				firedAt: new Date().toISOString(),
 			});
 			expect(
-				db.monitors.authorFenced(tx, seededEventId, "", entry.note, false, Date.now(), {
+				db.monitors.authorFenced(tx, seededEventId, "", entry.note, true, Date.now(), {
 					factKey: entry.factKey,
 					revision: entry.revision,
 				}),

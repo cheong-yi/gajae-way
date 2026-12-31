@@ -2,17 +2,22 @@
 
 ## [Unreleased]
 
+### Upgrade notes
+- The database schema moves from 73 to 74 (adds nullable `authored_outputs.deliver` and backfills legacy rows from their pre-decision note rule). Take a backup before upgrading.
+
 ### Features
 - **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored in a durable key that a rolled-back binary cannot erase, so resumes, `--firstmate-correction`, restarts, config edits and a rollback/reinstall keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, a post-commit checklist failure is reported without claiming the switch was kept, and the hidden continue nudge is sent at most once per session.
+- **monitors**: Record the authoring deliver/don't-deliver decision as a required boolean `deliver` field persisted with `authored_outputs`, reject contradictory `deliver:true` answers, use the stored decision across recovery, reconcile, digests and coverage accounting, and rebalance `MAX_BURST_EVENTS_PER_TURN` for the 16 KiB response ceiling
+- **cli**: Setup gives a new Discord or Telegram bot the mascot in one of ten random colours as its profile picture, and saves it as `avatar.jpg` for upload to Slack; a bot that already has a picture keeps it
+- **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
 
 ### Deps
-- **gateway**: Pin GJC 0.24.1 (a feature update within the 0.24 contract, replacing 0.23.3); the lane-switch and no-soul patches are ported to 0.24.1, a maintenance-scope patch carries #8925 until a release contains it, and the await-hold patch is ported because 0.24.1 holds awaited work only in a session host that a broker does not use.
-- **gateway**: Apply `0.24.1-oauth-tool-admission.patch` to GJC 0.24.1, carrying upstream #8821 for gajae-code #8810, because 0.24.1 rejects every tool call on Anthropic OAuth logins; drop this when the pinned GJC release contains #8821.
+- **gateway**: Pin GJC 0.24.3 (a patch update within the verified 0.24 contract, replacing 0.24.1), which admits Anthropic OAuth tool calls by canonical name (#1078). The lane-switch, no-soul, await-hold and switched-turn-error patches are ported to 0.24.3. The maintenance-scope and oauth-tool-admission patches are dropped because 0.24.3 contains gajae-code #8925 and #8821.
 
 ### Fixes
-- **gateway**: A retryable provider error (429, 500 or 503) in the same turn as a lane's model switch now fails the attempt with the provider's error, instead of ending it as a success with no message. `0.24.1-switched-turn-error.patch` carries the fix to GJC 0.24.1; drop it when the pinned GJC release passes the "provider error after the model switch" live cases without it.
+- **gateway**: A retryable provider error (429, 500 or 503) in the same turn as a lane's model switch now fails the attempt with the provider's error, instead of ending it as a success with no message. `0.24.3-switched-turn-error.patch` carries the fix to GJC 0.24.3; drop it when the pinned GJC release passes the "provider error after the model switch" live cases without it.
 - **gateway**: A FirstMate attempt whose receipt stays missing settles 10 minutes after the recorded end of its turn, so the lane goes to `awaiting_operator` and is reported once instead of staying `running` without limit. It approves nothing, and a turn that waits for a live helper is not cut.
-- **gateway**: A lane that launches a helper with `await: true` keeps its turn open until the helper finishes, so the lane is reported instead of parked as "execution end unproven". GJC 0.24.1 drops `holdAwaitedJobs` in `sdk/bus/index.ts`; `0.24.1-await-hold.patch` carries it. The live await test now sends the hold as the gateway does, and the verify-firstmate doctor fails until that test has passed on the installed GJC.
+- **gateway**: A lane that launches a helper with `await: true` keeps its turn open until the helper finishes, so the lane is reported instead of parked as "execution end unproven". GJC 0.24.3 drops `holdAwaitedJobs` in `sdk/bus/index.ts`; `0.24.3-await-hold.patch` carries it. The live await test now sends the hold as the gateway does, and the verify-firstmate doctor fails until that test has passed on the installed GJC.
 - **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)
 - **relay**: Correct the pairing-session retention comment to state that a failed credential write ends the run instead of being retryable (#1099)
 - **gateway**: Start a new `awaiting_checks` cycle only after the lane's HEAD moves past its admission head, and bind a discovered PR only when its head is that commit, so a lane on a shared checkout no longer adopts the branch's existing PR (#727)
@@ -31,6 +36,19 @@
 - **merge**: Merge upstream/dev 5768fc21f (#1027 live-helper holds, #1028 requester-answer recovery, #1038/#1039 Discord enforceNonce, #1047/#1048 watchdog lag, #970/#1016/#1013/#852/#1004). Schema moves from upstream 67 to 69; fork schema stays 1001 through 1006.
 - **merge**: Merge upstream/dev b82afee9b (#1050 stdin GJC session credentials, #1051 autolink sweep, #1052 settled lane recovery, #1053 high-scale, #1056 regressions, #1057 stored session replacement, #1022/#1024 quarantine lift and stuck-lane recovery). Schema moves from upstream 69 to 72; fork schema stays 1001 through 1006.
 - **merge**: Merge upstream/dev 5ef9be963 (0.7.0, #1076 Slack manifest setup and `gajaeway connect slack` relay, #1090 and #1100 cold-boot dedupe catch-up, #1091 and #1092 `agy` compaction and steering, #1089 socket-permission status). The config parser moves to `packages/protocol/src/config-schema.ts`, and the fork's `work.prewalk` moves with it. Schema stays at upstream 73 and fork 1001 through 1006.
+- **build**: Compile the standalone binaries with `--no-compile-autoload-dotenv` and `--no-compile-autoload-bunfig`, so a compiled binary no longer reads `.env` or `bunfig.toml` from the current directory and a repository cannot inject `GAJAEWAY_*` or other environment variables into it
+- **cli**: Reject project-dotenv `GAJAEWAY_BIN_DIR`, `GAJAEWAY_LAUNCH_AGENTS_DIR`, and `GAJAEWAY_GJC_VERSION_TO_PIN` selectors in restart-stack launch and worker paths, keeping explicit launcher values trusted through the restart receipt
+- **docker**: Install the GJC release pinned by the gateway manifest, downloading its binary and checksum directly instead of running the installer from `main`, so the build needs no GitHub API request
+- **gateway**: Hold a monitor event whose CLI-engine turn (`agy`, `claude`, `codex`) ended without a result, such as one cut off by a restart, instead of authoring it a second time
+- **cli**: Harden `gajaeway up`/`down`: drop the invocation-cwd `dist/` binary fallback, hold the lifecycle lock through setup/spawn, and send `gateway.shutdown` only to the socket recorded for a verified up-managed daemon (#1097)
+
+## [0.7.1] - 2026-12-30
+
+### Features
+- **onboarding**: Add one-line standalone binary installer (`scripts/install.sh`) installing `gajaeway`, `gajaeway-gateway`, and channel adapters (`adapter-slack`, `adapter-discord`, `adapter-telegram`) from GitHub Releases (#1095)
+- **cli**: Add `gajaeway up` / `gajaeway down` single-command employee launcher & clean shutdown (auto-runs setup, scans the workspace via `gajaeway spawn`, starts broker + daemon + configured channel adapters, persists managed PIDs, and prints live readiness status) (#1095)
+- **cli**: Add `gajaeway spawn` deterministic workspace scanner that discovers local git repositories (default roots or `--scan-dir`), inspecting repo stacks/lockfiles, git remote/branch/latest-commit time, `AGENTS.md`/`CLAUDE.md`/`.github/workflows` presence, git owner identity, detected runtimes, and configured adapters to write `workspace/SOUL.md`, `workspace/USER.md`, `workspace/AGENTS.md`, and `workspace/spawn-plan.json` (with suggested proactive monitors) (#1095)
+- **docs**: Streamline `README.md` and `README.ko.md` Quick Start around the 2-line `install.sh` + `gajaeway up` onboarding flow (#1095)
 
 ## [0.7.0] - 2026-12-29
 

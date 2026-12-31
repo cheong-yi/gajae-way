@@ -1,6 +1,6 @@
 --- a/coding-agent/src/session/agent-session.ts
 +++ b/coding-agent/src/session/agent-session.ts
-@@ -35981,6 +35981,14 @@
+@@ -39880,6 +39880,14 @@
  		if (rejectedCredential && isRejectedAccessTokenFailure(outcome.failure.transportFailure)) {
  			this.#rejectedOAuthCredentialsByMessage.set(outcome.failure.message, rejectedCredential);
  		}

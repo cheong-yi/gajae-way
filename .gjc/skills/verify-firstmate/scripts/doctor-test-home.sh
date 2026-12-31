@@ -16,8 +16,6 @@ PIN=$(jq -r '.gjc.version // empty' "$TEST_HOME/bin/package.json" 2>/dev/null)
 PATCHES=(
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-lane-switch.patch"
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-no-soul.patch"
-	"$checkout/packages/cli/src/patches/gajae-code/$PIN-maintenance-scope.patch"
-	"$checkout/packages/cli/src/patches/gajae-code/$PIN-oauth-tool-admission.patch"
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-await-hold.patch"
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-switched-turn-error.patch"
 )

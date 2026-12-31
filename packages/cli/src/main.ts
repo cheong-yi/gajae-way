@@ -76,6 +76,7 @@ import {
 	type SessionListRow,
 } from "./list";
 import { migrate, parseMigrateArgs } from "./migrate";
+import { assertTrustedProjectEnvironment } from "./project-dotenv";
 import {
 	effectiveRestartState,
 	type LaunchRestartOptions,
@@ -98,7 +99,9 @@ import {
 	serviceUsage,
 } from "./services";
 import { type RunSetupOptions, runSetup } from "./setup";
-import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type UpdateDeps } from "./update";
+import { type RunSpawnOptions, runSpawn } from "./spawn";
+import { type DownOptions, runDown, runUp, type UpOptions } from "./up";
+import { parseUpdateArgs, renderUpdate, runUpdate, type UpdateDeps } from "./update";
 import { parseWorkAnswersArgs } from "./work-answers";
 
 /**
@@ -198,11 +201,14 @@ export const COMMANDS = [
 	"update",
 	"setup",
 	"connect",
+	"spawn",
+	"up",
+	"down",
 ] as const;
 
 export const CLI_USAGE =
 	"usage: gajaeway [--socket PATH] work start --firstmate ASSIGNMENT_JSON_FILE|work start --firstmate-correction CORRECTION_JSON_FILE|work approve --firstmate APPROVAL_JSON_FILE|work retire --firstmate CLOSEOUT_JSON_FILE|work retire NAME --abandon|work inspect NAME --task TASK_ID --op OP_REF [--native]\n" +
-	"usage: gajaeway [--version] [--socket PATH] status [--ready]|healthcheck [--dry-run] [--json] [--timeout-ms N]|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--prewalk|--no-prewalk (start only)] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--github-auth | --progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops holds [--offset N] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID] [--open]|setup --slack-manifest [--name NAME] [--relay-url URL] [--json] [--open]|setup --status|setup --broker-agent [--from DIR]|connect slack [--relay-url URL] [--engine gjc|agy] [--owner ID] [--no-browser] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status [--ready]|healthcheck [--dry-run] [--json] [--timeout-ms N]|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--prewalk|--no-prewalk (start only)] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--github-auth | --progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops holds [--offset N] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--engine gjc|agy] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID] [--open]|setup --slack-manifest [--name NAME] [--relay-url URL] [--json] [--open]|setup --status|setup --broker-agent [--from DIR]|connect slack [--relay-url URL] [--engine gjc|agy] [--owner ID] [--no-browser]|spawn [--scan-dir DIR]... [--name NAME] [--lang en|ko] [--dry-run] [--force] [--json]|up [--engine gjc|agy] [--adapters slack,discord,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--from-env] [--open] [--skip-setup] [--skip-spawn] [--name NAME] [--lang en|ko] [--bin-dir DIR] [--home DIR] [--timeout-ms N]|down (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -342,6 +348,12 @@ export interface MainOptions {
 	readonly setup?: Pick<RunSetupOptions, "fetch" | "prompter" | "env" | "binDir" | "runBrokerAgent" | "openUrl">;
 	/** Test seams for `connect`: the relay fetch, browser opener, and poll timing. */
 	readonly connect?: Pick<RunConnectOptions, "fetch" | "env" | "openUrl" | "sleep" | "pollIntervalMs" | "log">;
+	/** Test seams for `spawn`: workspace scanner command runner and logger. */
+	readonly spawn?: Omit<RunSpawnOptions, "home">;
+	/** Test seams for `up`: setup/spawn runners, probe, and detached process launcher. */
+	readonly up?: Omit<UpOptions, "home" | "socket">;
+	/** Test seams for `down`: gateway shutdown and PID signaler. */
+	readonly down?: Omit<DownOptions, "home" | "socket">;
 	/** Test seams for `ops restart-stack`; the real path spawns the service manager. */
 	readonly restartStack?: {
 		readonly launch?: Omit<LaunchRestartOptions, "home">;
@@ -1105,6 +1117,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "healthcheck": {
 				const healthcheck = parseHealthcheckArgs(parsed.rest);
+				// Linux healthchecks restart through systemd and never consume the launchd directory.
+				const launchAgentsDir = process.platform === "darwin" ? process.env.GAJAEWAY_LAUNCH_AGENTS_DIR : undefined;
+				if (launchAgentsDir !== undefined) assertTrustedProjectEnvironment(["GAJAEWAY_LAUNCH_AGENTS_DIR"], process.env);
 				const home = homeForEnvironment(process.env);
 				const managedSocket = await effectiveGatewaySocketPath(home);
 				const explicitSocketOverride = socketFromEnvironment() !== undefined || args.includes("--socket");
@@ -1136,9 +1151,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					restart: () =>
 						restartGatewayService({
 							env: process.env,
-							...(process.env.GAJAEWAY_LAUNCH_AGENTS_DIR === undefined
-								? {}
-								: { launchAgentsDir: process.env.GAJAEWAY_LAUNCH_AGENTS_DIR }),
+							...(launchAgentsDir === undefined ? {} : { launchAgentsDir }),
 						}),
 					...(healthcheck.json ? { log: () => {} } : {}),
 				});
@@ -1268,29 +1281,11 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					const home = homeForEnvironment(process.env);
 					const flag = parsed.rest[1];
 					if (flag === "--run" && parsed.rest.length === 3 && parsed.rest[2]) {
-						// Resolve the gjc version to pin after broker restart: the explicit
-						// env override wins, otherwise read the release manifest's pin.
-						let gjcVersionToPinAfterBrokerRestart = process.env.GAJAEWAY_GJC_VERSION_TO_PIN;
-						if (gjcVersionToPinAfterBrokerRestart === undefined) {
-							const binDir = process.env.GAJAEWAY_BIN_DIR;
-							if (binDir !== undefined) {
-								try {
-									gjcVersionToPinAfterBrokerRestart = await readPinnedGjcVersion(join(binDir, "package.json"));
-								} catch {
-									// Without a readable release manifest, restart without a pin flip.
-								}
-							}
-						}
-
 						const receipt = await runRestartStack({
 							...options.restartStack?.run,
 							home,
 							id: parsed.rest[2],
 							gatewaySocketPath: parsed.socket,
-							...(process.env.GAJAEWAY_LAUNCH_AGENTS_DIR === undefined
-								? {}
-								: { launchAgentsDir: process.env.GAJAEWAY_LAUNCH_AGENTS_DIR }),
-							...(gjcVersionToPinAfterBrokerRestart === undefined ? {} : { gjcVersionToPinAfterBrokerRestart }),
 						});
 						for (const line of renderRestartReceipt(receipt)) console.log(line);
 						if (receipt.state !== "ok") process.exitCode = 1;
@@ -1852,12 +1847,17 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					const values: Record<string, string> = {};
 					let dryRun = false;
 					const disposeUsage =
-						"usage: gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]";
+						"usage: gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run] [--accept-unproven-exit]";
 					if (!name || name.startsWith("--")) throw new Error(disposeUsage);
+					let acceptUnprovenExit = false;
 					for (let i = 0; i < flags.length; i++) {
 						const flag = flags[i];
 						if (flag === "--dry-run" && !dryRun) {
 							dryRun = true;
+							continue;
+						}
+						if (flag === "--accept-unproven-exit" && !acceptUnprovenExit) {
+							acceptUnprovenExit = true;
 							continue;
 						}
 						const value = flags[i + 1];
@@ -1888,6 +1888,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							evidence,
 							key,
 							dryRun,
+							...(acceptUnprovenExit ? { acceptUnprovenExit: true } : {}),
 							...(callerSessionId ? { callerSessionId } : {}),
 						});
 						console.log(JSON.stringify(result, null, 2));
@@ -2385,8 +2386,8 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				});
 				try {
 					const engineConfig = await readServiceEngineConfig(home);
-					if (engineConfig.engine === "agy") {
-						console.log("configured engine is agy; skipping pinned gjc install");
+					if (engineConfig.engine !== "gjc") {
+						console.log(`configured engine is ${engineConfig.engine}; skipping pinned gjc install`);
 					} else {
 						const gjcVersion = await installPinnedGjcForServices({
 							home,
@@ -2434,6 +2435,31 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "connect": {
 				// Socket-free: connects a chat platform via hosted OAuth relay before gateway startup.
 				await runConnect(parsed.rest, { home: homeForEnvironment(process.env), ...options.connect });
+				break;
+			}
+			case "spawn": {
+				// Socket-free: scans the owner's local workspace and initializes employee files.
+				await runSpawn(parsed.rest, { home: homeForEnvironment(process.env), ...options.spawn });
+				break;
+			}
+			case "up": {
+				// One-command setup, employee spawn, and detached broker/daemon/adapter launch.
+				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
+				await runUp(parsed.rest, {
+					home: homeForEnvironment(process.env),
+					...(explicitSocketOverride ? { socket: parsed.socket } : {}),
+					...options.up,
+				});
+				break;
+			}
+			case "down": {
+				if (parsed.rest.length !== 0) throw new Error("usage: gajaeway down");
+				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
+				await runDown({
+					home: homeForEnvironment(process.env),
+					...(explicitSocketOverride ? { socket: parsed.socket } : {}),
+					...options.down,
+				});
 				break;
 			}
 			default:

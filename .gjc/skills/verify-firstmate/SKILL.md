@@ -179,7 +179,7 @@ Before running `bun test packages/cli/test/gjc-install.test.ts` on a renewal, cr
 .gjc/skills/verify-firstmate/scripts/gjc-pristine.sh <version>
 ```
 
-It writes `/home/cheongnet/gajaeway/verify-scratch/gjc-lane-switch-<version>-pristine`; the test names that path (or `GAJAEWAY_GJC_0_24_1_PRISTINE`) in its missing-fixture error.
+It writes `/home/cheongnet/gajaeway/verify-scratch/gjc-lane-switch-<version>-pristine`; the test names that path (or `GAJAEWAY_GJC_0_24_3_PRISTINE`) in its missing-fixture error.
 
 ## Maintenance
 

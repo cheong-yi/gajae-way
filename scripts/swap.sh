@@ -184,8 +184,6 @@ verify_gjc() {
 	local patches=(
 		"$GJC_PATCHES/$PIN-lane-switch.patch"
 		"$GJC_PATCHES/$PIN-no-soul.patch"
-		"$GJC_PATCHES/$PIN-maintenance-scope.patch"
-		"$GJC_PATCHES/$PIN-oauth-tool-admission.patch"
 		"$GJC_PATCHES/$PIN-await-hold.patch"
 		"$GJC_PATCHES/$PIN-switched-turn-error.patch"
 	)
