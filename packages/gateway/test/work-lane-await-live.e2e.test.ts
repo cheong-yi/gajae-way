@@ -114,7 +114,9 @@ function scriptedModel(helper: Helper, compact?: Compact, failure?: number, mode
 				return reply("ready");
 			}
 			if (failure !== undefined) {
-				if (models.refuse.includes(body.model)) {
+				// A lane that plans on a refusing model gets its plan and first edit from it.
+				const planning = models.planner?.includes(`fake/${body.model}`) && !calls.includes("first-edit");
+				if (models.refuse.includes(body.model) && !planning) {
 					calls.push("worker-error", `refused:${body.model}`);
 					return Response.json({ error: { message: "scripted outage", type: "server_error" } }, { status: failure });
 				}
@@ -503,6 +505,11 @@ for (const [name, models, expected] of [
 	[
 		"the lane planned on one model, the first refuses, the second finishes",
 		{ planner: ["fake/planner-a"], executor: ["fake/fake", "fake/worker-b"], refuse: ["fake"] },
+		{ refused: ["fake"], answered: "worker-b" },
+	],
+	[
+		"the lane planned on the list's first model, which refuses, the second finishes",
+		{ planner: ["fake/fake", "fake/planner-b"], executor: ["fake/fake", "fake/worker-b"], refuse: ["fake"] },
 		{ refused: ["fake"], answered: "worker-b" },
 	],
 	[

@@ -475,6 +475,18 @@ describe("skips", () => {
 		]);
 	});
 
+	test("a lane already on the list's first model and level gets the executor's list without a model change", async () => {
+		const executor = ["executor/cheap:high", "other/second:low"];
+		const same = { provider: "executor", id: "cheap" };
+		const lane = await plannedLane({ env: { GAJAEWAY_LANE_SWITCH: "1" }, model: same, target: same, executor });
+		await lane.end([result("edit")]);
+		expect(lane.commits).toHaveLength(0);
+		expect(lane.chains).toEqual([
+			["configure", "default", executor, "model_selection"],
+			["seed", 0, []],
+		]);
+	});
+
 	test("a first model without an API key is passed over for the next one", async () => {
 		const executor = ["executor/cheap:high", "other/second:low"];
 		const lane = await plannedLane({

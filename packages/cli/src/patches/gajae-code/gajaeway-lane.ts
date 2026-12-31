@@ -240,7 +240,15 @@ export function createLaneExtension(deps: LaneDeps): LaneExtension {
 			const sameModel = current?.provider === target.model.provider && current.id === target.model.id;
 			const sameThinking = target.thinkingLevel === undefined || target.thinkingLevel === session.thinkingLevel;
 			const selector = `${target.model.provider}/${target.model.id}${target.thinkingLevel === undefined ? "" : `:${target.thinkingLevel}`}`;
+			// The executor's own list, so a provider that refuses is followed by its next model instead of
+			// ending the lane or moving to a planner model.
+			const installExecutorList = (): void => {
+				if (!session) return;
+				session.setConfiguredModelChain("default", target.entries, "model_selection");
+				session.seedDefaultFallbackResolution(target.activeIndex, target.skips);
+			};
 			if (sameModel && sameThinking) {
+				installExecutorList();
 				skip("same_model_and_level", selector);
 				return;
 			}
@@ -256,10 +264,8 @@ export function createLaneExtension(deps: LaneDeps): LaneExtension {
 			});
 			stage = "committed";
 			switched = true;
-			// setModelTemporary records a one-model list. The executor's own list replaces it, so a
-			// provider that refuses is followed by the next model instead of ending the lane.
-			session.setConfiguredModelChain("default", target.entries, "model_selection");
-			session.seedDefaultFallbackResolution(target.activeIndex, target.skips);
+			// setModelTemporary records a one-model list, so the executor's list goes in after it.
+			installExecutorList();
 			steer(CHECKLIST_TYPE, await handoffText());
 			log(`${marker.reason}: switched after the first ${actionTool} result`);
 		} catch (error) {
