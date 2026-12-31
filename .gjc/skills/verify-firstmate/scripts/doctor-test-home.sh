@@ -18,6 +18,7 @@ PATCHES=(
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-no-soul.patch"
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-await-hold.patch"
 	"$checkout/packages/cli/src/patches/gajae-code/$PIN-switched-turn-error.patch"
+	"$checkout/packages/cli/src/patches/gajae-code/$PIN-helper-permission.patch"
 )
 POLICY=$checkout/packages/cli/src/patches/gajae-code/gajaeway-lane.ts
 BINARY=$TEST_HOME/bin/gajaeway-gateway.new

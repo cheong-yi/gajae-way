@@ -27,7 +27,8 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-type Helper = "ok" | "fail" | "never";
+/** `shell` runs one shell command after its release, then finishes. */
+type Helper = "ok" | "fail" | "never" | "shell";
 /** Where gjc compacts and then continues the same turn: before the launch, or on the first request after it. */
 type Compact = "mid-run" | "overflow" | "after launch";
 const SUMMARY = "SUMMARY_OF_EARLIER_WORK";
@@ -106,6 +107,13 @@ function scriptedModel(helper: Helper, compact?: Compact, failure?: number, mode
 						{ error: { message: "scripted refusal", type: "invalid_request_error" } },
 						{ status: 400 },
 					);
+				if (helper === "shell") {
+					if (!calls.includes("helper-shell")) {
+						calls.push("helper-shell");
+						return reply("", { name: "bash", args: { command: "echo SHELL_$((40+2))" } });
+					}
+					calls.push(text.includes("SHELL_42") ? "helper-shell-ran" : "helper-shell-refused");
+				}
 				if (tools.includes("yield")) return reply("", { name: "yield", args: { result: { data: "HELPER_RESULT" } } });
 				return reply("HELPER_RESULT");
 			}
@@ -577,6 +585,29 @@ for (const failure of [400, 429, 500, 503])
 		},
 		180_000,
 	);
+
+liveTest(
+	"a helper runs a shell command after its parent's client reconnected",
+	async () => {
+		const live = await liveLane("shell");
+		const opRef = await start(live, false);
+		await until(
+			() => live.model.calls.includes("helper"),
+			() => describeAttempt(live, opRef),
+		);
+		await live.restart();
+		// The old client's permission lease lasts 15 seconds.
+		await Bun.sleep(20_000);
+		live.model.release();
+		await until(
+			() => live.db.work.workAttemptGet(opRef)?.settledAt !== null,
+			() => describeAttempt(live, opRef),
+		);
+		expect(live.model.calls).toContain("helper-shell-ran");
+		expect(live.db.work.workAttemptGet(opRef)!.terminal?.reasonCode).toBe("end_turn");
+	},
+	180_000,
+);
 
 liveTest(
 	"a turn stopped at its deadline stops its own paused helper, not a helper of an earlier turn",

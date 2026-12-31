@@ -1,0 +1,14 @@
+--- a/coding-agent/src/session/agent-session.ts
++++ b/coding-agent/src/session/agent-session.ts
+@@ -18796,7 +18796,10 @@
+ 					const inheritedEpoch = this.#sdkPermissionProvider
+ 						? inheritedPermissionEpochs.get(this.#sdkPermissionProvider)
+ 						: undefined;
+-					if (inheritedEpoch?.aborted) throw new ToolAbortError("Permission request cancelled");
++					// A helper keeps the parent's permission link from its launch. The link is cancelled for good when
++					// the parent's client reconnects, and allow mode never asks over it.
++					if (inheritedEpoch?.aborted && this.#sdkPermissionMode !== "allow")
++						throw new ToolAbortError("Permission request cancelled");
+ 					const requestPermission =
+ 						this.#sdkPermissionProvider ??
+ 						(bridge?.capabilities.requestPermission && bridge.requestPermission

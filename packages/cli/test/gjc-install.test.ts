@@ -39,9 +39,13 @@ async function combinedDigest(): Promise<string> {
 		join(import.meta.dir, "../src/patches/gajae-code/0.24.3-switched-turn-error.patch"),
 		"utf8",
 	);
+	const helperPermission = await readFile(
+		join(import.meta.dir, "../src/patches/gajae-code/0.24.3-helper-permission.patch"),
+		"utf8",
+	);
 	const policy = await readFile(join(import.meta.dir, "../src/patches/gajae-code/gajaeway-lane.ts"), "utf8");
 	return createHash("sha256")
-		.update(`${laneSwitch}\0${noSoul}\0${awaitHold}\0${switchedTurnError}\0${policy}`)
+		.update(`${laneSwitch}\0${noSoul}\0${awaitHold}\0${switchedTurnError}\0${helperPermission}\0${policy}`)
 		.digest("hex");
 }
 
@@ -105,13 +109,20 @@ test("installPinnedGjc applies the 0.24.3 patches after bun install and before v
 		const patchIndexes = commands.flatMap((command, index) => (command[0] === "patch" ? [index] : []));
 		const verifyIndex = commands.findIndex((command) => command[1] === "--version");
 		expect(installIndex).toBe(0);
-		expect(patchIndexes).toHaveLength(4);
+		expect(patchIndexes).toHaveLength(5);
 		expect(patchIndexes[0]).toBeGreaterThan(installIndex);
 		expect(patchIndexes[1]).toBeGreaterThan(patchIndexes[0]);
 		expect(patchIndexes[2]).toBeGreaterThan(patchIndexes[1]);
 		expect(patchIndexes[3]).toBeGreaterThan(patchIndexes[2]);
-		expect(verifyIndex).toBeGreaterThan(patchIndexes[3]);
-		for (const [position, name] of ["lane-switch", "no-soul", "await-hold", "switched-turn-error"].entries()) {
+		expect(patchIndexes[4]).toBeGreaterThan(patchIndexes[3]);
+		expect(verifyIndex).toBeGreaterThan(patchIndexes[4]);
+		for (const [position, name] of [
+			"lane-switch",
+			"no-soul",
+			"await-hold",
+			"switched-turn-error",
+			"helper-permission",
+		].entries()) {
 			const patchIndex = patchIndexes[position];
 			expect(commands[patchIndex]).toEqual([
 				"patch",
@@ -131,6 +142,7 @@ test("installPinnedGjc applies the 0.24.3 patches after bun install and before v
 		expect(installedRoot).not.toContain(".gjc-no-soul.patch");
 		expect(installedRoot).not.toContain(".gjc-await-hold.patch");
 		expect(installedRoot).not.toContain(".gjc-switched-turn-error.patch");
+		expect(installedRoot).not.toContain(".gjc-helper-permission.patch");
 		// The policy module the patched host loads sits beside the session host it was
 		// installed for, and the receipt covers every patch and the module together.
 		const policyPath = join(
@@ -154,7 +166,7 @@ test("installPinnedGjc applies the 0.24.3 patches after bun install and before v
 		const receipt = await readFile(join(layout.gjcPrefix, "0.24.3", ".lane-switch-patch.sha256"), "utf8");
 		expect(receipt).toBe(await combinedDigest());
 		expect(describeGjcCopy(directory)).toBe(
-			`gjc/current in ${directory} names the normal folder gjc/0.24.3: official version 0.24.3 with our patches lane-switch, no-soul, await-hold, switched-turn-error (set ${receipt.slice(0, 8)}).`,
+			`gjc/current in ${directory} names the normal folder gjc/0.24.3: official version 0.24.3 with our patches lane-switch, no-soul, await-hold, switched-turn-error, helper-permission (set ${receipt.slice(0, 8)}).`,
 		);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -323,7 +335,7 @@ test("the embedded 0.24.3 patches apply to pristine sources with GNU patch --fuz
 			await mkdir(dirname(destination), { recursive: true });
 			await writeFile(destination, await readFile(join(source, relative)));
 		}
-		for (const name of ["lane-switch", "no-soul", "await-hold", "switched-turn-error"]) {
+		for (const name of ["lane-switch", "no-soul", "await-hold", "switched-turn-error", "helper-permission"]) {
 			const patchPath = join(directory, `0.24.3-${name}.patch`);
 			await writeFile(
 				patchPath,
@@ -946,6 +958,7 @@ test("the gateway's GJC pin carries the install patches, and installing the pin 
 	const pin = manifest.gjc.version;
 	expect((await readdir(join(import.meta.dir, "../src/patches/gajae-code"))).sort()).toEqual([
 		`${pin}-await-hold.patch`,
+		`${pin}-helper-permission.patch`,
 		`${pin}-lane-switch.patch`,
 		`${pin}-no-soul.patch`,
 		`${pin}-switched-turn-error.patch`,

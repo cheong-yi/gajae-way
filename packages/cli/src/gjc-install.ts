@@ -19,6 +19,7 @@ import { basename, dirname, join, sep } from "node:path";
 import { homeLayout, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 // Bun inlines these packaged text assets into the dist bundle and compiled binary.
 import awaitHoldPatch0243 from "./patches/gajae-code/0.24.3-await-hold.patch" with { type: "text" };
+import helperPermissionPatch0243 from "./patches/gajae-code/0.24.3-helper-permission.patch" with { type: "text" };
 import laneSwitchPatch0243 from "./patches/gajae-code/0.24.3-lane-switch.patch" with { type: "text" };
 import noSoulPatch0243 from "./patches/gajae-code/0.24.3-no-soul.patch" with { type: "text" };
 import switchedTurnErrorPatch0243 from "./patches/gajae-code/0.24.3-switched-turn-error.patch" with { type: "text" };
@@ -57,6 +58,10 @@ const INSTALL_PATCHES: Readonly<Record<string, readonly InstallPatch[]>> = {
 		// switch in that turn. Drop this when the pinned GJC release passes the "provider error after the model switch"
 		// cases of the same test file without it.
 		{ name: "switched-turn-error", text: switchedTurnErrorPatch0243 },
+		// 0.24.3 refuses every shell call of a helper in allow mode once its parent's client has reconnected. Drop this
+		// when the pinned GJC release passes the "helper runs a shell command after its parent's client reconnected" case
+		// of the same test file without it.
+		{ name: "helper-permission", text: helperPermissionPatch0243 },
 	],
 };
 const LANE_SWITCH_RECEIPT = ".lane-switch-patch.sha256";

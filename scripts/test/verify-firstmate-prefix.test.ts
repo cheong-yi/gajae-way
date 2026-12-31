@@ -78,6 +78,8 @@ function scratch() {
 			.update("\0")
 			.update(readFileSync(join(patches, `${PIN}-switched-turn-error.patch`)))
 			.update("\0")
+			.update(readFileSync(join(patches, `${PIN}-helper-permission.patch`)))
+			.update("\0")
 			.update(readFileSync(join(patches, "gajaeway-lane.ts")))
 			.digest("hex");
 		file(join(path, "bin", "gjc"), `#!/bin/sh\necho gjc/${version}\n`, 0o755);
