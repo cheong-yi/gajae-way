@@ -6,6 +6,7 @@
 - The database schema moves from 73 to 74 (adds nullable `authored_outputs.deliver` and backfills legacy rows from their pre-decision note rule). Take a backup before upgrading.
 
 ### Features
+- **gateway**: After a prewalk lane switches to the executor role, it follows that role's whole configured model list with each entry's thinking level, as a helper does. A refused model hands the turn to the next one, and a first model without a login is passed over
 - **gateway**: `work start --prewalk` or `--no-prewalk` chooses prewalk per lane, overriding `work.prewalk`. The choice is stored in a durable key that a rolled-back binary cannot erase, so resumes, `--firstmate-correction`, restarts, config edits and a rollback/reinstall keep it, and `work jobs` and `work status` report it. A prewalk switch that skips records the reason as a durable session entry, a post-commit checklist failure is reported without claiming the switch was kept, and the hidden continue nudge is sent at most once per session.
 - **monitors**: Record the authoring deliver/don't-deliver decision as a required boolean `deliver` field persisted with `authored_outputs`, reject contradictory `deliver:true` answers, use the stored decision across recovery, reconcile, digests and coverage accounting, and rebalance `MAX_BURST_EVENTS_PER_TURN` for the 16 KiB response ceiling
 - **cli**: Setup gives a new Discord or Telegram bot the mascot in one of ten random colours as its profile picture, and saves it as `avatar.jpg` for upload to Slack; a bot that already has a picture keeps it

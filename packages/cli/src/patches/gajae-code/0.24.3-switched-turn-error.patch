@@ -1,6 +1,6 @@
 --- a/coding-agent/src/session/agent-session.ts
 +++ b/coding-agent/src/session/agent-session.ts
-@@ -39880,6 +39880,14 @@
+@@ -39901,6 +39901,14 @@
  		if (rejectedCredential && isRejectedAccessTokenFailure(outcome.failure.transportFailure)) {
  			this.#rejectedOAuthCredentialsByMessage.set(outcome.failure.message, rejectedCredential);
  		}
@@ -15,3 +15,14 @@
  		return this.#handleRetryableError(
  			outcome.failure.message,
  			true,
+@@ -41375,7 +41383,9 @@
+ 								handle,
+ 								continuationSdkOwnership?.token,
+ 								continuationSdkOwnership?.cohort,
+-								continuationSdkOwnership?.scope,
++								// Without this link, a to-do reminder after the fallback runs outside the prompt's
++								// lineage, and the prompt never ends.
++								continuationSdkOwnership?.scope ?? ownership?.handle.scope,
+ 								retryRemoteInput ||
+ 									this.#scopeRemoteInput(ownership?.handle.scope) ||
+ 									continuationSdkOwnership?.remote === true,

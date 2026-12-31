@@ -49,7 +49,9 @@ interface HarnessOptions {
 	thinkingLevel?: string;
 	targetThinkingLevel?: string;
 	noTarget?: boolean;
-	apiKey?: string | undefined;
+	/** The executor's configured selectors, and which of them have no API key. */
+	executor?: string[];
+	noKey?: string[];
 	activeTools?: string[];
 	stateMessages?: any[];
 	explicitEmptyTools?: boolean;
@@ -70,6 +72,7 @@ function harness(options: HarnessOptions = {}) {
 	const notices: string[] = [];
 	const logs: string[] = [];
 	const commits: Array<{ model: any; thinkingLevel?: string; options: any }> = [];
+	const chains: unknown[][] = [];
 	const activated: string[][] = [];
 	const aborts: number[] = [];
 	const state = { messages: [...(options.stateMessages ?? [])] };
@@ -101,25 +104,30 @@ function harness(options: HarnessOptions = {}) {
 		get thinkingLevel() {
 			return options.thinkingLevel ?? "high";
 		},
-		credentialSessionId: "cred",
-		modelRegistry: {
-			async getApiKey() {
-				return options.apiKey === undefined ? "key" : options.apiKey;
-			},
-		},
 		sessionManager: {
 			async flush() {
 				await options.flush?.();
 			},
 		},
-		resolveRoleModelWithThinking(role: string) {
+		async resolveRoleModelChain(role: string) {
 			expect(role).toBe("executor");
-			return options.noTarget
-				? { model: undefined, thinkingLevel: undefined }
-				: {
-						model: target,
-						thinkingLevel: "targetThinkingLevel" in options ? options.targetThinkingLevel : "high",
-					};
+			if (options.noTarget) return { entries: [], activeIndex: 0, skips: [] };
+			const thinkingLevel = "targetThinkingLevel" in options ? options.targetThinkingLevel : "high";
+			const entries = options.executor ?? [`${target.provider}/${target.id}`];
+			const activeIndex = entries.findIndex((entry) => !options.noKey?.includes(entry));
+			const skips = (activeIndex < 0 ? entries : entries.slice(0, activeIndex)).map((selector) => ({
+				selector,
+				reason: "unauthenticated",
+			}));
+			if (activeIndex < 0) return { entries, activeIndex: entries.length, skips };
+			const [provider = "", id = ""] = (entries[activeIndex] ?? "").replace(/:.*$/, "").split("/");
+			return { entries, model: { provider, id }, thinkingLevel, activeIndex, skips };
+		},
+		setConfiguredModelChain(...args: unknown[]) {
+			chains.push(["configure", ...args]);
+		},
+		seedDefaultFallbackResolution(...args: unknown[]) {
+			chains.push(["seed", ...args]);
 		},
 		async activateDiscoveredTools(names: string[]) {
 			activated.push(names);
@@ -129,6 +137,7 @@ function harness(options: HarnessOptions = {}) {
 		async setModelTemporary(committed: any, thinkingLevel?: string, commitOptions?: any) {
 			commits.push({ model: committed, thinkingLevel, options: commitOptions });
 			await options.commit?.();
+			chains.push(["model", committed.id]);
 		},
 		async abort() {
 			aborts.push(Date.now());
@@ -192,6 +201,7 @@ function harness(options: HarnessOptions = {}) {
 		steeringQueue,
 		logs,
 		commits,
+		chains,
 		activated,
 		aborts,
 		bind,
@@ -317,7 +327,7 @@ describe("the switch", () => {
 		const lane = await plannedLane({ env: { GAJAEWAY_LANE_SWITCH: "1" } });
 		await lane.end([result("edit")]);
 		expect(lane.commits).toHaveLength(1);
-		expect(lane.commits[0]?.model).toBe(lane.target);
+		expect(lane.commits[0]?.model).toEqual(lane.target);
 		expect(lane.commits[0]?.thinkingLevel).toBe("high");
 		expect(lane.commits[0]?.options).toEqual({
 			persistAsSessionDefault: true,
@@ -447,10 +457,38 @@ describe("skips", () => {
 	});
 
 	test("a missing API key is a skip, never a silent model change", async () => {
-		const lane = await plannedLane({ env: { GAJAEWAY_LANE_SWITCH: "1" }, apiKey: "" });
+		const lane = await plannedLane({ env: { GAJAEWAY_LANE_SWITCH: "1" }, noKey: ["executor/cheap"] });
 		await lane.end([result("edit")]);
 		expect(lane.commits).toHaveLength(0);
 		expect(skipOf(lane)).toBe("lane_model_switch skip missing_api_key: executor/cheap has no API key");
+		expect(lane.chains).toEqual([]);
+	});
+
+	test("the switch hands gjc the executor's whole list, levels included, after its own one-model list", async () => {
+		const executor = ["executor/cheap:high", "other/second:low", "third/last"];
+		const lane = await plannedLane({ env: { GAJAEWAY_LANE_SWITCH: "1" }, executor });
+		await lane.end([result("edit")]);
+		expect(lane.chains).toEqual([
+			["model", "cheap"],
+			["configure", "default", executor, "model_selection"],
+			["seed", 0, []],
+		]);
+	});
+
+	test("a first model without an API key is passed over for the next one", async () => {
+		const executor = ["executor/cheap:high", "other/second:low"];
+		const lane = await plannedLane({
+			env: { GAJAEWAY_LANE_SWITCH: "1" },
+			executor,
+			noKey: ["executor/cheap:high"],
+			targetThinkingLevel: "low",
+		});
+		await lane.end([result("edit")]);
+		expect(lane.commits).toMatchObject([{ model: { provider: "other", id: "second" }, thinkingLevel: "low" }]);
+		expect(lane.chains.slice(1)).toEqual([
+			["configure", "default", executor, "model_selection"],
+			["seed", 1, [{ selector: "executor/cheap:high", reason: "unauthenticated" }]],
+		]);
 	});
 
 	test("a persistence failure before the commit is a preparation skip", async () => {

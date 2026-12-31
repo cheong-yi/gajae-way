@@ -32,8 +32,16 @@ type Helper = "ok" | "fail" | "never";
 type Compact = "mid-run" | "overflow" | "after launch";
 const SUMMARY = "SUMMARY_OF_EARLIER_WORK";
 
-/** With `failure`, the lane plans on one model, switches, and the next model answers with that status. */
-function scriptedModel(helper: Helper, compact?: Compact, failure?: number) {
+/** The executor's list, and which of its models refuse. `planner` is the list the lane plans on. */
+interface Switch {
+	readonly planner?: readonly string[];
+	readonly executor: readonly string[];
+	readonly refuse: readonly string[];
+}
+const ONE_REFUSING: Switch = { executor: ["fake/fake"], refuse: ["fake"] };
+
+/** With `failure`, the lane plans on one model, switches, and the refusing models answer with that status. */
+function scriptedModel(helper: Helper, compact?: Compact, failure?: number, models = ONE_REFUSING) {
 	const calls: string[] = [];
 	let release: () => void = () => {};
 	const released = new Promise<void>((resolve) => (release = resolve));
@@ -106,9 +114,13 @@ function scriptedModel(helper: Helper, compact?: Compact, failure?: number) {
 				return reply("ready");
 			}
 			if (failure !== undefined) {
-				if (body.model === "fake") {
-					calls.push("worker-error");
+				if (models.refuse.includes(body.model)) {
+					calls.push("worker-error", `refused:${body.model}`);
 					return Response.json({ error: { message: "scripted outage", type: "server_error" } }, { status: failure });
+				}
+				if (body.model.startsWith("worker-")) {
+					calls.push(`answered:${body.model}`);
+					return reply(FINAL);
 				}
 				if (!calls.includes("plan")) {
 					calls.push("plan");
@@ -171,7 +183,7 @@ function scriptedModel(helper: Helper, compact?: Compact, failure?: number) {
 	return { calls, release, port: server.port };
 }
 
-async function liveLane(helper: Helper, compact?: Compact, failure?: number) {
+async function liveLane(helper: Helper, compact?: Compact, failure?: number, models = ONE_REFUSING) {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "aw-")));
 	cleanups.push(() => rm(root, { recursive: true, force: true }));
 	const agentDir = join(root, "agent");
@@ -189,16 +201,18 @@ async function liveLane(helper: Helper, compact?: Compact, failure?: number) {
 	git("init", "-q", "--bare", join(root, "origin.git"));
 	git("remote", "add", "origin", join(root, "origin.git"));
 	git("push", "-q", "-u", "origin", "main");
-	const model = scriptedModel(helper, compact, failure);
+	const model = scriptedModel(helper, compact, failure, models);
+	const provider = (name: string, keyEnv: string, ids: readonly string[]) =>
+		`  ${name}:\n    baseUrl: http://127.0.0.1:${model.port}/v1\n    apiKeyEnv: ${keyEnv}\n    api: openai-completions\n    auth: apiKey\n    models:\n${ids.map((id) => `      - id: ${id}\n        input: [text]\n        contextWindow: 100000\n        maxTokens: 4096\n`).join("")}`;
 	await writeFile(
 		join(agentDir, "models.yml"),
-		`providers:\n  fake:\n    baseUrl: http://127.0.0.1:${model.port}/v1\n    apiKeyEnv: FAKE_KEY\n    api: openai-completions\n    auth: apiKey\n    models:\n${["fake", "planner-a", "planner-b"].map((id) => `      - id: ${id}\n        input: [text]\n        contextWindow: 100000\n        maxTokens: 4096\n`).join("")}`,
+		`providers:\n${provider("fake", "FAKE_KEY", ["fake", "planner-a", "planner-b", "worker-b", "worker-c"])}${provider("keyless", "UNSET_KEY", ["worker-a"])}`,
 		{ mode: 0o600 },
 	);
 	await writeFile(
 		join(agentDir, "config.yml"),
 		// The shortest limits gjc accepts. The hard cap must outlast the idle limit to be told apart from it.
-		`modelRoles:\n  default: ${failure === undefined ? "fake/fake" : "[fake/planner-a, fake/planner-b]\ntask:\n  agentModelOverrides:\n    executor: [fake/fake]"}\nsdk:\n  promptDeadlineMs: 60000\n  promptMaxRuntimeMs: 100000\ncompaction:\n  keepRecentTokens: 1\n`,
+		`modelRoles:\n  default: ${failure === undefined ? "fake/fake" : `[${(models.planner ?? ["fake/planner-a", "fake/planner-b"]).join(", ")}]\ntask:\n  agentModelOverrides:\n    executor: [${models.executor.join(", ")}]`}\nsdk:\n  promptDeadlineMs: 60000\n  promptMaxRuntimeMs: 100000\ncompaction:\n  keepRecentTokens: 1\n`,
 	);
 	// Nothing else is inherited: a lane's shell carries the GJC_* paths of the live broker.
 	const env = {
@@ -474,6 +488,65 @@ for (const failure of [429, 500, 503])
 			const sessions = join(live.root, "agent", "sessions");
 			const file = (await readdir(sessions, { recursive: true })).find((name) =>
 				name.endsWith(`_${runtime.sessionId}.jsonl`),
+			);
+			expect(await readFile(join(sessions, file!), "utf8")).toContain("scripted outage");
+		},
+		180_000,
+	);
+
+for (const [name, models, expected] of [
+	[
+		"the first model refuses, the second finishes",
+		{ executor: ["fake/fake", "fake/worker-b"], refuse: ["fake"] },
+		{ refused: ["fake"], answered: "worker-b" },
+	],
+	[
+		"the lane planned on one model, the first refuses, the second finishes",
+		{ planner: ["fake/planner-a"], executor: ["fake/fake", "fake/worker-b"], refuse: ["fake"] },
+		{ refused: ["fake"], answered: "worker-b" },
+	],
+	[
+		"the first two refuse, the third finishes",
+		{ executor: ["fake/fake", "fake/worker-b", "fake/worker-c"], refuse: ["fake", "worker-b"] },
+		{ refused: ["fake", "worker-b"], answered: "worker-c" },
+	],
+	[
+		"every model refuses",
+		{ executor: ["fake/fake", "fake/worker-b"], refuse: ["fake", "worker-b"] },
+		{ refused: ["fake", "worker-b"], answered: undefined },
+	],
+	[
+		"the first model has no API key, the next is used",
+		{ executor: ["keyless/worker-a", "fake/worker-c"], refuse: [] },
+		{ refused: [], answered: "worker-c" },
+	],
+] as const)
+	liveTest(
+		`ordinary lane: provider error after the model switch, executor list: ${name}`,
+		async () => {
+			const live = await liveLane("ok", undefined, 429, models);
+			const started = await live.manager.start({ name: "a", text: "PARENT_TASK", cwd: live.repo, prewalk: true });
+			if (!started.started) throw new Error(`lane held: ${JSON.stringify(started)}`);
+			await until(
+				() => live.db.work.workAttemptGet(started.opRef)?.settledAt !== null,
+				() => describeAttempt(live, started.opRef),
+			);
+			const calls = live.model.calls.filter((call) => /^(refused|answered):/.test(call));
+			expect([...new Set(calls)]).toEqual([
+				...expected.refused.map((id) => `refused:${id}`),
+				...(expected.answered ? [`answered:${expected.answered}`] : []),
+			]);
+			const runtime = live.db.work.workAttemptGet(started.opRef)!;
+			if (expected.answered) {
+				expect(runtime.terminal?.reasonCode).toBe("end_turn");
+				expect(runtime.output).toMatchObject({ disposition: "available", excerpt: FINAL });
+				return;
+			}
+			expect(runtime.terminal?.status?.status).toBe("failed");
+			expect(JSON.parse(live.db.work.laneJobJson(runtime.jobId)!)).toMatchObject({ state: "awaiting_operator" });
+			const sessions = join(live.root, "agent", "sessions");
+			const file = (await readdir(sessions, { recursive: true })).find((entry) =>
+				entry.endsWith(`_${runtime.sessionId}.jsonl`),
 			);
 			expect(await readFile(join(sessions, file!), "utf8")).toContain("scripted outage");
 		},

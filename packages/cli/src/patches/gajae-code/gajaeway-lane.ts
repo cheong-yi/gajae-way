@@ -3,8 +3,8 @@
  *
  * Two behaviours, both only for a lane host:
  * - /prewalk (`GAJAEWAY_LANE_SWITCH=1`): a hidden plan nudge, a short todo list, then
- *   one switch to the executor role's model after the first edit that follows a
- *   successful `todo_write`. The checklist and the executor's plugin appendices are
+ *   one switch to the executor role's model list after the first edit that follows a
+ *   successful `todo_write`. gjc then falls back along that list as it does for a helper. The checklist and the executor's plugin appendices are
  *   steered with the switch and re-added after a compaction.
  * - no_progress (every lane): eight back-to-back tool calls with the same name,
  *   arguments and result stop the run, and the gateway records the terminal.
@@ -94,17 +94,24 @@ export interface LaneSession {
 	readonly taskDepth: number;
 	readonly model?: LaneModel;
 	readonly thinkingLevel?: string;
-	readonly credentialSessionId: string;
-	readonly modelRegistry: { getApiKey(model: LaneModel, sessionId?: string): Promise<string | undefined> };
 	readonly sessionManager: { flush(): Promise<void>; getCwd?(): string };
-	resolveRoleModelWithThinking(role: string): { model?: LaneModel; thinkingLevel?: string };
+	/** The role's configured selectors in order, and the first entry a helper of that role would use. */
+	resolveRoleModelChain(role: string): Promise<{
+		readonly entries: readonly string[];
+		readonly model?: LaneModel;
+		readonly thinkingLevel?: string;
+		readonly activeIndex: number;
+		readonly skips: Array<{ selector: string; reason: string }>;
+	}>;
 	activateDiscoveredTools(toolNames: string[]): Promise<string[]>;
 	isExplicitEmptyToolSelection(): boolean;
 	setModelTemporary(
 		model: LaneModel,
 		thinkingLevel?: string,
 		options?: { persistAsSessionDefault?: boolean; cause?: string; metadata?: Record<string, unknown> },
-	): Promise<void>;
+	): Promise<unknown>;
+	setConfiguredModelChain(role: string, entries: readonly string[], origin: string): void;
+	seedDefaultFallbackResolution(activeIndex: number, skips: Array<{ selector: string; reason: string }>): void;
 	abort(options?: { cause?: string; silent?: boolean }): Promise<void>;
 }
 
@@ -217,18 +224,16 @@ export function createLaneExtension(deps: LaneDeps): LaneExtension {
 		try {
 			await session.sessionManager.flush();
 			scrubPlanNudge(turn);
-			const target = session.resolveRoleModelWithThinking("executor");
+			const target = await session.resolveRoleModelChain("executor");
 			if (!target.model) {
+				const noKey = target.skips.filter((entry) => entry.reason === "unauthenticated").map((entry) => entry.selector);
+				if (noKey.length > 0) {
+					log("lane_model_switch skipped; keeping the current model: executor has no API key");
+					skip("missing_api_key", `${noKey.join(", ")} has no API key`);
+					return;
+				}
 				log("lane_model_switch executor assignment is missing; keeping the current model");
 				skip("no_executor_model", "the executor role resolved no model");
-				return;
-			}
-			const apiKey = await session.modelRegistry
-				.getApiKey(target.model, session.credentialSessionId)
-				.catch(() => undefined);
-			if (!apiKey) {
-				log("lane_model_switch skipped; keeping the current model: executor has no API key");
-				skip("missing_api_key", `${target.model.provider}/${target.model.id} has no API key`);
 				return;
 			}
 			const current = session.model;
@@ -251,6 +256,10 @@ export function createLaneExtension(deps: LaneDeps): LaneExtension {
 			});
 			stage = "committed";
 			switched = true;
+			// setModelTemporary records a one-model list. The executor's own list replaces it, so a
+			// provider that refuses is followed by the next model instead of ending the lane.
+			session.setConfiguredModelChain("default", target.entries, "model_selection");
+			session.seedDefaultFallbackResolution(target.activeIndex, target.skips);
 			steer(CHECKLIST_TYPE, await handoffText());
 			log(`${marker.reason}: switched after the first ${actionTool} result`);
 		} catch (error) {
@@ -261,7 +270,7 @@ export function createLaneExtension(deps: LaneDeps): LaneExtension {
 			} else if (stage === "prepare") {
 				log(`lane_model_switch failed before the switch; keeping the current model: ${String(error)}`);
 				skip("preparation_failed", detail);
-			} else log(`lane_model_switch checklist after the switch failed; the switch stands: ${String(error)}`);
+			} else log(`lane_model_switch a step after the switch failed; the switch stands: ${String(error)}`);
 		}
 	};
 

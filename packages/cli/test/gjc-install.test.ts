@@ -245,17 +245,16 @@ test("installing into one home and moving it still loads the executor guidance",
 			taskDepth: 0,
 			model: { provider: "planner", id: "strong" },
 			thinkingLevel: "high",
-			credentialSessionId: "cred",
-			modelRegistry: {
-				async getApiKey() {
-					return "key";
-				},
-			},
 			sessionManager: { async flush() {}, getCwd: () => "/workspace" },
-			resolveRoleModelWithThinking: () => ({
+			resolveRoleModelChain: async () => ({
+				entries: ["executor/cheap:high"],
 				model: { provider: "executor", id: "cheap" },
 				thinkingLevel: "high",
+				activeIndex: 0,
+				skips: [],
 			}),
+			setConfiguredModelChain() {},
+			seedDefaultFallbackResolution() {},
 			async activateDiscoveredTools(names: string[]) {
 				return names;
 			},
@@ -517,11 +516,9 @@ test("an existing pin with a stale receipt is not reused", async () => {
 			"patch",
 			"patch",
 			"patch",
-			"patch",
-			"patch",
 			expect.stringMatching(/gjc$/),
 		]);
-		expect(await readlink(layout.gjcCurrent)).toMatch(/^0\.24\.1\+[0-9a-f]{8}$/);
+		expect(await readlink(layout.gjcCurrent)).toMatch(/^0\.24\.3\+[0-9a-f]{8}$/);
 		expect(await readFile(join(layout.gjcCurrent, ".lane-switch-patch.sha256"), "utf8")).toBe(await combinedDigest());
 		expect(describeGjcCopy(directory)).toContain(
 			`names the repaired folder gjc/${await readlink(layout.gjcCurrent)}: official version 0.24.3 `,

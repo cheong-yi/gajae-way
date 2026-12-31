@@ -167,7 +167,7 @@
  			let cancelled = false;
 --- a/coding-agent/src/session/agent-session.ts
 +++ b/coding-agent/src/session/agent-session.ts
-@@ -9095,6 +9095,33 @@
+@@ -9095,6 +9095,54 @@
  		return this.#workflowGateToolRestoration;
  	}
  
@@ -198,10 +198,31 @@
 +		if (!bound) throw new Error("GAJAEWAY_LANE_POLICY=1 but the lane policy extension did not bind");
 +	}
 +
++	/**
++	 * A task role's whole configured model list and its first usable entry. The list and the
++	 * rules for passing over an entry are the ones a helper of that role is started with.
++	 */
++	async resolveRoleModelChain(role: string) {
++		const entries = resolveConfiguredModelPatterns(this.getAgentModelOverrides()[role], this.settings);
++		const resolution = await resolveModelChainWithAuth(
++			entries,
++			this.#modelRegistry,
++			this.settings,
++			this.credentialSessionId,
++			{
++				managedFallback: true,
++				canonicalSessionId: this.sessionId,
++				chatRoleFilter: "chat",
++				...(this.hasSessionAgentModelOverride(role) ? {} : (this.#persistedModelProfileAliasIntent(role) ?? {})),
++			},
++		);
++		return { entries, ...resolution };
++	}
++
  	/** Model registry for API key resolution and model discovery */
  	get modelRegistry(): ModelRegistry {
  		return this.#modelRegistry;
-@@ -32180,6 +32207,8 @@
+@@ -32180,6 +32228,8 @@
  			preserveGlobalProfile?: boolean;
  			cause?: ModelChangeCause;
  			reason?: TemporaryModelReason;
@@ -210,7 +231,7 @@
  			providerSessionScope?: TemporaryProviderSessionScope;
  			signal?: AbortSignal;
  			shouldMutate?: () => boolean;
-@@ -32393,6 +32422,7 @@
+@@ -32393,6 +32443,7 @@
  				this.sessionManager.appendModelChange(
  					`${model.provider}/${model.id}`,
  					options?.persistAsSessionDefault ? "default" : "temporary",
@@ -218,7 +239,7 @@
  				);
  			}
  			// A run-scoped CLI override and a rollback to a captured model are not usage
-@@ -41487,7 +41517,26 @@
+@@ -41487,7 +41538,26 @@
  					throw err;
  				}
  				if (Date.now() >= deadline) {
