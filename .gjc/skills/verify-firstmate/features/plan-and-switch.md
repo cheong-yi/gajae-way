@@ -12,6 +12,7 @@ Current mechanism. The behaviour is the lane policy extension `packages/cli/src/
 - `plan-same-session` plans and then edits in the lane session. It does not hand the files to a child agent.
 - `switch-once` records one `lane_model_switch` line at the first completed turn whose batch holds a successful `edit`, `write`, `apply_patch` or `ast_edit` result, once a successful `todo_write` has opened the switch gate. No edit is refused before that. A `bash` run never triggers the switch. On failure the lane logs a warn line, keeps the current model, and does not retry.
 - `cheap-finishes` runs the check and the commit after that switch.
+- `refused-model-moves-on` gives the switched lane the executor role's whole configured model list, each entry with its thinking level, as a helper gets. When the first model refuses, the next one answers and the lane finishes. When every model refuses, the attempt fails with the provider's error. The live test in `await-hold-check.sh` covers it with a scripted model. A drive needs a model that really refuses: put it first in the executor list of the test home's `config.yml` and `models.yml`, run one prewalk lane and one lane that starts one executor helper, then restore both files byte for byte.
 - `public-end-after-switch` ends the public attempt after the switch, with a receipt and `end_turn`.
 
 ## How to get to it (user POV)

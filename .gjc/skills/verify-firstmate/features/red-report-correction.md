@@ -9,6 +9,7 @@ After a FirstMate lane's pushed branch has an open pull request and its checks g
 - `correction-id-in-pane-only` puts the `messageId` instruction in the pane's inbox copy only. The chat fallback and lane-parent copies carry the evidence without it.
 - `check-driven-admit` admits the pane's correction when its `messageId` is the report's, and refuses one whose `messageId` is not that report (`correction_conflict`).
 - `bound-spent-on-start` spends the hard checks bound only once the correction attempt starts, and refuses the next with `checks_correction_bound` after two.
+- `no-offer-when-spent` leaves the correction instruction out of the red report once both checks corrections are used, and says that none is left. A correction from an owner wake does not count as check-driven.
 - `refused-send-refund` returns the slot when the session refused the correction's send and that refusal proves the send never arrived. The pane can retry under the same report id. A `client_ref_conflict` or an answer the session did not give proves nothing, and the slot stays spent. Unit tests only.
 - `red-green-done` lets a correction that fixes the failing check settle native `done` on the new head.
 
