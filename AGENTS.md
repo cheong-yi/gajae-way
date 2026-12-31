@@ -8,6 +8,14 @@ GJC pin on an upstream merge: the merged pin in `packages/gateway/package.json` 
 Monitor notes are one-way by default: since upstream #815 an omitted `reportTo` follows the delivery channel, so the channel persona answers its own watcher note. The fork keeps the `gajaeway monitors add` persona guidance in `packages/gateway/src/server/server.ts` defaulting to `"reportTo": null` unless the assistant should act on each note, verify-firstmate's `pr-watch-monitor` spec sets `"reportTo": null`, and the upstream default in `packages/gateway/src/monitors/registry.ts` stays unchanged.
 Keep each `.gjc/skills/verify-*/` skill honest with `/maintain-verification-skill`. One verification skill per app, with one feature file per user-facing behavior. A pass on one feature file does not cover the others. Do not edit product code to make a failed drive look passed.
 
+## Releases
+
+- A change reaches production only in this order. A lane commits it locally on `dev` and runs the full suite. It installs on the test home, called Promy, restarting only the test home's own broker and gateway, and passes the full verify-firstmate there. A fresh read-only reviewer then checks the diff. After that, the owner's go pushes `dev` and swaps production; one message may give both gos when it names both actions and the head.
+- Merging a finished branch into local `dev` is lane work, not a gated merge; the gate is the push.
+- Branch builds may go on Promy as trials. The release run uses a merged local `dev` head, and the reviewer, the push and the swap name that head. Commits that land on `dev` later wait for their own run; push that head by its hash, not by the branch. The swap refuses unless both new program files match, byte for byte, the ones Promy is running.
+- Restart Promy only when it is idle. Conversations run on it, so before an install or restart, wait for active turns to settle (or tell the affected conversations first), and batch installs instead of restarting repeatedly.
+- The production swap runs out of turn as a transient unit, with a fresh database backup, health checks and automatic rollback. Never skip Promy. Each go covers one named head.
+
 ## Repeating checks after a small fix
 
 After a fix on a head that already passed the full suite and the full verify-firstmate, repeat only the checks this table maps to the changed files. List them with `git diff --name-only <that head> HEAD`. A file that matches several rows needs all of them. **If any changed file matches no row, run the full suite and the full verify-firstmate.** The rule also holds for the release run. A head with no fully checked head before it always gets the full run.
