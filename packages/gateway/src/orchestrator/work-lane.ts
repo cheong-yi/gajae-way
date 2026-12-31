@@ -3184,7 +3184,7 @@ export class WorkLaneManager {
 						this.#assertFollowUpOpen(assignment.name);
 						this.#options.lanes.assertAdmission(assignment.name);
 						this.#assertCorrectionPredecessor(evidence);
-						const checkDriven = this.#isChecksCorrection(assignment.taskId, cause.priorOpRef);
+						const checkDriven = this.#isChecksCorrection(assignment, cause);
 						this.#assertCorrectionBound(assignment, "checks", checkDriven);
 						this.#assertCorrectionBound(assignment, "monitor", this.#isMonitorCorrection(assignment, cause.messageId));
 						const started = await this.#startLocked(
@@ -3193,7 +3193,8 @@ export class WorkLaneManager {
 							{ parent: this.#workerParent(assignment), firstmate: evidence },
 						);
 						// The red cycle is answered once its correction is running; the bound stays spent.
-						if (checkDriven && started.started) this.#db.work.firstmate.clearChecksRed(assignment.taskId);
+						if (started.started && this.#db.work.firstmate.checksRed(assignment.taskId)?.opRef === cause.priorOpRef)
+							this.#db.work.firstmate.clearChecksRed(assignment.taskId);
 						return started;
 					}),
 				),
@@ -3202,7 +3203,8 @@ export class WorkLaneManager {
 	}
 	/**
 	 * A correction that answers the task's recorded red cycle is check-driven; its attempt spends one
-	 * slot of the task's hard checks bound, which outlives the settled cycle. A monitor-report
+	 * slot of the task's hard checks bound, which outlives the settled cycle. One the owning FirstMate
+	 * persona's recorded wake authorizes is not, even while the red cycle is open. A monitor-report
 	 * correction spends its own separate bound. A correction for anything else spends nothing. This
 	 * only refuses a full bound before any bind; the spend itself is recorded with the attempt.
 	 */
@@ -3213,9 +3215,28 @@ export class WorkLaneManager {
 			`${budget}_correction_bound`,
 		);
 	}
-	#isChecksCorrection(taskId: string, priorOpRef: string): boolean {
-		const red = this.#db.work.firstmate.checksRed(taskId);
-		return red !== undefined && red.opRef === priorOpRef;
+	/**
+	 * The gateway decides this from its own wake record, never from what the caller says. The wake must
+	 * be newer than the start of the attempt that went red, so the pane cannot name an older one, and
+	 * one message id authorizes one correction. Everything else that continues a red attempt is check-driven.
+	 */
+	#isChecksCorrection(
+		assignment: FirstmateAssignment,
+		cause: Extract<FirstmatePrepare["cause"], { kind: "correction" }>,
+	): boolean {
+		if (this.#db.work.firstmate.checksRed(assignment.taskId)?.opRef !== cause.priorOpRef) return false;
+		const pane = readLanePane(this.#db, assignment.name);
+		const redAttempt = this.#db.work.workAttemptGet(cause.priorOpRef);
+		return !(
+			pane &&
+			redAttempt &&
+			this.#db.inbox.wakeRecorded(
+				originKey(pane.childOrigin),
+				originKey(assignment.thread),
+				cause.messageId,
+				redAttempt.startedAt,
+			)
+		);
 	}
 	#isMonitorCorrection(assignment: FirstmateAssignment, messageId: string): boolean {
 		const pane = readLanePane(this.#db, assignment.name);
@@ -3244,7 +3265,7 @@ export class WorkLaneManager {
 		const { taskId } = firstmate.assignment;
 		const driven =
 			budget === "checks"
-				? this.#isChecksCorrection(taskId, firstmate.cause.priorOpRef)
+				? this.#isChecksCorrection(firstmate.assignment, firstmate.cause)
 				: this.#isMonitorCorrection(firstmate.assignment, firstmate.cause.messageId);
 		if (!driven) return;
 		const owner = this.#db.work.firstmate;

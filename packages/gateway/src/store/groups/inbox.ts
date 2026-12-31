@@ -2044,13 +2044,13 @@ export class InboxGroup {
 	 * sent for its message `sourceMessageId`. Only the gateway writes `wake:` rows and their
 	 * handoff provenance; a platform message can never carry either.
 	 */
-	wakeRecorded(targetOriginKey: string, sourceOriginKey: string, sourceMessageId: string): boolean {
+	wakeRecorded(targetOriginKey: string, sourceOriginKey: string, sourceMessageId: string, since = ""): boolean {
 		return (
 			this.#db
 				.prepare(
-					"SELECT 1 FROM inbound_messages WHERE origin_key = ? AND message_id LIKE 'wake:%' AND (CASE WHEN json_valid(engagement_json) THEN json_extract(engagement_json, '$.handoff.sourceOriginKey') END) = ? AND (CASE WHEN json_valid(engagement_json) THEN json_extract(engagement_json, '$.handoff.sourceMessageId') END) = ? LIMIT 1",
+					"SELECT 1 FROM inbound_messages WHERE origin_key = ? AND message_id LIKE 'wake:%' AND (CASE WHEN json_valid(engagement_json) THEN json_extract(engagement_json, '$.handoff.sourceOriginKey') END) = ? AND (CASE WHEN json_valid(engagement_json) THEN json_extract(engagement_json, '$.handoff.sourceMessageId') END) = ? AND received_at >= ? LIMIT 1",
 				)
-				.get(targetOriginKey, sourceOriginKey, sourceMessageId) !== null
+				.get(targetOriginKey, sourceOriginKey, sourceMessageId, since) !== null
 		);
 	}
 

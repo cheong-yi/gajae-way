@@ -9949,6 +9949,54 @@ test("FirstMate check-driven corrections stop at the hard bound", async () => {
 	expect(copies.at(-1)?.body).not.toContain("worth it");
 });
 
+test("an owner wake's correction of a red attempt spends no check-driven slot, with slots left or none", async () => {
+	const { f, original } = await redChecksFixture(621);
+	const pane = paneSessionId(f);
+	const paneRef = workerParent(f.assignment);
+	const ownerKey = originKey(f.assignment.thread);
+	const { taskId } = f.assignment;
+	const settleRed = async (opRef: string, count: number) => {
+		f.port.complete(opRef, "changed");
+		await until(() => f.job().state === "awaiting_checks");
+		await pollUntil(f, () => f.job().state === "attempt_ended");
+		expect(f.owner.checksRed(taskId)?.opRef).toBe(opRef);
+		expect(f.owner.corrections("checks", taskId)).toBe(count);
+	};
+	const correct = async (prior: string, messageId: string) => {
+		const result = await f.manager.startFirstmateCorrection(correctionInput(f, prior, messageId), pane);
+		if (!result.started) throw new Error("unexpected correction hold");
+		return result.opRef;
+	};
+	// Slots left: the owner's addition answers no report, so it spends nothing and ends the red cycle.
+	recordWake(f, paneRef, ownerKey, "owner-addition-1");
+	let prior = await correct(original.opRef, "owner-addition-1");
+	expect(f.owner.corrections("checks", taskId)).toBe(0);
+	expect(f.owner.checksRed(taskId)).toBeUndefined();
+	await settleRed(prior, 0);
+	recordWake(f, paneRef, ownerKey, "old-wake");
+	for (const [index, name] of ["one", "two"].entries()) {
+		const answered = await f.manager.startFirstmateCorrection(correctionInput(f, prior, `answer-${name}`));
+		if (!answered.started) throw new Error("unexpected correction hold");
+		prior = answered.opRef;
+		await settleRed(prior, index + 1);
+	}
+	// None left: a made-up id, someone else's wake and a wake older than the red attempt stay bound.
+	recordWake(f, paneRef, "discord/thread/someone-else/parent=cockpit", "other-wake");
+	for (const messageId of ["made-up", "other-wake", "old-wake"])
+		await expect(
+			f.manager.startFirstmateCorrection(correctionInput(f, prior, messageId)),
+			messageId,
+		).rejects.toMatchObject({ detail: { reason: "checks_correction_bound" } });
+	// The pane cannot reuse a wake it already spent, either.
+	await expect(
+		f.manager.startFirstmateCorrection(correctionInput(f, prior, "owner-addition-1"), pane),
+	).rejects.toMatchObject({ detail: { reason: "correction_conflict" } });
+	recordWake(f, paneRef, ownerKey, "owner-addition-2");
+	prior = await correct(prior, "owner-addition-2");
+	expect(f.owner.attempt(prior)?.cause).toMatchObject({ kind: "correction", messageId: "owner-addition-2" });
+	expect(f.owner.corrections("checks", taskId)).toBe(2);
+});
+
 /** The failed-checks reports the pane received, oldest first. */
 function redReports(f: Awaited<ReturnType<typeof firstmateFixture>>): string[] {
 	const rows = f.db.core
