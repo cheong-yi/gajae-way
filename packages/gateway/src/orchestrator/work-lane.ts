@@ -3299,7 +3299,12 @@ export class WorkLaneManager {
 		const runtime = this.#db.work.workAttemptGet(priorOpRef);
 		if (!job || !attempt || !runtime || runtime.settledAt === null || !workAttemptStopCorrectable(attempt, runtime))
 			return false;
-		if (await this.#provenExecutionEnd(job, attempt)) return true;
+		if (await this.#provenExecutionEnd(job, attempt)) {
+			// The turn's end does not end its helpers, and one of them could still edit this checkout.
+			const helpers = await this.#runningHelperJobs(attempt.sessionId, job.lane.worktreePath);
+			if (helpers.outcome === "known") return helpers.jobs.length === 0;
+			return await this.#sessionProvenGone(attempt.sessionId, job.lane.worktreePath);
+		}
 		// Neither terminal carries a receipt: gjc aborts a no-progress run before a final message, and a
 		// provider error replaces that message. The end is proven when the broker names this turn
 		// terminal and the host runs no turn and no job.

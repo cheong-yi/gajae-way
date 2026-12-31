@@ -10119,6 +10119,49 @@ for (const reason of ["no_progress", "sdk_failed"] as const)
 		await until(() => f.job().state === "attempt_ended");
 	});
 
+for (const [helpers, admitted] of [
+	["one live helper", false],
+	["an unreadable helper list", false],
+	["an unreadable helper list and an exited host", true],
+	["no helper", true],
+] as const)
+	test(`a FirstMate correction of a worker that stopped on an error with its receipt present and ${helpers} is ${admitted ? "admitted" : "refused"}`, async () => {
+		const f = await firstmateFixture();
+		const original = await startWorker(f);
+		const status = f.port.status.bind(f.port);
+		f.port.status = async (query) => {
+			const report = await status(query);
+			return report.status.status === "failed"
+				? { ...report, status: { ...report.status, receiptState: "present" } }
+				: report;
+		};
+		f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "invalid_evidence" });
+		f.port.fail(original.opRef, "stopped");
+		await until(() => f.db.work.workAttemptGet(original.opRef)?.settledAt != null);
+		await f.port.runExclusive(workSessionKey(f.assignment.name), async () => {});
+		if (helpers === "one live helper")
+			f.port.hostJobs.set(original.sessionId, [{ id: "0-Helper", type: "task", label: "helper" }] as never);
+		if (helpers.startsWith("an unreadable"))
+			f.port.beforeRunningJobs = async () => {
+				throw new Error("jobs unavailable");
+			};
+		if (helpers.endsWith("exited host")) f.port.setHostExited(original.sessionId, true);
+		const input = correctionInput(f, original.opRef);
+		if (admitted) {
+			expect(await f.manager.startFirstmateCorrection(input)).toMatchObject({ started: true });
+			return;
+		}
+		await withoutFirstmateEffects(f, async () => {
+			await expect(f.manager.startFirstmateCorrection(input)).rejects.toMatchObject({
+				detail: { reason: "correction_predecessor_not_settled" },
+			});
+		});
+		// Once the helper is done, the same correction starts.
+		f.port.hostJobs.delete(original.sessionId);
+		f.port.beforeRunningJobs = undefined;
+		expect(await f.manager.startFirstmateCorrection(input)).toMatchObject({ started: true });
+	});
+
 test("a FirstMate correction still refuses an attempt that ended terminal_uncertain", async () => {
 	const f = await firstmateFixture({ heldWaitLimitMs: 30, pollMs: 5 });
 	f.port.abortTurn = async (input) => {
