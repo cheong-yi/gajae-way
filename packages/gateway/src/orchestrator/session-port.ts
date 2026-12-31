@@ -53,6 +53,7 @@ import {
 	locateSavedTranscript,
 	readFailedTransportCause,
 	readFailedTurnEvidence,
+	readProviderErrorRecorded,
 	searchSavedTranscript,
 } from "./failed-turn-evidence";
 import { gjcMaySupportSessionExitReceipts, isSessionGoneCode } from "./gjc-contract";
@@ -436,6 +437,8 @@ export interface SessionPort {
 	}): Promise<TerminateHostOutcome>;
 	/** Recognized current-session provider failure, never authorization to replay an operation. */
 	failedTurnEvidence?(input: FailedTurnEvidenceInput): Promise<FailedTurnEvidence | undefined>;
+	/** True only when this session's transcript holds a provider error as the end of that same turn. */
+	providerErrorRecorded?(input: FailedTurnEvidenceInput): Promise<boolean>;
 	/** Transport failure cause from the same session transcript. */
 	failedTransportCause?(input: FailedTurnEvidenceInput): Promise<FailedTransportCause | undefined>;
 	/** Restores a saved, non-deleted session through `session.resume`; it never creates a replacement. */
@@ -764,7 +767,12 @@ export type WorkerOutputPartial = Omit<WorkerOutputEvidence, "provenance" | "ter
 
 export type WorkerOutputResult =
 	| ({ readonly status: "proven" } & WorkerOutputEvidence)
-	| { readonly status: "absent"; readonly code: "output_pending" | "transport_error" }
+	| {
+			readonly status: "absent";
+			readonly code: "output_pending" | "transport_error";
+			/** The broker answered for this same operation that it failed and has no receipt. */
+			readonly failedWithoutReceipt?: true;
+	  }
 	| {
 			readonly status: "unavailable";
 			readonly code: "output_unavailable" | "invalid_evidence" | "identity_mismatch" | "incomplete_body" | "cancelled";
@@ -1167,6 +1175,13 @@ export class BrokerSessionPort implements SessionPort {
 		const evidence = await readFailedTurnEvidence(this.#authority.canonicalAgentDir, input);
 		this.#assertOwned(input);
 		return evidence;
+	}
+
+	async providerErrorRecorded(input: FailedTurnEvidenceInput): Promise<boolean> {
+		this.#assertOwned(input);
+		const recorded = await readProviderErrorRecorded(this.#authority.canonicalAgentDir, input);
+		this.#assertOwned(input);
+		return recorded;
 	}
 
 	async #safe<T>(work: () => Promise<T>): Promise<T> {
@@ -3767,7 +3782,11 @@ export function parseWorkerOutputResponse(
 	// budget; malformed states and unproven content remain fail-closed.
 	if (result.status === "failed")
 		return result.content === undefined && result.textSummary === undefined
-			? { status: "absent", code: "output_pending" }
+			? {
+					status: "absent",
+					code: "output_pending",
+					...(result.receiptState === "missing" ? { failedWithoutReceipt: true } : {}),
+				}
 			: { status: "unavailable", code: "invalid_evidence" };
 	const content = workerRecord(result.content);
 	if (!content) {

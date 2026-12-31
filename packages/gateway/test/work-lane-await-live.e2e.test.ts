@@ -298,7 +298,7 @@ async function liveLane(helper: Helper, compact?: Compact, failure?: number) {
 
 type Live = Awaited<ReturnType<typeof liveLane>>;
 
-async function start(live: Live, firstmate: boolean): Promise<string> {
+async function start(live: Live, firstmate: boolean, prewalk?: boolean): Promise<string> {
 	const text = "PARENT_TASK: launch the helper, then reply.";
 	if (!firstmate) {
 		const started = await live.manager.start({ name: "a", text, cwd: live.repo });
@@ -349,7 +349,7 @@ async function start(live: Live, firstmate: boolean): Promise<string> {
 			repo: live.repo,
 		}),
 	);
-	const started = await live.manager.start({ name: "a", text, cwd: path, resume: false, callerSessionId });
+	const started = await live.manager.start({ name: "a", text, cwd: path, resume: false, callerSessionId, prewalk });
 	if (!started.started) throw new Error(`lane held: ${JSON.stringify(started)}`);
 	expect(live.db.work.firstmate.attempt(started.opRef)).toBeDefined();
 	return started.opRef;
@@ -476,6 +476,24 @@ for (const failure of [429, 500, 503])
 				name.endsWith(`_${runtime.sessionId}.jsonl`),
 			);
 			expect(await readFile(join(sessions, file!), "utf8")).toContain("scripted outage");
+		},
+		180_000,
+	);
+
+for (const failure of [400, 429, 500, 503])
+	liveTest(
+		`FirstMate round: a provider error (${failure}) is reported without the ten-minute receipt hold`,
+		async () => {
+			const live = await liveLane("ok", undefined, failure);
+			const opRef = await start(live, true, true);
+			await until(
+				() => live.db.work.workAttemptGet(opRef)?.settledAt !== null,
+				() => describeAttempt(live, opRef),
+			);
+			const runtime = live.db.work.workAttemptGet(opRef)!;
+			expect(runtime.terminal?.status?.status).toBe("failed");
+			expect(runtime.output).toMatchObject({ disposition: "unavailable", reads: 3 });
+			expect(JSON.parse(live.db.work.laneJobJson(runtime.jobId)!)).toMatchObject({ state: "awaiting_operator" });
 		},
 		180_000,
 	);

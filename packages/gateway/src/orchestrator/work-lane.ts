@@ -152,6 +152,7 @@ import {
 	SessionUnresumableError,
 	type WorkerOutputEvidence,
 	type WorkerOutputPartial,
+	type WorkerOutputResult,
 } from "./session-port";
 import type { SessionPrincipal } from "./session-principal";
 import { SweepLimiter } from "./sweep-limiter";
@@ -919,6 +920,8 @@ export class WorkLaneManager {
 	readonly #port: SessionPort;
 	readonly #sweep: SweepLimiter;
 	readonly #observers = new Map<string, Observer>();
+	/** Directives added since this gateway started: no restart can have come between the add and its delivery. */
+	readonly #directivesAddedHere = new Set<string>();
 	/** Includes dropped observers no longer reachable through #observers. */
 	readonly #observerDisposals = new Set<Promise<void>>();
 	/** Consecutive reconciliation failures per open attempt; cleared by a successful tick or settlement. */
@@ -5563,6 +5566,7 @@ export class WorkLaneManager {
 			if (!target || (scope !== OWNER_DIRECTIVE_SCOPE && target.scope !== scope))
 				throw new ProtocolError("invalid_params", "unknown work directive", { reasonCode: "unknown_directive", id });
 			this.#db.core.metaDelete(`${DIRECTIVE_KEY_PREFIX}${id}`);
+			this.#directivesAddedHere.delete(id);
 			return { directives: visible() };
 		}
 		if (action !== "add") invalid("action");
@@ -5593,6 +5597,7 @@ export class WorkLaneManager {
 			}
 			return { directive: inserted, attempts: targets };
 		});
+		this.#directivesAddedHere.add(directive.id);
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
 		for (const [name, opRef] of attempts) {
 			try {
@@ -5761,8 +5766,11 @@ export class WorkLaneManager {
 		for (const [clientRef, group] of groups) {
 			const delivery: DirectiveDeliveryRecord = { state: "pending", provenance: "steer", clientRef };
 			this.#writeDelivery(opRef, group, delivery);
+			// The observer can deliver a directive before its add does. Both must send the same text:
+			// gjc replays a repeated clientRef only when its text is unchanged.
+			const kind = group.every(({ id }) => this.#directivesAddedHere.has(id)) ? "new" : mode;
 			try {
-				const result = await this.#steerAttempt(name, opRef, directiveText(group, mode), clientRef);
+				const result = await this.#steerAttempt(name, opRef, directiveText(group, kind), clientRef);
 				if (result.steered) this.#writeDelivery(opRef, group, { ...delivery, state: "confirmed" });
 				else reason ??= result.reason;
 				last = result;
@@ -7120,7 +7128,8 @@ export class WorkLaneManager {
 			// read (reply record missing, read timeout) is not output loss. The attempt stays open
 			// and is re-read at a slow bounded rate, so nobody approves an outcome nobody
 			// saw and a late receipt still settles it. A definitive answer ends the reads, and so does
-			// the first read at or after the hold limit. Both recorded times survive a restart.
+			// the first read at or after the hold limit, or one that finds the turn's saved provider error.
+			// Both recorded times survive a restart.
 			// A turn gjc stopped at its deadline is a known failure, so it gets the ordinary budget.
 			const holdUncertain =
 				runtime.terminal?.reasonCode !== "prompt_deadline_exceeded" &&
@@ -7162,6 +7171,15 @@ export class WorkLaneManager {
 				});
 				if (!claimed) return;
 				runtime = claimed;
+				// No reply can follow a provider error that ended this same turn. Look for the error before the
+				// read, so a receipt that arrives meanwhile is still found.
+				const providerError =
+					holdUncertain &&
+					!holdOutputBudget &&
+					reads >= 3 &&
+					holdRemainingMs > 0 &&
+					(await this.#endedOnProviderError(runtime));
+				if (!this.#writeCurrent(observer)) return;
 				const result = await this.#port
 					.fetchWorkerOutput({
 						sessionId: runtime.sessionId,
@@ -7173,7 +7191,7 @@ export class WorkLaneManager {
 						isCurrent: () => this.#writeCurrent(observer),
 						...(observer.tail ? { relay: observer.tail } : {}),
 					})
-					.catch(() => ({ status: "absent" as const, code: "transport_error" as const }));
+					.catch((): WorkerOutputResult => ({ status: "absent", code: "transport_error" }));
 				if (!this.#writeCurrent(observer)) return;
 				if (result.status === "proven") {
 					const proof = {
@@ -7229,10 +7247,15 @@ export class WorkLaneManager {
 								nextReadAt: null,
 							},
 						}) ?? runtime;
-				} else if (holdOutputBudget || reads < 3 || (holdUncertain && holdRemainingMs > 0)) return;
+				} else if (holdOutputBudget || reads < 3) return;
 				else if (holdUncertain) {
+					// Only the answer that this operation failed without a receipt ends the hold early.
+					const early = holdRemainingMs > 0;
+					if (early && !(providerError && result.failedWithoutReceipt)) return;
 					receiptExpired = true;
-					console.error(`work_receipt_hold_expired opRef=${runtime.opRef} reason=${runtime.terminal?.reasonCode}`);
+					console.error(
+						`work_receipt_hold_${early ? "provider_error" : "expired"} opRef=${runtime.opRef} reason=${runtime.terminal?.reasonCode}`,
+					);
 				} else {
 					runtime =
 						this.#updateAttempt(runtime.opRef, runtime.version, {
@@ -7248,6 +7271,28 @@ export class WorkLaneManager {
 		}
 		if (!proofPending && (receiptExpired || runtime.output.disposition !== "pending"))
 			await this.#settle(observer, runtime, receiptExpired);
+	}
+	/**
+	 * Whether the failed turn of this attempt ended on a provider error and no helper is left that
+	 * could still bring a reply. Anything unclear is a no.
+	 */
+	async #endedOnProviderError(runtime: WorkAttemptRuntime): Promise<boolean> {
+		const status = runtime.terminal?.status;
+		if (status?.status !== "failed" || status.startedAt === undefined || status.terminalAt === undefined) return false;
+		try {
+			const recorded = await this.#port.providerErrorRecorded?.({
+				sessionId: runtime.sessionId,
+				repo: runtime.cwd,
+				startedAtMs: status.startedAt,
+				terminalAtMs: status.terminalAt,
+			});
+			if (recorded !== true) return false;
+			const helpers = await this.#runningHelperJobs(runtime.sessionId, runtime.cwd);
+			return helpers.outcome === "known" && helpers.jobs.length === 0;
+		} catch (error) {
+			console.error(`work_provider_error_read_error opRef=${runtime.opRef} reason=${failureReason(error)}`);
+			return false;
+		}
 	}
 	/**
 	 * Runs the configured completion check for a completed `work.start` attempt.
@@ -7396,7 +7441,7 @@ export class WorkLaneManager {
 		}
 	}
 	/**
-	 * `receiptExpired` settles a FirstMate attempt whose hold ran out with its output still pending.
+	 * `receiptExpired` settles a FirstMate attempt whose hold ended with its output still pending.
 	 * The output and the end state are written together, so a crash cannot leave a completed attempt.
 	 */
 	async #settle(observer: Observer, runtime: WorkAttemptRuntime, receiptExpired: boolean): Promise<void> {

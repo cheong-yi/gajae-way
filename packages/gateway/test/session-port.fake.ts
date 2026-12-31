@@ -620,6 +620,15 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.failureEvidence.get(input.sessionId);
 	}
 
+	/** Sessions whose saved transcript ends the asked turn on a provider error. */
+	readonly providerErrors = new Set<string>();
+	readonly providerErrorProbes: Array<{ sessionId: string; startedAtMs: number; terminalAtMs: number }> = [];
+
+	async providerErrorRecorded(input: { sessionId: string; repo: string; startedAtMs: number; terminalAtMs: number }) {
+		this.providerErrorProbes.push(input);
+		return this.providerErrors.has(input.sessionId);
+	}
+
 	async failedTransportCause(input: { sessionId: string; repo: string; startedAtMs: number; terminalAtMs: number }) {
 		return this.failedTransportCauseMap.get(input.sessionId);
 	}

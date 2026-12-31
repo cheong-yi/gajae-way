@@ -213,7 +213,12 @@ test("exact current clientRef is supported without fabricating optional command 
 for (const receiptState of ["missing", "unknown", "absent", undefined] as const) {
 	test(`#696 validated failed ${receiptState} receipt remains pending without admitting unproven content`, () => {
 		const failure = terminal("", { status: "failed", receiptState, content: undefined });
-		expect(parse(failure)).toEqual({ status: "absent", code: "output_pending" });
+		// Only an explicit missing receipt says that this failed operation has none.
+		expect(parse(failure)).toEqual({
+			status: "absent",
+			code: "output_pending",
+			...(receiptState === "missing" ? { failedWithoutReceipt: true } : {}),
+		});
 		for (const malformed of [
 			{ ...failure, receiptState: "PRIVATE" },
 			{ ...failure, receiptState: "present" },

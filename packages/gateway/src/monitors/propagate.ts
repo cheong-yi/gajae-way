@@ -6515,7 +6515,18 @@ function monitorDelivery(
 		const lead = text.match(/^(?:\s*<@!?\w+(?:\|[^<>]*)?>)+/)?.[0] ?? "";
 		const others = lead.replace(/\s*<@!?(\w+)(?:\|[^<>]*)?>/g, (tag, id: string) => (ids.includes(id) ? "" : tag));
 		const rest = others + text.slice(lead.length);
-		text = `${ids.map((id) => `<@${id}>`).join(" ")}${/^\s/.test(rest) ? "" : " "}${rest}`;
+		// Role tags, emoji, bold or punctuation may come before a tag. Such a tag stays in place
+		// and is not added again. A tag in code or after a backslash notifies nobody, so stop there.
+		const opening = rest.match(/^(?:<(?:[@#!]|a?:)[^<>]*>|\\[^\p{L}\p{N}\s<]|[^\p{L}\p{N}<`\\])+/u)?.[0] ?? "";
+		const tagged = new Set<string>();
+		const once = opening.replace(/\s*([*_~]*)<@(?:!(?=\d))?(\w+)(?:\|[^<>]*)?>\1/g, (tag, _marks, id: string) => {
+			if (ids.includes(id) && tagged.has(id)) return "";
+			tagged.add(id);
+			return tag;
+		});
+		const body = once + rest.slice(opening.length);
+		const missing = ids.filter((id) => !tagged.has(id)).map((id) => `<@${id}>`);
+		text = missing.length > 0 ? `${missing.join(" ")}${/^\s/.test(body) ? "" : " "}${body}` : body.trimStart();
 	}
 	return { turnId, origin, role: "assistant", text, final: true, deliveryId };
 }

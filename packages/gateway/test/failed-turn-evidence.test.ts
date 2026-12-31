@@ -6,6 +6,7 @@ import {
 	type FailedTurnEvidenceInput,
 	locateSavedTranscript,
 	readFailedTurnEvidence,
+	readProviderErrorRecorded,
 } from "../src/orchestrator/failed-turn-evidence";
 
 type Row = Record<string, unknown>;
@@ -199,6 +200,38 @@ test("HTTP 500 untrusted_safety_stop (2026-10-13 shape) classifies a provider re
 	// Conflicting status facts are no evidence either.
 	await save([prompt(), refused({ errorStatus: 400 })]);
 	expect(await evidence()).toBeUndefined();
+});
+
+test("a provider error is recorded only by the provider facts on the last assistant message of the same turn", async () => {
+	const recorded = () => readProviderErrorRecorded(directory, input);
+	for (const errorStatus of [400, 401, 429, 500, 503]) {
+		await save([prompt(), failure("user", { errorStatus, errorMessage: "scripted" })]);
+		expect(await recorded()).toBe(true);
+	}
+	await save([
+		prompt(),
+		failure("user", {
+			errorStatus: undefined,
+			transportFailure: { kind: "transport", nativeErrorCode: "ECONNRESET" },
+		}),
+	]);
+	expect(await recorded()).toBe(true);
+	// An error without provider facts, a turn that was stopped, and a later good reply are not provider errors.
+	for (const fields of [{ errorStatus: undefined }, { stopReason: "aborted" }, { stopReason: "stop" }]) {
+		await save([prompt(), failure("user", fields)]);
+		expect(await recorded()).toBe(false);
+	}
+	await save([prompt(), failure(), message("later", "error", "assistant", 200, { stopReason: "stop" })]);
+	expect(await recorded()).toBe(false);
+	// The error of an earlier turn, or of a turn that began after this one ended.
+	await save();
+	input = { ...input, startedAtMs: start + 5000, terminalAtMs: start + 6000 };
+	expect(await recorded()).toBe(false);
+	input = { ...input, startedAtMs: start - 6000, terminalAtMs: start - 5000 };
+	expect(await recorded()).toBe(false);
+	// A session without a saved transcript.
+	input = { ...input, sessionId: "other-session", startedAtMs: start, terminalAtMs: start + 1000 };
+	expect(await recorded()).toBe(false);
 });
 
 test("user and tool prose are never provider evidence", async () => {

@@ -177,10 +177,11 @@ export async function locateSavedTranscript(
 	return search.kind === "found" ? search.path : undefined;
 }
 
-/** Internal: reads the failed assistant message from the session transcript with all guards. Returns the message or undefined. */
+/** Internal: reads the turn's last assistant message from the session transcript with all guards. Returns it only when `accepts` does. */
 async function readFailedAssistantMessage(
 	agentDir: string | undefined,
 	input: FailedTurnEvidenceInput,
+	accepts: (message: Row) => boolean = (message) => reason(message) !== undefined,
 ): Promise<Row | undefined> {
 	try {
 		if (!agentDir || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(input.sessionId)) return undefined;
@@ -291,8 +292,7 @@ async function readFailedAssistantMessage(
 			failed.time > input.terminalAtMs
 		)
 			return undefined;
-		const failureReason = reason(failed.message);
-		if (!failureReason) return undefined;
+		if (!accepts(failed.message)) return undefined;
 		const turn = ancestry.filter((entry) => entry.time >= nearStart);
 		const prompts = turn.filter(
 			(entry) =>
@@ -334,6 +334,25 @@ export async function readFailedTurnEvidence(
 	if (failureReason !== "provider_rate_limited") return { reason: failureReason };
 	const retryAfterMs = retryAfterHeaderMs(record(record(message.transportFailure)?.headers)?.["retry-after"]);
 	return retryAfterMs === undefined ? { reason: failureReason } : { reason: failureReason, retryAfterMs };
+}
+
+/**
+ * Whether the turn's last assistant message is a saved provider error: gjc stored the HTTP status or
+ * the transport facts of the failed model call. An error of gjc itself carries neither.
+ */
+export async function readProviderErrorRecorded(
+	agentDir: string | undefined,
+	input: FailedTurnEvidenceInput,
+): Promise<boolean> {
+	const message = await readFailedAssistantMessage(
+		agentDir,
+		input,
+		({ stopReason, errorStatus, transportFailure }) =>
+			stopReason === "error" &&
+			((typeof errorStatus === "number" && errorStatus >= 400 && errorStatus <= 599) ||
+				record(transportFailure)?.kind === "transport"),
+	);
+	return message !== undefined;
 }
 
 /**

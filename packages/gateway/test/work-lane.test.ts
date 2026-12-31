@@ -6392,6 +6392,115 @@ for (const receipt of ["missing", "present"] as const) {
 	});
 }
 
+for (const [name, early] of [
+	["with a recorded provider error", true],
+	["without a recorded provider error", false],
+	["with a provider error while a helper is live", false],
+	["with a provider error while its helpers are unknown", false],
+	["with a provider error while the receipt cannot be read", false],
+	["with a provider error while the broker does not know the operation", false],
+] as const)
+	test(`FirstMate attempt with an uncertain receipt that failed ${name} ${early ? "settles after the ordinary reads and approves nothing" : "stays held until the limit"}`, async () => {
+		let clock = Date.now();
+		const f = await firstmateFixture({ now: () => clock });
+		const start = await startWorker(f);
+		if (name !== "without a recorded provider error") f.port.providerErrors.add(start.sessionId);
+		if (name.endsWith("helper is live"))
+			f.port.hostJobs.set(start.sessionId, [{ id: "0-Helper", type: "task", label: "helper" }] as never);
+		if (name.endsWith("unknown"))
+			f.port.beforeRunningJobs = async () => {
+				throw new Error("jobs unavailable");
+			};
+		f.port.fetchWorkerOutput = async () =>
+			name.endsWith("cannot be read")
+				? { status: "absent", code: "transport_error" }
+				: name.endsWith("know the operation")
+					? { status: "absent", code: "output_pending" }
+					: { status: "absent", code: "output_pending", failedWithoutReceipt: true };
+		Object.assign(f.port, { turnRunning: async () => false });
+		const startedAt = clock;
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: {
+				status: "failed",
+				commandId: "command-1",
+				turnId: "turn-1",
+				clientRef: input.opRef,
+				startedAt,
+				terminalAt: startedAt + 1,
+				receiptState: "missing",
+				error: { code: "agent_error" },
+			},
+			summaryCompleted: true,
+		});
+		const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+		await until(() => {
+			if (runtime().output.reads < 3) clock += 1_000;
+			return runtime().output.reads === 3;
+		});
+		if (!early) {
+			const { terminal, turnEndObservedAt } = runtime();
+			const limit = Math.max(Date.parse(terminal!.observedAt), Date.parse(turnEndObservedAt ?? "") || 0) + 600_000;
+			clock = limit - 1;
+			await Bun.sleep(100);
+			expect(runtime()).toMatchObject({ settledAt: null, output: { disposition: "pending" } });
+			clock = limit;
+		}
+		await until(() => runtime().settledAt !== null);
+		if (early)
+			expect(f.port.providerErrorProbes).toEqual([
+				expect.objectContaining({
+					sessionId: start.sessionId,
+					startedAtMs: startedAt,
+					terminalAtMs: startedAt + 1,
+				}),
+			]);
+		expect(runtime()).toMatchObject({
+			terminal: { reasonCode: "sdk_failed" },
+			output: { disposition: "unavailable", nextReadAt: null },
+		});
+		expect(f.job()).toMatchObject({ state: "awaiting_operator" });
+		expect(f.db.core.groupDb("work").prepare("SELECT * FROM firstmate_approvals").all()).toEqual([]);
+		await expect(f.manager.startFirstmateCorrection(correctionInput(f, start.opRef))).rejects.toMatchObject({
+			detail: { reason: "correction_predecessor_not_settled" },
+		});
+		expect(f.port.sends).toHaveLength(1);
+	});
+
+test("FirstMate attempt with an uncertain receipt accepts a receipt that arrives while the provider error is looked up", async () => {
+	let clock = Date.now();
+	const f = await firstmateFixture({ now: () => clock });
+	const start = await startWorker(f);
+	const nativeOutput = f.port.fetchWorkerOutput.bind(f.port);
+	let arrived = false;
+	f.port.fetchWorkerOutput = async (input) =>
+		arrived ? await nativeOutput(input) : { status: "absent", code: "output_pending" };
+	f.port.providerErrorRecorded = async () => {
+		arrived = true;
+		return true;
+	};
+	Object.assign(f.port, { turnRunning: async () => false });
+	f.port.complete(start.opRef, "late original");
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		const report = await status(input);
+		return {
+			...report,
+			status: { ...report.status, status: "failed", receiptState: "missing", error: { code: "agent_error" } },
+		} as typeof report;
+	};
+	const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+	await until(() => {
+		clock += 1_000;
+		return runtime().settledAt !== null;
+	});
+	expect(arrived).toBe(true);
+	expect(runtime()).toMatchObject({
+		terminal: { status: { status: "terminal_ok" } },
+		output: { disposition: "available", excerpt: "late original" },
+	});
+});
+
 test("FirstMate attempt with an uncertain receipt settles on a receipt that arrived while the gateway was down past the limit", async () => {
 	let clock = Date.now();
 	const f = await firstmateFixture({ now: () => clock });
@@ -24664,6 +24773,74 @@ test("#712 Finding 2: restart reconciles only unconfirmed directives and complet
 	await until(() => f.db.work.workAttemptOpen().length === 0);
 	expect(f.job("active").attempts[0]).toMatchObject({ opRef: result.opRef, endState: "completed" });
 });
+
+/** Like gjc: a repeated clientRef with the same text is a replay, with another text it is refused. */
+function nativeSteerLedger(f: Awaited<ReturnType<typeof fixture>>) {
+	const steer = f.port.steer.bind(f.port);
+	const texts = new Map<string, string>();
+	return async (input: Parameters<typeof steer>[0]) => {
+		const known = texts.get(input.clientRef);
+		if (known === input.text) return;
+		if (known !== undefined) throw new Error("client_ref_conflict");
+		texts.set(input.clientRef, input.text);
+		await steer(input);
+	};
+}
+
+test("a directive that a lane's observer delivers before the add reaches it is a new directive, delivered once", async () => {
+	const f = await fixture();
+	await started(f, "a");
+	const b = await started(f, "b");
+	const ledger = nativeSteerLedger(f);
+	const entered = deferred<string>();
+	const release = deferred<void>();
+	f.port.steer = async (input) => {
+		// The add steers one lane after the other; the first one is slow.
+		entered.resolve(input.sessionId);
+		if (input.sessionId !== b.sessionId) await release.promise;
+		await ledger(input);
+	};
+	const adding = f.manager.directive({ action: "add", text: "Do not push." });
+	try {
+		expect(await entered.promise).not.toBe(b.sessionId);
+		await until(() => f.port.steers.some((entry) => entry.sessionId === b.sessionId));
+	} finally {
+		release.resolve();
+	}
+	const added = await adding;
+	expect(added.propagated?.map(({ steered }) => steered)).toEqual([true, true]);
+	expect(f.port.steers).toHaveLength(2);
+	for (const { text } of f.port.steers) expect(text).toStartWith("[New standing directive from your operator.");
+	// Confirmed for both lanes, so a real restart has nothing left to deliver.
+	await f.restart();
+	expect(f.port.steers).toHaveLength(2);
+});
+
+for (const restart of [false, true])
+	test(`a directive whose first steer never landed is retried ${restart ? "after a restart as re-delivered" : "without a restart as new"}, delivered once`, async () => {
+		const f = await fixture();
+		await started(f, "active");
+		const ledger = nativeSteerLedger(f);
+		let reachable = false;
+		f.port.steer = async (input) => {
+			if (!reachable) throw new Error("relay unavailable");
+			await ledger(input);
+		};
+		const added = await f.manager.directive({ action: "add", text: "Do not push." });
+		expect(added.propagated).toEqual([{ name: "active", steered: false, reason: "steer_acceptance_uncertain" }]);
+		if (restart) await f.manager.stop();
+		reachable = true;
+		if (restart) await f.restart();
+		await until(() => f.port.steers.length > 0);
+		expect(f.port.steers[0]!.text).toStartWith(
+			restart
+				? "[Standing directives from your operator (re-delivered after gateway restart)."
+				: "[New standing directive from your operator.",
+		);
+		await Bun.sleep(300);
+		await f.restart();
+		expect(f.port.steers).toHaveLength(1);
+	});
 
 test("#712 review: accepted-then-lost steer replays the same persisted clientRef", async () => {
 	const f = await fixture();
