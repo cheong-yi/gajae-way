@@ -6453,7 +6453,11 @@ for (const [name, early] of [
 			expect(runtime()).toMatchObject({ settledAt: null, output: { disposition: "pending" } });
 			clock = limit;
 		}
-		await until(() => runtime().settledAt !== null);
+		await until(() => {
+			// A read that fails for a connection reason is repeated a few times past the limit.
+			if (name.endsWith("cannot be read")) clock += 60_001;
+			return runtime().settledAt !== null;
+		});
 		if (early)
 			expect(f.port.providerErrorProbes).toEqual([
 				expect.objectContaining({
@@ -6547,6 +6551,53 @@ test("FirstMate attempt with an uncertain receipt settles on a receipt that arri
 	expect(runtime()).toMatchObject({ output: { disposition: "available", excerpt: "late original" } });
 	expect(f.job().attempts[0]).toMatchObject({ endState: "completed" });
 });
+
+for (const recovers of [true, false])
+	test(`FirstMate attempt with an uncertain receipt past the limit ${recovers ? "settles on the receipt after one failed read" : "goes to the operator when its reads keep failing"}`, async () => {
+		let clock = Date.now();
+		const f = await firstmateFixture({ now: () => clock });
+		const start = await startWorker(f);
+		const nativeOutput = f.port.fetchWorkerOutput.bind(f.port);
+		const runtime = () => f.db.work.workAttemptGet(start.opRef)!;
+		f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+		f.port.complete(start.opRef, "late original");
+		await until(() => {
+			if (runtime().output.reads < 3) clock += 1_000;
+			return runtime().output.reads === 3;
+		});
+		await f.port.runExclusive(start.sessionKey, async () => {});
+		await f.manager.stop();
+		// The gateway was down past the limit, and the broker is unreachable when it returns.
+		const { terminal, turnEndObservedAt } = runtime();
+		clock = Math.max(Date.parse(terminal!.observedAt), Date.parse(turnEndObservedAt ?? "") || 0) + 700_000;
+		let failed = 0;
+		f.port.fetchWorkerOutput = async (input) => {
+			if (recovers && failed === 1) return await nativeOutput(input);
+			failed++;
+			return { status: "absent", code: "transport_error" };
+		};
+		await f.restart();
+		await f.manager.recover();
+		await until(() => failed === 1);
+		await Bun.sleep(50);
+		expect(runtime()).toMatchObject({ settledAt: null, output: { disposition: "pending" } });
+		await until(() => {
+			clock += 60_001;
+			return runtime().settledAt !== null;
+		});
+		if (recovers) {
+			expect(runtime()).toMatchObject({
+				terminal: { reasonCode: "end_turn" },
+				output: { disposition: "available", excerpt: "late original" },
+			});
+			expect(f.job().attempts[0]).toMatchObject({ endState: "completed" });
+		} else {
+			expect(failed).toBe(4);
+			expect(f.job()).toMatchObject({ state: "awaiting_operator" });
+			expect(f.job().attempts[0]).toMatchObject({ endState: "terminal_missing_receipt" });
+		}
+		expect(f.port.sends).toHaveLength(1);
+	});
 
 test("FirstMate attempt that waits for a live helper is not cut by the uncertain receipt limit", async () => {
 	let clock = Date.now();

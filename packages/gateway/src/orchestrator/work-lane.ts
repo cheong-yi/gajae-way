@@ -252,6 +252,8 @@ const HOST_LOST_GRACE_MS = 30_000;
 const FIRSTMATE_RECEIPT_RECHECK_MS = 60_000;
 /** How long that attempt stays open, from the recorded end of its turn, before it goes to the operator. */
 const FIRSTMATE_RECEIPT_HOLD_MS = 600_000;
+/** Reads past the hold limit that may fail for a connection reason before one ends the hold. */
+const FIRSTMATE_RECEIPT_LIMIT_ERRORS = 3;
 const HELD_ABORT_ESCALATE_AFTER = 3;
 /** Conversation platforms a lane report can be admitted into as an internal turn. */
 const PERSONA_PARENT_PLATFORMS: readonly string[] = ["discord", "slack", "telegram", "loopback"];
@@ -690,6 +692,8 @@ interface Observer {
 	heldEscalated?: boolean;
 	/** Recovery held this attempt because liveness could not be read; recovery decides again once it can. */
 	livenessUnread?: boolean;
+	/** Receipt reads past the FirstMate hold limit that failed for a connection reason. */
+	receiptLimitErrors?: number;
 	/** A persisted proof loaded for a new observer still needs live execution revalidation before it can settle. */
 	turnEndUnverified?: boolean;
 	/** Recovered observer whose persisted end proof may only clear with authoritative turn correlation. */
@@ -7215,6 +7219,8 @@ export class WorkLaneManager {
 			// and is re-read at a slow bounded rate, so nobody approves an outcome nobody
 			// saw and a late receipt still settles it. A definitive answer ends the reads, and so does
 			// the first read at or after the hold limit, or one that finds the turn's saved provider error.
+			// A read that never reached the session says nothing about the receipt, so a few of those are
+			// repeated past the limit.
 			// Both recorded times survive a restart.
 			// A turn gjc stopped at its deadline is a known failure, so it gets the ordinary budget.
 			const holdUncertain =
@@ -7338,6 +7344,10 @@ export class WorkLaneManager {
 					// Only the answer that this operation failed without a receipt ends the hold early.
 					const early = holdRemainingMs > 0;
 					if (early && !(providerError && result.failedWithoutReceipt)) return;
+					if (!early && result.code === "transport_error") {
+						observer.receiptLimitErrors = (observer.receiptLimitErrors ?? 0) + 1;
+						if (observer.receiptLimitErrors <= FIRSTMATE_RECEIPT_LIMIT_ERRORS) return;
+					}
 					receiptExpired = true;
 					console.error(
 						`work_receipt_hold_${early ? "provider_error" : "expired"} opRef=${runtime.opRef} reason=${runtime.terminal?.reasonCode}`,
