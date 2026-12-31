@@ -53,6 +53,7 @@ import {
 	locateSavedTranscript,
 	readFailedTransportCause,
 	readFailedTurnEvidence,
+	readProviderError,
 	readProviderErrorRecorded,
 	searchSavedTranscript,
 } from "./failed-turn-evidence";
@@ -439,6 +440,8 @@ export interface SessionPort {
 	failedTurnEvidence?(input: FailedTurnEvidenceInput): Promise<FailedTurnEvidence | undefined>;
 	/** True only when this session's transcript holds a provider error as the end of that same turn. */
 	providerErrorRecorded?(input: FailedTurnEvidenceInput): Promise<boolean>;
+	/** The provider's error that ended that same turn, bounded and without secret values. */
+	providerError?(input: FailedTurnEvidenceInput): Promise<string | undefined>;
 	/** Transport failure cause from the same session transcript. */
 	failedTransportCause?(input: FailedTurnEvidenceInput): Promise<FailedTransportCause | undefined>;
 	/** Restores a saved, non-deleted session through `session.resume`; it never creates a replacement. */
@@ -1182,6 +1185,13 @@ export class BrokerSessionPort implements SessionPort {
 		const recorded = await readProviderErrorRecorded(this.#authority.canonicalAgentDir, input);
 		this.#assertOwned(input);
 		return recorded;
+	}
+
+	async providerError(input: FailedTurnEvidenceInput): Promise<string | undefined> {
+		this.#assertOwned(input);
+		const error = await readProviderError(this.#authority.canonicalAgentDir, input);
+		this.#assertOwned(input);
+		return error;
 	}
 
 	async #safe<T>(work: () => Promise<T>): Promise<T> {

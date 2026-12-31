@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { sanitizeDiagnosticDetail } from "./rebind";
 
 export type FailedTurnEvidence = {
 	readonly reason:
@@ -336,23 +337,54 @@ export async function readFailedTurnEvidence(
 	return retryAfterMs === undefined ? { reason: failureReason } : { reason: failureReason, retryAfterMs };
 }
 
-/**
- * Whether the turn's last assistant message is a saved provider error: gjc stored the HTTP status or
- * the transport facts of the failed model call. An error of gjc itself carries neither.
- */
+/** gjc stored the HTTP status or the transport facts of the failed model call. An error of gjc itself carries neither. */
+function isProviderError({ stopReason, errorStatus, transportFailure }: Row): boolean {
+	return (
+		stopReason === "error" &&
+		((typeof errorStatus === "number" && errorStatus >= 400 && errorStatus <= 599) ||
+			record(transportFailure)?.kind === "transport")
+	);
+}
+
+/** Whether the turn's last assistant message is a saved provider error. */
 export async function readProviderErrorRecorded(
 	agentDir: string | undefined,
 	input: FailedTurnEvidenceInput,
 ): Promise<boolean> {
-	const message = await readFailedAssistantMessage(
-		agentDir,
-		input,
-		({ stopReason, errorStatus, transportFailure }) =>
-			stopReason === "error" &&
-			((typeof errorStatus === "number" && errorStatus >= 400 && errorStatus <= 599) ||
-				record(transportFailure)?.kind === "transport"),
-	);
-	return message !== undefined;
+	return (await readFailedAssistantMessage(agentDir, input, isProviderError)) !== undefined;
+}
+
+export const PROVIDER_ERROR_MAX_CHARS = 200;
+
+/**
+ * The provider's error that ended the turn, for work status and the lane report. Only the first line
+ * leaves the transcript, without credentials, URLs, paths, mail addresses and long opaque tokens.
+ */
+export async function readProviderError(
+	agentDir: string | undefined,
+	input: FailedTurnEvidenceInput,
+): Promise<string | undefined> {
+	const message = await readFailedAssistantMessage(agentDir, input, isProviderError);
+	if (!message) return undefined;
+	const facts = record(message.transportFailure);
+	const status = message.errorStatus ?? facts?.status;
+	const prefix = typeof status === "number" ? String(status) : "";
+	let text = typeof message.errorMessage === "string" ? message.errorMessage.split(/\r?\n/, 1)[0]! : "";
+	if (prefix && text.startsWith(`${prefix} `)) text = text.slice(prefix.length + 1);
+	if (text.startsWith("{")) {
+		// A provider's JSON body names its error in `error.message`.
+		try {
+			const inner = record(record(JSON.parse(text))?.error)?.message;
+			text = typeof inner === "string" ? inner : "";
+		} catch {
+			text = "";
+		}
+	}
+	const clean = sanitizeDiagnosticDetail(text, Number.MAX_SAFE_INTEGER)
+		.replace(/[^\s@"'<>]+@[^\s@"'<>]+/g, "[address]")
+		.replace(/\b(?=\w*\d)\w{20,}\b/g, "[redacted]");
+	const named = [prefix, clean || (typeof facts?.nativeErrorCode === "string" ? facts.nativeErrorCode : "")];
+	return Array.from(named.filter(Boolean).join(" ")).slice(0, PROVIDER_ERROR_MAX_CHARS).join("") || undefined;
 }
 
 /**

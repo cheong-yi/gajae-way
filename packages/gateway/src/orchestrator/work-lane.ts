@@ -1156,7 +1156,7 @@ export class WorkLaneManager {
 				const terminal = patch.terminal ?? current.terminal;
 				// The pointer replaces the worker's text, so it carries the completion check's status itself.
 				firstmatePointer = utf8Prefix(
-					`[FirstMate ${name}] task=${attribution.taskId} op=${opRef} state=${record.state} attempt=${record.attempts.at(-1)?.endState ?? "ended"} reason=${terminal?.reasonCode ?? "unavailable"} output=${(patch.output ?? current.output).disposition}${completion ? ` completion=${completion.token}` : ""}\nworktree=${current.cwd}${pane ? `\npane=${originKey(pane.childOrigin)}` : "\npane=unavailable"}\ninspect: work inspect ${name} --task ${attribution.taskId} --op ${opRef}${completion?.findings ? `\n${completion.findings}` : ""}`,
+					`[FirstMate ${name}] task=${attribution.taskId} op=${opRef} state=${record.state} attempt=${record.attempts.at(-1)?.endState ?? "ended"} reason=${terminal?.reasonCode ?? "unavailable"} output=${(patch.output ?? current.output).disposition}${(patch.output ?? current.output).providerError ? ` providerError=${JSON.stringify((patch.output ?? current.output).providerError)}` : ""}${completion ? ` completion=${completion.token}` : ""}\nworktree=${current.cwd}${pane ? `\npane=${originKey(pane.childOrigin)}` : "\npane=unavailable"}\ninspect: work inspect ${name} --task ${attribution.taskId} --op ${opRef}${completion?.findings ? `\n${completion.findings}` : ""}`,
 					2048,
 				);
 				if (admission) {
@@ -5481,6 +5481,7 @@ export class WorkLaneManager {
 					}
 				: null,
 			op,
+			...(runtime?.output.providerError ? { providerError: runtime.output.providerError } : {}),
 			...(opUnavailable ? { opUnavailable: true as const } : {}),
 			...(provenance ? { successorOf: provenance } : {}),
 			...(successor ? { successor } : {}),
@@ -7628,6 +7629,25 @@ export class WorkLaneManager {
 				if (recovered !== undefined) {
 					output = { ...output, excerpt: utf8Prefix(recovered) };
 					console.error(`work_output_transcript_recovered opRef=${runtime.opRef} chars=${recovered.length}`);
+				}
+			}
+			const failed = runtime.terminal?.status;
+			if (
+				failed?.status === "failed" &&
+				failed.startedAt !== undefined &&
+				failed.terminalAt !== undefined &&
+				!output.providerError
+			) {
+				try {
+					const providerError = await this.#port.providerError?.({
+						sessionId: runtime.sessionId,
+						repo: runtime.cwd,
+						startedAtMs: failed.startedAt,
+						terminalAtMs: failed.terminalAt,
+					});
+					if (providerError) output = { ...output, providerError };
+				} catch (error) {
+					console.error(`work_provider_error_read_error opRef=${runtime.opRef} reason=${failureReason(error)}`);
 				}
 			}
 			// Diagnostics may suspend while shutdown, generation recovery or a
@@ -10463,6 +10483,7 @@ export function reportText(
 			if (token && (WORK_OUTCOME_TOKENS[key] as readonly string[]).includes(token)) factsLines.push(`${key}=${token}`);
 		}
 	}
+	if (output.providerError) factsLines.push(`providerError=${JSON.stringify(output.providerError)}`);
 	if (switchSkip) {
 		// A skipped switch is evidence a lane may have to hand back, so it stays in the
 		// reserved suffix instead of competing with a long output excerpt.

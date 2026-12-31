@@ -1546,6 +1546,8 @@ export interface WorkStatusResult {
 		readonly endState?: string;
 	} | null;
 	readonly op: PromptStatusBody | null;
+	/** The provider's error that ended the last attempt: one bounded line without secret values. */
+	readonly providerError?: string;
 	/** Linked recovery remains inspectable when its live operation query is unavailable. */
 	readonly opUnavailable?: true;
 	readonly recoveryHold?: "execution_end_unproven";

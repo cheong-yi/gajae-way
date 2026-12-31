@@ -6,6 +6,7 @@ import {
 	type FailedTurnEvidenceInput,
 	locateSavedTranscript,
 	readFailedTurnEvidence,
+	readProviderError,
 	readProviderErrorRecorded,
 } from "../src/orchestrator/failed-turn-evidence";
 
@@ -232,6 +233,33 @@ test("a provider error is recorded only by the provider facts on the last assist
 	// A session without a saved transcript.
 	input = { ...input, sessionId: "other-session", startedAtMs: start, terminalAtMs: start + 1000 };
 	expect(await recorded()).toBe(false);
+});
+
+test("the provider's error is one line without credentials, URLs, addresses or opaque tokens", async () => {
+	const named = async (errorMessage: string | undefined, fields: Row = {}) => {
+		await save([prompt(), failure("user", { errorStatus: 429, errorMessage, ...fields })]);
+		return await readProviderError(directory, input);
+	};
+	expect(
+		await named(
+			"429 Spend limit exhausted. Change spend limits at https://provider.example/console/wrk_01M0RX13JTSHQ8PZ7S8VM1H1VP/controls.\nprivate-second-line",
+		),
+	).toBe("429 Spend limit exhausted. Change spend limits at [url]");
+	const refused =
+		'404 {"type":"error","error":{"type":"not_found_error","message":"model: small-1"},"request_id":"req_1"}';
+	expect(await named(refused, { errorStatus: 404 })).toBe("404 model: small-1");
+	const secret = await named(
+		"Bad key sk-ant-REDACTED for owner@example.com, api_key=hunter2hunter2, session 0123456789abcdef0123456789",
+	);
+	expect(secret).toStartWith("429 Bad key [redacted] for [address]");
+	for (const value of ["abcdefgh", "owner", "example.com", "hunter2", "0123456789"])
+		expect(secret).not.toContain(value);
+	expect((await named("x ".repeat(500)))!.length).toBeLessThanOrEqual(200);
+	const reset = { errorStatus: undefined, transportFailure: { kind: "transport", nativeErrorCode: "ECONNRESET" } };
+	expect(await named(undefined, reset)).toBe("ECONNRESET");
+	// An error of gjc itself, and a turn that ended well, name no provider error.
+	expect(await named("Agent run failed.", { errorStatus: undefined })).toBeUndefined();
+	expect(await named("429 quoted", { stopReason: "stop" })).toBeUndefined();
 });
 
 test("user and tool prose are never provider evidence", async () => {

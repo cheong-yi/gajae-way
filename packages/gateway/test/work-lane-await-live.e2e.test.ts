@@ -494,6 +494,7 @@ for (const failure of [429, 500, 503])
 			expect(live.model.calls).toContain("worker-error");
 			const runtime = live.db.work.workAttemptGet(started.opRef)!;
 			expect(runtime.terminal?.status?.status).toBe("failed");
+			expect(runtime.output.providerError).toContain("scripted outage");
 			expect(JSON.parse(live.db.work.laneJobJson(runtime.jobId)!)).toMatchObject({ state: "awaiting_operator" });
 			const sessions = join(live.root, "agent", "sessions");
 			const file = (await readdir(sessions, { recursive: true })).find((name) =>
@@ -558,6 +559,7 @@ for (const [name, models, expected] of [
 				return;
 			}
 			expect(runtime.terminal?.status?.status).toBe("failed");
+			expect(runtime.output.providerError).toContain("scripted outage");
 			expect(JSON.parse(live.db.work.laneJobJson(runtime.jobId)!)).toMatchObject({ state: "awaiting_operator" });
 			const sessions = join(live.root, "agent", "sessions");
 			const file = (await readdir(sessions, { recursive: true })).find((entry) =>
@@ -580,6 +582,7 @@ for (const failure of [400, 429, 500, 503])
 			);
 			const runtime = live.db.work.workAttemptGet(opRef)!;
 			expect(runtime.terminal?.status?.status).toBe("failed");
+			expect(runtime.output.providerError).toContain("scripted outage");
 			expect(runtime.output).toMatchObject({ disposition: "unavailable", reads: 3 });
 			expect(JSON.parse(live.db.work.laneJobJson(runtime.jobId)!)).toMatchObject({ state: "awaiting_operator" });
 		},

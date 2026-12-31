@@ -30,6 +30,12 @@
 - **gateway**: Pin GJC 0.24.3 (a patch update within the verified 0.24 contract, replacing 0.24.1), which admits Anthropic OAuth tool calls by canonical name (#1078). The lane-switch, no-soul, await-hold and switched-turn-error patches are ported to 0.24.3. The maintenance-scope and oauth-tool-admission patches are dropped because 0.24.3 contains gajae-code #8925 and #8821.
 
 ### Fixes
+- **work**: Work status and the lane report name the provider's error that ended a turn, for example `providerError="429 Spend limit exhausted."`, as one bounded line without credentials, URLs or addresses.
+- **work**: A receipt read that fails for a connection reason at the ten-minute hold limit is repeated a few times before the attempt settles as missing.
+- **work**: A FirstMate correction is refused while a stopped worker's helper may still run.
+- **gateway**: A wake line written in the middle of a turn is sent once when the turn ends, also after a silent ending or a restart.
+- **gateway**: A helper in allow mode keeps running shell commands after its parent's client reconnects. `0.24.3-helper-permission.patch` carries the fix to GJC 0.24.3.
+- **gateway**: A lane that already runs on the executor list's first model falls back along that list when the provider refuses, instead of along the planner's.
 - **gateway**: A retryable provider error (429, 500 or 503) in the same turn as a lane's model switch now fails the attempt with the provider's error, instead of ending it as a success with no message. `0.24.3-switched-turn-error.patch` carries the fix to GJC 0.24.3; drop it when the pinned GJC release passes the "provider error after the model switch" live cases without it.
 - **gateway**: A FirstMate attempt whose receipt stays missing settles 10 minutes after the recorded end of its turn, so the lane goes to `awaiting_operator` and is reported once instead of staying `running` without limit. It approves nothing, and a turn that waits for a live helper is not cut.
 - **gateway**: A lane that launches a helper with `await: true` keeps its turn open until the helper finishes, so the lane is reported instead of parked as "execution end unproven". GJC 0.24.3 drops `holdAwaitedJobs` in `sdk/bus/index.ts`; `0.24.3-await-hold.patch` carries it. The live await test now sends the hold as the gateway does, and the verify-firstmate doctor fails until that test has passed on the installed GJC.

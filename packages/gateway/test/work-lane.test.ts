@@ -6411,7 +6411,10 @@ for (const [name, early] of [
 		let clock = Date.now();
 		const f = await firstmateFixture({ now: () => clock });
 		const start = await startWorker(f);
-		if (name !== "without a recorded provider error") f.port.providerErrors.add(start.sessionId);
+		if (name !== "without a recorded provider error") {
+			f.port.providerErrors.add(start.sessionId);
+			f.port.providerErrorTexts.set(start.sessionId, "429 Spend limit exhausted.");
+		}
 		if (name.endsWith("helper is live"))
 			f.port.hostJobs.set(start.sessionId, [{ id: "0-Helper", type: "task", label: "helper" }] as never);
 		if (name.endsWith("unknown"))
@@ -6473,6 +6476,11 @@ for (const [name, early] of [
 		expect(f.job()).toMatchObject({ state: "awaiting_operator" });
 		expect(f.db.core.groupDb("work").prepare("SELECT * FROM firstmate_approvals").all()).toEqual([]);
 		if (early) {
+			const report = f.db.core
+				.groupDb("work")
+				.prepare("SELECT body FROM inbound_messages WHERE origin_key = ? AND source = 'lane_report'")
+				.get(workerParentKey(f.assignment)) as { body: string };
+			expect(report.body).toContain('providerError="429 Spend limit exhausted."');
 			Object.assign(f.port, { turnRunning: async () => true });
 			await expect(f.manager.startFirstmateCorrection(correctionInput(f, start.opRef))).rejects.toMatchObject({
 				detail: { reason: "correction_predecessor_not_settled" },
@@ -20388,6 +20396,33 @@ test("a stuck submit keeps the transition code in the attempt record and notice"
 	const attempt = f.db.work.workAttemptGet(result.opRef);
 	expect(attempt?.terminal?.status?.error?.code).toBe("agent_busy_auto-compaction");
 	expect(attempt?.terminal?.reasonCode).toBe("agent_busy_auto-compaction");
+});
+
+test("work status and the lane report name the provider's error that ended the turn", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	const startedAt = Date.parse(f.db.work.workAttemptGet(result.opRef)!.startedAt);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "failed",
+			receiptState: "missing",
+			clientRef: input.opRef,
+			commandId: `command-${input.opRef}`,
+			turnId: `turn-${input.opRef}`,
+			startedAt,
+			terminalAt: startedAt + 1,
+			error: { code: "agent_error" },
+			outcome: { code: "prompt_failed", provenance: "agent_failed", category: "unknown" },
+		} as never,
+		summaryCompleted: true,
+	});
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.providerErrorTexts.set(result.sessionId, "429 Spend limit exhausted.");
+	f.port.fail(result.opRef, "private failure", { code: "agent_error" });
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	expect(f.notices[0]?.text).toContain('providerError="429 Spend limit exhausted."');
+	expect(await f.manager.status({ name: "a" })).toMatchObject({ providerError: "429 Spend limit exhausted." });
 });
 
 test("transport failure ECONNRESET without errorStatus yields transport cause in lane notice", async () => {

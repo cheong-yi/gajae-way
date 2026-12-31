@@ -1021,6 +1021,8 @@ export interface WorkAttemptOutput {
 	 * older same-schema binaries can still validate and read it.
 	 */
 	readonly reportedSilence?: true;
+	/** The provider's error that ended a failed turn: one bounded line without secret values. */
+	readonly providerError?: string;
 	/** Transport failure details for failed attempts with terminal_missing_receipt. */
 	readonly transportCause?: {
 		readonly kind: string;
@@ -1589,6 +1591,10 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		workAssert(Number.isSafeInteger(proof.byteLength) && proof.byteLength >= 0);
 		for (const id of [proof.turnId, proof.commandId]) workAssert(id === undefined || workString(id));
 	}
+	workAssert(
+		output.providerError === undefined ||
+			(typeof output.providerError === "string" && Buffer.byteLength(output.providerError, "utf8") <= 1024),
+	);
 	workAssert(output.reportedSilence === undefined || output.reportedSilence === true);
 	workAssert(output.disposition !== "available" || (output.proof !== null && output.excerpt !== null));
 	workAssert(output.disposition !== "silent" || output.knownSilence !== null);
