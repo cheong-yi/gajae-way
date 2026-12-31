@@ -276,6 +276,8 @@ function privatePersonaDeliveryOrigin(originRefJson: string, expectedKey: string
 const AWAITING_CHECKS_RETRY_LIMIT = 2;
 /** Monitor-report-driven corrections admitted per task before the pane must wake FirstMate. */
 const MONITOR_CORRECTION_LIMIT = 5;
+const FIRSTMATE_RED_LEAD_BYTES = 1_100;
+const FIRSTMATE_RED_LOG_BYTES = 900;
 const CORRECTION_LIMITS: Record<FirstmateCorrectionBudget, number> = {
 	checks: AWAITING_CHECKS_RETRY_LIMIT,
 	monitor: MONITOR_CORRECTION_LIMIT,
@@ -8001,15 +8003,23 @@ export class WorkLaneManager {
 		const outcomeKind = redChecks ? "failed" : outcome.kind;
 		// Only the pane's inbox copy of a red report admits a correction, so only it names one.
 		const reportText = (correction: { reportId: string; priorOpRef: string | undefined } | undefined) => {
+			const header = assignment
+				? `[FirstMate ${name}] task=${assignment.taskId} op=${last?.opRef} state=${settled.state} checks=${outcomeKind}\n`
+				: "";
+			const inspect = assignment
+				? `\ninspect: work inspect ${name} --task ${assignment.taskId} --op ${last?.opRef}`
+				: "";
 			const checksText = redChecks
-				? firstmateRedChecksText(name, cycle, redChecks, facts, correction)
-				: checksReportText(name, cycle, outcome, facts);
-			return assignment
-				? utf8Prefix(
-						`[FirstMate ${name}] task=${assignment.taskId} op=${last?.opRef} state=${settled.state} checks=${outcomeKind}\n${checksText}\ninspect: work inspect ${name} --task ${assignment.taskId} --op ${last?.opRef}`,
-						2048,
+				? firstmateRedChecksText(
+						name,
+						cycle,
+						redChecks,
+						facts,
+						correction,
+						2048 - Buffer.byteLength(header + inspect, "utf8"),
 					)
-				: checksText;
+				: checksReportText(name, cycle, outcome, facts);
+			return assignment ? utf8Prefix(`${header}${checksText}${inspect}`, 2048) : checksText;
 		};
 		// Only a persona parent's inbox copy is a red report a pane can answer.
 		const text = reportText({ reportId, priorOpRef: last?.opRef });
@@ -10504,15 +10514,20 @@ function heldRetirementRef(reason: HeldLaneRetireReason, sourceOpRef: string): s
 	return `retired-${createHash("sha256").update(`${reason}\0${sourceOpRef}`).digest("hex")}`;
 }
 
-/** Evidence for the secondmate when a FirstMate checks cycle ends red; nothing is re-steered. */
+/**
+ * Evidence for the secondmate when a FirstMate checks cycle ends red; nothing is re-steered.
+ * The facts, ids and instructions always fit `maxBytes`: the check names give way first, whole
+ * names at a time, and the failed log takes only what is left.
+ */
 function firstmateRedChecksText(
 	name: string,
 	cycle: AwaitingChecks,
 	red: Extract<ChecksOutcome, { kind: "red" }>,
 	facts: Awaited<ReturnType<typeof collectRepoFacts>>,
 	correction: { reportId: string; priorOpRef: string | undefined } | undefined,
+	maxBytes: number,
 ): string {
-	const names = red.failingChecks.length > 0 ? red.failingChecks.slice(0, 12).join(", ") : "unnamed checks";
+	const bytes = (text: string) => Buffer.byteLength(text, "utf8");
 	const suffix = ` pr=${cycle.prNumber ?? "unknown"} head=${cycle.headSha}${
 		facts?.remoteHeadSha ? ` remoteHead=${facts.remoteHeadSha}` : ""
 	}`;
@@ -10520,11 +10535,32 @@ function firstmateRedChecksText(
 	const send = correction
 		? ` To send it, use messageId=${correction.reportId} and priorOpRef=${correction.priorOpRef ?? "unknown"}.`
 		: "";
-	const lead = `[lane ${name}] checks=red. No automatic re-steer; decide whether one correction is worth it.${send} Failing: ${names}.`;
+	const next = `No automatic re-steer; decide whether one correction is worth it.${send}`;
+	const lead = `[lane ${name}] checks=red. ${next} Failing: `;
+	const names = wholeNames(
+		red.failingChecks,
+		Math.max(0, Math.min(FIRSTMATE_RED_LEAD_BYTES, maxBytes) - bytes(`${lead}.${suffix}`)),
+	);
+	const body = `${lead}${names}.${suffix}`;
+	const logLead = "\nFailed log tail:\n";
 	const log = red.failureLogTail
-		? `\nFailed log tail:\n${utf8Prefix(sanitizeDiagnostic(red.failureLogTail), 900)}`
+		? utf8Prefix(
+				sanitizeDiagnostic(red.failureLogTail),
+				Math.max(0, Math.min(FIRSTMATE_RED_LOG_BYTES, maxBytes - bytes(body) - bytes(logLead))),
+			)
 		: "";
-	return utf8Prefix(lead, Math.max(0, 1_100 - Buffer.byteLength(suffix, "utf8"))) + suffix + log;
+	return log ? `${body}${logLead}${log}` : body;
+}
+
+/** As many whole names as fit `maxBytes`, then the count of the ones left out. */
+function wholeNames(all: readonly string[], maxBytes: number): string {
+	if (all.length === 0) return "unnamed checks";
+	for (let shown = Math.min(all.length, 12); shown > 0; shown--) {
+		const more = all.length - shown;
+		const text = `${all.slice(0, shown).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+		if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	}
+	return `${all.length} ${all.length === 1 ? "check" : "checks"} with names too long to list`;
 }
 
 /** What a completion check means for the attempt being settled. */

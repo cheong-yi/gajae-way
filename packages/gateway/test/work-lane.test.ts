@@ -9932,6 +9932,38 @@ test("FirstMate check-driven corrections stop at the hard bound", async () => {
 	expect(f.owner.corrections("checks", f.assignment.taskId)).toBe(2);
 });
 
+/** The failed-checks reports the pane received, oldest first. */
+function redReports(f: Awaited<ReturnType<typeof firstmateFixture>>): string[] {
+	const rows = f.db.core
+		.groupDb("work")
+		.prepare("SELECT body FROM inbound_messages WHERE origin_key = ? AND body LIKE '%checks=red%' ORDER BY rowid")
+		.all(workerParentKey(f.assignment)) as { body: string }[];
+	return rows.map((row) => row.body);
+}
+
+test("a long FirstMate failed-checks report keeps its header, ids and inspect command and cuts no check name", async () => {
+	const failingChecks = Array.from({ length: 12 }, (_, index) => `check-${index + 1}-${"n".repeat(140)}`);
+	const checks = scriptedChecks({ prNumber: 613, status: "pending", failingChecks: [] });
+	const f = await firstmateFixture({ checkStatusClient: checks.client });
+	const original = await startWorker(f);
+	await settleFirstmateSetup(f, original.opRef);
+	checks.set({ prNumber: 613, status: "red", failingChecks, failureLogTail: "FAILED parser-test: é ".repeat(400) });
+	await pollUntil(f, () => f.job().state === "attempt_ended");
+	const [report] = redReports(f);
+	expect(Buffer.byteLength(report!, "utf8")).toBeLessThanOrEqual(2048);
+	expect(report).toStartWith(`[FirstMate ${f.assignment.name}] task=${f.assignment.taskId} op=${original.opRef} `);
+	expect(report).toMatch(new RegExp(`messageId=\\S+ and priorOpRef=${original.opRef}\\.`));
+	expect(report).toMatch(/ pr=613 head=[0-9a-f]{40}/);
+	expect(report).toContain("Failed log tail:\nFAILED parser-test: é");
+	expect(report).toEndWith(
+		`\ninspect: work inspect ${f.assignment.name} --task ${f.assignment.taskId} --op ${original.opRef}`,
+	);
+	const [, names, more] = /Failing: (.*) and (\d+) more\. pr=/.exec(report!)!;
+	const shown = names!.split(", ");
+	expect(shown).toEqual(failingChecks.slice(0, shown.length));
+	expect(shown.length + Number(more)).toBe(12);
+});
+
 /** Red checks on the original attempt, settled and answerable by one check-driven correction. */
 async function redChecksFixture(prNumber: number) {
 	const checks = scriptedChecks({ prNumber, status: "pending", failingChecks: [] });
