@@ -423,7 +423,8 @@ test("a cron period longer than the timer limit warns once in bounded chunks", a
 		trigger: { kind: "cron", schedule: "0 0 1 1 *", timezone: "UTC" },
 		eventTypes: ["changed"],
 	});
-	const now = Date.parse("2027-01-01T00:00:00Z") + 1_000;
+	// The next New Year: a slot older than the monitor is never admitted, and the one after it is a year away.
+	const now = Date.UTC(new Date().getUTCFullYear() + 1, 0, 1) + 1_000;
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const sessionPort = sessionPortFromScript({

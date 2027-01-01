@@ -630,10 +630,13 @@ test("status probe reports a socket permission error instead of inferring stoppi
 	}
 });
 
+/** These tests pass raw socket addresses, which hold 107 bytes, so a deep TMPDIR cannot hold the socket. */
+const RAW_SOCKET_ROOT = "/tmp/gw-health-";
+
 test.skipIf(process.platform !== "linux")(
 	"status probe rejects seccomp-denied connect and socket instead of inferring stopping",
 	async () => {
-		directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-seccomp-"));
+		directory = await mkdtemp(RAW_SOCKET_ROOT);
 		lease = await acquireLease(directory, "gateway");
 		const owner = await readLeaseOwner(directory, "gateway");
 		if (!owner) throw new Error("missing lease owner");
@@ -703,7 +706,7 @@ test.skipIf(process.platform !== "linux")(
 test.skipIf(process.platform !== "linux")(
 	"full listener backlog returns EAGAIN promptly without blocking the probe or healthcheck",
 	async () => {
-		directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-backlog-"));
+		directory = await mkdtemp(RAW_SOCKET_ROOT);
 		const socketPath = join(directory, "gateway.sock");
 		const readyPath = join(directory, "listener.ready");
 		const resultPath = join(directory, "probe.json");
@@ -1208,7 +1211,7 @@ test("a genuine failure after inconclusive probes still reaches the restart thre
 test.skipIf(process.platform !== "linux")(
 	"seccomp EPERM healthcheck is inconclusive and never restarts a healthy gateway",
 	async () => {
-		directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-seccomp-"));
+		directory = await mkdtemp(RAW_SOCKET_ROOT);
 		lease = await acquireLease(directory, "gateway");
 		const owner = await readLeaseOwner(directory, "gateway");
 		if (!owner) throw new Error("missing lease owner");
